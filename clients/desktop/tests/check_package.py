@@ -40,9 +40,11 @@ def check(platform):
     bundle = Path('build/payload')
     server = (bundle / 'rmde-server.gz').read_bytes()
     raw = gzip.decompress(server)
-    strike = Path('build/fonts/vibeoffice-mono-14.rdf').read_bytes()
+    strike = Path('build/fonts/rmde-mono-14.rdf').read_bytes()
     assert strike.startswith(b'RDF1') and raw.count(strike) == 1, 'font strike differs from the server'
     notice = (bundle / 'NOTICE').read_bytes()
+    for name in (b'RMDE Mono', b'Droid Sans Mono', b'Droid Sans Fallback'):
+        assert name in notice, f'missing font attribution for {name!r}'
     revision, epoch = (bundle / 'version').read_text().split()
     assert revision == subprocess.check_output(['git', 'rev-parse', '--short=12', 'HEAD'], text=True).strip()
     assert epoch == subprocess.check_output(['git', 'log', '-1', '--format=%ct'], text=True).strip()

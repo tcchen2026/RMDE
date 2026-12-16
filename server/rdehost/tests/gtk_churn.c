@@ -30,7 +30,7 @@ if(argc<3)return 2;const char*mode=argv[1];long n=atol(argv[2]);
  g_object_set(gtk_settings_get_default(),"gtk-enable-animations",0,"gtk-cursor-blink",0,NULL);
  if(!strcmp(mode,"cjk")){
   W*window=gtk_window_new(0);W*label=gtk_label_new(NULL);char markup[256];
-  const char*family=!strcmp(argv[2],"reference")?"VibeOffice Mono":"monospace";
+  const char*family=!strcmp(argv[2],"reference")?"RMDE Mono":"monospace";
   snprintf(markup,sizeof markup,"<span font_family=\"%s\" size=\"14336\">A0 中文测试</span>",family);
   gtk_window_set_title(window,"N5 CJK");gtk_window_set_decorated(window,0);gtk_window_set_default_size(window,320,120);
   gtk_label_set_markup(label,markup);gtk_container_add(window,label);gtk_widget_show_all(window);

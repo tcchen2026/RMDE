@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Build VibeOffice Mono, the one font of the host and the client (docs/NATIVE.md).
+"""Build RMDE Mono, the one font of the host and the client (docs/NATIVE.md).
 
 From Debian's fonts-droid packages, pinned below: Droid Sans Mono for Latin,
 Greek and Cyrillic, and Droid Sans Fallback (the last with Hangul) for the
 rest. Writes to build/fonts/:
 
-  vibeoffice-mono.ttf      Droid Sans Mono, renamed; hinting kept
-  vibeoffice-mono-cjk.ttf  Droid Sans Fallback without Droid Sans Mono's
-                         characters, renamed; hinting kept; same family, so
-                         fontconfig falls back to it within VibeOffice Mono
-  vibeoffice-mono-14.rdf   the 14 px strike that the host draws with and the
-                         client's TEXT command replays (format in draw/src/lib.rs)
+  rmde-mono.ttf      Droid Sans Mono, renamed with hinting preserved
+  rmde-mono-cjk.ttf  Droid Sans Fallback, excluding characters in the first face
+  rmde-mono-14.rdf   shared 14 px bitmap strike for the host and client
 
   make fonts    (a venv under tmp/ with the pinned fontTools and freetype-py)
 """
@@ -42,7 +39,7 @@ PACKAGES = {
                  'DroidSansFallback.ttf',
                  '730b5a43df486ddfca711cdf54a87836ca0913e2930f7e52d646beeb8efc5dc8'),
 }
-FAMILY = 'VibeOffice Mono'
+FAMILY = 'RMDE Mono'
 PX = 14
 
 
@@ -85,7 +82,7 @@ def member(deb, name, digest):
     sys.exit(f'{name} not found')
 
 
-def rename(font, made_from):
+def rename(font, made_from, *, face=FAMILY):
     """Section 4 of the licence: a changed file says so. Droid is Google's trademark."""
     name = font['name']
     name.names = [n for n in name.names if n.nameID in (0, 7, 8, 9, 11, 12)]
@@ -93,11 +90,11 @@ def rename(font, made_from):
     for pid, eid, lang in ((3, 1, 0x409), (1, 0, 0)):
         name.setName(FAMILY, 1, pid, eid, lang)
         name.setName(style, 2, pid, eid, lang)
-        name.setName(f'{FAMILY} {style} 1.0', 3, pid, eid, lang)
-        name.setName(FAMILY, 4, pid, eid, lang)
+        name.setName(f'{face} {style} 1.0', 3, pid, eid, lang)
+        name.setName(face, 4, pid, eid, lang)
         name.setName('Version 1.0', 5, pid, eid, lang)
-        name.setName('VibeOfficeMono-Regular', 6, pid, eid, lang)
-        name.setName(f'{made_from}, renamed for RemoteDE. Licensed under the Apache License 2.0.', 10, pid, eid, lang)
+        name.setName(face.replace(' ', '') + '-Regular', 6, pid, eid, lang)
+        name.setName(f'{made_from}, renamed for RMDE. Licensed under the Apache License 2.0.', 10, pid, eid, lang)
         name.setName('Licensed under the Apache License, Version 2.0', 13, pid, eid, lang)
         name.setName('http://www.apache.org/licenses/LICENSE-2.0', 14, pid, eid, lang)
     font['OS/2'].usWeightClass = 400
@@ -119,9 +116,10 @@ def fonts():
     subsetter = subset.Subsetter(options)
     subsetter.populate(unicodes=sorted(set(fallback.getBestCmap()) - set(mono.getBestCmap())))
     subsetter.subset(fallback)
-    rename(fallback, 'Droid Sans Fallback (Google), without the characters of Droid Sans Mono')
+    rename(fallback, 'Droid Sans Fallback (Google), without the characters of Droid Sans Mono',
+           face=f'{FAMILY} CJK')
     paths = []
-    for font, file in ((mono, 'vibeoffice-mono.ttf'), (fallback, 'vibeoffice-mono-cjk.ttf')):
+    for font, file in ((mono, 'rmde-mono.ttf'), (fallback, 'rmde-mono-cjk.ttf')):
         path = os.path.join(OUT, file)
         font.save(path)
         paths.append(path)
@@ -295,7 +293,7 @@ def strike(paths):
     header = struct.pack('<4sHHHHII', b'RDF1', cw, ch, asc, PX, len(index), len(wide))
     body = b''.join(struct.pack('<II', key, offset) for key, offset in index)
     ranges = b''.join(struct.pack('<II', a, b) for a, b in wide)
-    path = os.path.join(OUT, f'vibeoffice-mono-{PX}.rdf')
+    path = os.path.join(OUT, f'rmde-mono-{PX}.rdf')
     with open(path, 'wb') as f:
         f.write(header + body + ranges + bytes(bitmaps))
     return path, cw, ch, len(index)

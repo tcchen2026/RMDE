@@ -36,7 +36,7 @@ builtin:terminal` (or `notepad [file]`, `files [folder]`), or from
   the low profile sends the nearest RGB332 by the perceptual table, which
   keeps greys grey.
 - **One font**, shared by the host and the client, and always the
-  monospace one: VibeOffice Mono.
+  monospace one: RMDE Mono.
 - **The host draws everything**, as now. A few orthogonal remote commands
   (fill, copy, text) describe a change when that is cheaper than pixels,
   as RDP's drawing orders do; everything else goes as pixel tiles.
@@ -48,36 +48,28 @@ Ordinary apps (VS Code, Firefox, LibreOffice) keep streaming pixels.
 
 ## The font
 
-One family, **VibeOffice Mono**: Droid Sans Mono for Latin, Greek and
-Cyrillic, with Droid Sans Fallback merged in for Hangul, kana and the CJK
-ideographs (Google, Apache License 2.0).
+**RMDE Mono** is a single family with two TrueType files. Droid Sans
+Mono supplies Latin, Greek and Cyrillic. Droid Sans Fallback adds Hangul,
+kana and CJK ideographs. Both source fonts are from Google under the
+Apache License 2.0.
 
-- **Sources:** Debian's `fonts-droid` 20111207+git-1 (Droid Sans Mono) and
-  20101110+git-3 (Droid Sans Fallback, the last with Hangul), downloaded
-  from snapshot.debian.org at build time and checked by SHA-256, like the
-  static build's sources. Font files are build products and are never
-  committed.
-- **Changes:** the Fallback is scaled from 256 to 2048 units per em and
-  merged under Droid Sans Mono; its characters get exactly two cells (twice
-  the Latin advance), centred, so the font is a true dual-width monospace.
-  The vertical tables are dropped and the font is renamed. Hinting is kept:
-  with antialiasing off, FreeType's hinting is what keeps small text crisp.
-  The name table says what the font was made from, as section 4 of the
-  licence asks; the licence text ships with the binaries' notices.
-- **Two forms:**
-  1. **TrueType,** for ordinary apps. The host writes the file to
-     `~/.cache/rdehost/fonts/` (the runtime is often RAM) and the session's
-     fontconfig makes it the default monospace and the fallback for every
-     character the system's fonts lack, so apps show CJK text even on a
-     host with no fonts installed. Apps' own sans-serif choices stay.
-  2. **A strike,** for the host's drawing and the client's TEXT command:
-     the glyphs rendered once at build time by FreeType, hinted, one bit
-     per pixel, at 14 px. It is embedded in both binaries, so both sides
-     draw identical pixels. The strike file's SHA-256 is its version. A
-     28 px strike can follow for scale 2 (HiDPI).
-- **Layout is a grid.** Every character takes one cell or two (CJK), so
-  the UI kit lays out in cells, like a terminal with real pixels: no
-  kerning, no shaping, left to right.
+`make fonts` runs [the builder](../fonts/build.py). It checks both
+Debian `fonts-droid` archives and their source fonts against pinned
+SHA-256 digests. The archives are 20111207+git-1 for Droid Sans Mono
+and 20101110+git-3 for Droid Sans Fallback. The builder keeps hinting,
+removes overlapping characters and vertical metrics from the fallback
+and records the changes in the name tables. Packages include the
+license and attribution.
+
+- For ordinary apps, the server installs `rmde-mono.ttf` and
+  `rmde-mono-cjk.ttf` in `~/.cache/rdehost/fonts/`. Session fontconfig
+  prefers RMDE Mono for `monospace` and uses it as a fallback for
+  `sans-serif` and `serif`.
+- For drawing commands, FreeType renders the glyphs once at 14 px
+  into `rmde-mono-14.rdf`. The builder draws box and block characters
+  directly so adjacent cells join. The host and client embed the same
+  one-bit glyphs and Unicode width ranges. Each character takes one
+  or two cells, with no kerning or shaping.
 
 ## draw-v1, a windows-v1 extension
 
@@ -124,7 +116,7 @@ client marks a cell as a base only where one command covered it whole.
 
 ## The UI kit (`rdui`)
 
-- **Look.** Solid areas, one accent colour, all text in VibeOffice Mono
+- **Look.** Solid areas, one accent colour, all text in RMDE Mono
   14 px; headings stand out by colour and space, not size. Colours are
   RGB565 constants in `rdui::theme`, with a role each (text, muted text,
   line, strong line, panel, accent, selection, danger, and the shell's

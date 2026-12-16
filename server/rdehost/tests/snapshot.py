@@ -117,7 +117,7 @@ class Fonts(unittest.TestCase):
                     if kind == 'reference':
                         # Only the two built files: build/fonts may hold others.
                         fonts.mkdir(exist_ok=True)
-                        for name in ('vibeoffice-mono.ttf', 'vibeoffice-mono-cjk.ttf'):
+                        for name in ('rmde-mono.ttf', 'rmde-mono-cjk.ttf'):
                             shutil.copyfile(ROOT/'build/fonts'/name, fonts/name)
                     fc = runtime/'fonts.conf'
                     tree = ET.fromstring(fc.read_text())
@@ -133,7 +133,7 @@ class Fonts(unittest.TestCase):
                     self.assertTrue(all(Path(p).parent == fonts for p in files), listed)
                     matched = subprocess.check_output(['fc-match', '-f', '%{file}',
                                                        'monospace:charset=4e2d'], env=env, text=True)
-                    self.assertEqual(Path(matched), fonts/'vibeoffice-mono-cjk.ttf')
+                    self.assertEqual(Path(matched), fonts/'rmde-mono-cjk.ttf')
                     charset = subprocess.check_output(['fc-query', '-f', '%{charset}', matched],
                                                       env=env, text=True)
                     ranges = [tuple(int(n, 16) for n in item.split('-')) for item in charset.split()]

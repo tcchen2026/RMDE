@@ -44,7 +44,7 @@ For a Mac, install Xcode and the `aarch64-apple-darwin` and
 `x86_64-apple-darwin` Rust targets.
 
 The workflow uploads `build/payload/` and
-`build/fonts/vibeoffice-mono-14.rdf` as the intermediate artifact
+`build/fonts/rmde-mono-14.rdf` as the intermediate artifact
 `linux-inputs`. Restore it under `build/` in a checkout of **the same
 commit**. The expected files under `build/payload/` are `rmde-server.gz`,
 `NOTICE`, `cksum` and `version`. Then use the command for the destination.

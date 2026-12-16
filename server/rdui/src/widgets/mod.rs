@@ -25,7 +25,7 @@ use crate::{cell, fit, theme, width, Button as MouseButton, Canvas, Color, Event
 pub const PAD: i32 = 4;
 
 /// The height of a bar, a row or a button: one cell of text with room
-/// around it (27 px with VibeOffice Mono's 17 px cell).
+/// around it (27 px with RMDE Mono's 17 px cell).
 pub fn bar_height() -> i32 {
     cell().1 + 10
 }

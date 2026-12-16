@@ -49,7 +49,7 @@ jobs:
           name: linux-inputs
           path: |
             build/payload/
-            build/fonts/vibeoffice-mono-14.rdf
+            build/fonts/rmde-mono-14.rdf
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v7

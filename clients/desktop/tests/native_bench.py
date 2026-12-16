@@ -250,7 +250,7 @@ def main():
         welcome = json.loads(streams(viewer.directory)[0][0][3])
         assert 'draw-v1' in welcome['extensions'], 'DRAW was not negotiated: rebuild both peers with the same strike'
         h.record('draw-negotiation', extensions=welcome['extensions'],
-                 strike_sha256=hashlib.sha256((ROOT/'build/fonts/vibeoffice-mono-14.rdf').read_bytes()).hexdigest(),
+                 strike_sha256=hashlib.sha256((ROOT/'build/fonts/rmde-mono-14.rdf').read_bytes()).hexdigest(),
                  host_sha256=hashlib.sha256(HOST_BINARY.read_bytes()).hexdigest(),
                  client_sha256=hashlib.sha256(CLIENT_BINARY.read_bytes()).hexdigest())
         for name in ('native', 'tiles'):

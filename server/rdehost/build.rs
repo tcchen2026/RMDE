@@ -11,8 +11,8 @@ fn fonts(out: &Path) {
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../build/fonts");
     let mut assets = "static ASSETS: &[Asset] = &[\n".to_owned();
     for name in [
-        "vibeoffice-mono.ttf",
-        "vibeoffice-mono-cjk.ttf",
+        "rmde-mono.ttf",
+        "rmde-mono-cjk.ttf",
         "LICENSE-Apache-2.0.txt",
     ] {
         let path = source.join(name);

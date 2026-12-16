@@ -32,7 +32,7 @@ class Strike:
 @lru_cache(maxsize=1)
 def strike():
     root = Path(__file__).resolve().parents[3]
-    return Strike(os.environ.get('RDE_STRIKE', root/'build/fonts/vibeoffice-mono-14.rdf'))
+    return Strike(os.environ.get('RDE_STRIKE', root/'build/fonts/rmde-mono-14.rdf'))
 
 
 def decode(payload, color_bytes=1):

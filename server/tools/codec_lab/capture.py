@@ -51,15 +51,15 @@ class Screen:
             (home / '.config' / version / 'settings.ini').write_text(
                 '[Settings]\ngtk-cursor-blink=false\ngtk-enable-animations=false\n'
                 f'gtk-theme-name=RMDE\ngtk-xft-antialias={aa}\ngtk-xft-hinting=1\ngtk-xft-hintstyle=hintfull\n'
-                'gtk-xft-rgba=none\ngtk-font-name=VibeOffice Mono 10\n')
+                'gtk-xft-rgba=none\ngtk-font-name=RMDE Mono 10\n')
         # As server/rdehost/src/fonts.rs writes it.
         (run / 'fonts.conf').write_text(
             '<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd"><fontconfig>\n'
             '<include>/etc/fonts/fonts.conf</include>\n'
             f'<dir>{ROOT}/build/fonts</dir><cachedir>{home}/.cache/fontconfig</cachedir>\n'
-            '<alias binding="strong"><family>monospace</family><prefer><family>VibeOffice Mono</family></prefer></alias>\n'
-            '<alias><family>sans-serif</family><default><family>VibeOffice Mono</family></default></alias>\n'
-            '<alias><family>serif</family><default><family>VibeOffice Mono</family></default></alias>\n'
+            '<alias binding="strong"><family>monospace</family><prefer><family>RMDE Mono</family></prefer></alias>\n'
+            '<alias><family>sans-serif</family><default><family>RMDE Mono</family></default></alias>\n'
+            '<alias><family>serif</family><default><family>RMDE Mono</family></default></alias>\n'
             f'<match target="font"><edit name="antialias" mode="assign"><bool>{"true" if antialias else "false"}</bool></edit>'
             '<edit name="hinting" mode="assign"><bool>true</bool></edit>'
             '<edit name="hintstyle" mode="assign"><const>hintfull</const></edit>'

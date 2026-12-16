@@ -4,7 +4,7 @@ RDEHOST := $(CURDIR)/server/rdehost/target/release/rdehost
 RDECLIENT := $(CURDIR)/clients/desktop/target/release/rdeclient
 LINUX_CLIENT := clients/desktop/target/x86_64-unknown-linux-gnu/release/rdeclient
 FONTS_VENV := $(CURDIR)/tmp/fonts-build/venv
-STRIKE := $(CURDIR)/build/fonts/vibeoffice-mono-14.rdf
+STRIKE := $(CURDIR)/build/fonts/rmde-mono-14.rdf
 export RMDE_BUILD := $(shell git log -1 --format=%ct 2>/dev/null || echo 0)
 export RMDE_REVISION := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo dev)
 
@@ -17,7 +17,7 @@ help:
 	  'make build          Build rdehost, rdeclient and test tools' \
 	  'make appimage       Build the x86-64 Linux release in build/linux' \
 	  'make deb            Build an optional local amd64 Debian package in build/deb' \
-	  'make fonts          Build VibeOffice Mono into build/fonts (downloads pinned sources)' \
+	  'make fonts          Build RMDE Mono into build/fonts (downloads pinned sources)' \
 	  'make doctor         Show Rust and native library versions' \
 	  'make test           Run host, client and reference tests' \
 	  'make start          Start or reuse the current UID Rust desktop' \

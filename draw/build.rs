@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Embeds the VibeOffice Mono strike built by `make fonts`; both binaries
+//! Embeds the RMDE Mono strike built by `make fonts`; both binaries
 //! must draw from the same bytes.
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf};
@@ -8,7 +8,7 @@ fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let path = env::var_os("RDE_STRIKE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("../build/fonts/vibeoffice-mono-14.rdf"));
+        .unwrap_or_else(|| root.join("../build/fonts/rmde-mono-14.rdf"));
     println!("cargo:rerun-if-changed={}", path.display());
     println!("cargo:rerun-if-env-changed=RDE_STRIKE");
     let bytes = fs::read(&path).unwrap_or_else(|e| {

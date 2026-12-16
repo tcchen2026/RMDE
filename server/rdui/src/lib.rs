@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The UI kit of RemoteDE's built-in apps (docs/NATIVE.md, "The UI kit").
 //!
-//! Flat and monospace: every widget lays out on the VibeOffice Mono cell grid
+//! Flat and monospace: every widget lays out on the RMDE Mono cell grid
 //! and paints with three primitives, fill, text and copy, which the canvas
 //! applies to the window's canonical pixels and records as draw-v1
 //! commands. Anything else (`Canvas::pixels`) is only marked dirty and goes
@@ -70,7 +70,7 @@ pub fn human_size(size: u64) -> String {
     }
 }
 
-/// The cell grid of VibeOffice Mono.
+/// The cell grid of RMDE Mono.
 pub fn cell() -> (i32, i32) {
     let s = rddraw::strike();
     (s.cell_w as i32, s.cell_h as i32)

@@ -231,7 +231,7 @@ encoder is the design's.
 ### Method
 
 - **Corpus** (`server/tools/codec_lab/capture.py`): real apps in a private
-  Xvfb at 1920x1080, with the host's fontconfig (VibeOffice Mono,
+  Xvfb at 1920x1080, with the host's fontconfig (RMDE Mono,
   antialiasing off, full hinting), the RMDE theme and GTK settings, driven
   by xdotool. Each scenario is one maximized window (under xfwm4, whose
   24-pixel title bar is in the frames) and a list of **settled** frames:

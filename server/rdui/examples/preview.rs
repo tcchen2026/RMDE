@@ -21,7 +21,7 @@ fn main() {
     tools.place(Rect::new(0, bar, w, bar));
     tools.paint(&mut c);
     let mut editor = Editor::new(
-        "VibeOffice Mono, 8x17 cells.\n\tTabs line up at eight cells.\n中文、日本語、한국어 take two cells each.\n┌──────┬──────┐\n│ box  │ draw │\n└──────┴──────┘\nThe quick brown fox jumps over the lazy dog.",
+        "RMDE Mono, 8x17 cells.\n\tTabs line up at eight cells.\n中文、日本語、한국어 take two cells each.\n┌──────┬──────┐\n│ box  │ draw │\n└──────┴──────┘\nThe quick brown fox jumps over the lazy dog.",
     );
     editor.place(Rect::new(0, 2 * bar, w, h - 3 * bar));
     editor.set_focused(true);

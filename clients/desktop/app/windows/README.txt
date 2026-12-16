@@ -24,6 +24,6 @@ You can also launch RMDE from PowerShell.
 Disconnecting leaves your applications running. Use Log Off on the remote
 desktop to end the session.
 
-RMDE and the embedded VibeOffice Mono font use the Apache License 2.0.
-VibeOffice Mono derives from Droid Sans Mono and Droid Sans Fallback
+RMDE and the embedded RMDE Mono font use the Apache License 2.0.
+RMDE Mono derives from Droid Sans Mono and Droid Sans Fallback
 (Copyright 2006-2010 Google Corp.), renamed, subset and rasterized.

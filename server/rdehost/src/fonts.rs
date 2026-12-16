@@ -100,9 +100,9 @@ fn fontconfig(
         xml_path(fonts)?,
         xml_path(cache)?
     ));
-    text.push_str("<alias binding=\"strong\"><family>monospace</family><prefer><family>VibeOffice Mono</family></prefer></alias>\n");
+    text.push_str("<alias binding=\"strong\"><family>monospace</family><prefer><family>RMDE Mono</family></prefer></alias>\n");
     for family in ["sans-serif", "serif"] {
-        text.push_str(&format!("<alias><family>{family}</family><default><family>VibeOffice Mono</family></default></alias>\n"));
+        text.push_str(&format!("<alias><family>{family}</family><default><family>RMDE Mono</family></default></alias>\n"));
     }
     text.push_str(&format!("<match target=\"font\"><edit name=\"antialias\" mode=\"assign\"><bool>{antialias}</bool></edit><edit name=\"hinting\" mode=\"assign\"><bool>true</bool></edit><edit name=\"hintstyle\" mode=\"assign\"><const>hintfull</const></edit><edit name=\"rgba\" mode=\"assign\"><const>none</const></edit></match>\n"));
     text.push_str("</fontconfig>\n");
@@ -201,7 +201,7 @@ mod tests {
                 "fc-match",
                 &["-f", "%{family}\n%{file}\n", "monospace"],
             );
-            assert!(family.starts_with("VibeOffice Mono\n"), "{family}");
+            assert!(family.starts_with("RMDE Mono\n"), "{family}");
             assert!(family.contains(fonts.to_str().unwrap()), "{family}");
             fs::write(
                 &config,
@@ -217,8 +217,8 @@ mod tests {
                     "sans-serif:charset=4e2d",
                 ],
             );
-            assert!(found.starts_with("VibeOffice Mono\n"), "{found}");
-            assert!(found.contains("vibeoffice-mono-cjk.ttf"), "{found}");
+            assert!(found.starts_with("RMDE Mono\n"), "{found}");
+            assert!(found.contains("rmde-mono-cjk.ttf"), "{found}");
             assert_eq!(
                 found.lines().last(),
                 Some(if antialias { "True" } else { "False" })

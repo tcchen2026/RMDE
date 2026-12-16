@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The shared strike of VibeOffice Mono and the draw-v1 commands on a window's
+//! The shared strike of RMDE Mono and the draw-v1 commands on a window's
 //! canonical pixels: RGB332 or RGB565, plus an A8 byte for windows with
 //! alpha. The host and the client run this same code on the same strike, so
 //! a command yields the same pixels on both sides (docs/NATIVE.md).

@@ -37,10 +37,13 @@ make build
 The Wayland fixtures need the cursor-shape protocol XML. On distributions
 without it, use a newer build machine. Building a client with
 `make client-build` does not require those fixtures. The first build
-downloads pinned font sources, musl, libxkbcommon and Meson. Keep the
-generated font strike in `build/fonts/`. Both binaries and the fake SSH
-fixture must use the same strike.
-Different Python Unicode databases can change the width ranges. See
+downloads pinned font sources, musl, libxkbcommon and Meson.
+
+`make fonts` builds [RMDE Mono](NATIVE.md#the-font) from the source
+archives cached in `tmp/fonts/`. Keep the archives and the generated
+files in `build/fonts/` out of Git. Both binaries and the fake SSH
+fixture must use the same `rmde-mono-14.rdf`. Different Python Unicode
+databases can change the width ranges. See
 [shared Linux build inputs](release.md#shared-linux-build-inputs).
 
 `make build` creates the native test host, the Linux client with its

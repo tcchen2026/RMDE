@@ -237,7 +237,7 @@ fn notepad(host: &mut Host, w: &mut HostWindow) {
     let mut tools = Toolbar::new(&["Open", "Save", "Save as", "Find"]);
     tools.place(Rect::new(0, bar, width, bar));
     tools.paint(c);
-    let mut text = "VibeOffice Mono, 8x17 cells.\n\tTabs line up at eight cells.\n中文、日本語、한국어 take two cells each.\n┌──────┬──────┐\n│ box  │ draw │\n└──────┴──────┘\nThe quick brown fox jumps over the lazy dog.".to_string();
+    let mut text = "RMDE Mono, 8x17 cells.\n\tTabs line up at eight cells.\n中文、日本語、한국어 take two cells each.\n┌──────┬──────┐\n│ box  │ draw │\n└──────┴──────┘\nThe quick brown fox jumps over the lazy dog.".to_string();
     for i in 1..=60 {
         text += &format!("\nline {i}: ─┼─ 世界 {}", "▒".repeat(i % 7));
     }

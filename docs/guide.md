@@ -478,7 +478,7 @@ and outstanding validation.
 | Desktop clients | GTK 4 on Linux, Win32 tested under Wine, experimental AppKit and Metal build for macOS. |
 | Input and clipboard | The GTK client supports text clipboard, resizing and local input methods. Tests covered fcitx5 Pinyin and IBus Hangul with GTK 3 and 4 apps under Xvfb. |
 | Shell | Taskbar, Start menu, pinned apps, window snapping, Alt+Tab, Windows+arrows, Windows+D and +E, Alt+F4. |
-| Built-in apps | Notepad, Files and Terminal share the UI kit and use drawing commands. Ordinary apps can also use VibeOffice Mono with CJK coverage. |
+| Built-in apps | Notepad, Files and Terminal share the UI kit and use drawing commands. Ordinary apps can also use RMDE Mono with CJK coverage. |
 | Transport | Adaptive pacing and independent control and screen connections keep input responses separate from bulk updates. |
 | Typing under load | Earlier tests at 300 ms RTT measured p95 of 456 ms at 1 MB/s and 761 ms at 128 KB/s, against a 450 ms target. Each used two seeds. Quiet typing was within 20 ms of its target. |
 
