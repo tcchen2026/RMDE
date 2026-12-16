@@ -38,6 +38,7 @@ const STYLE: &str = "
 .rde-buttons button.suggested-action:hover { background: #004d94; }
 .rde-group > label { color: #0065bd; }
 .rde-note { color: #636163; font-size: 12px; }
+.rde-viewport { background: black; }
 .rde-status button { min-height: 0; padding: 0 6px; }
 .rde-bar { background: #0065bd; color: white; min-height: 24px; padding: 0 6px; }
 .rde-bar button { color: white; background: none; border: none; box-shadow: none; min-height: 0; min-width: 0; padding: 2px 4px; }
@@ -49,7 +50,7 @@ type ControlThread = (JoinHandle<std::io::Result<()>>, Arc<Wake>);
 struct Connecting {
     connection: Connection,
     target: Target,
-    size: (i32, i32),
+    monitor: Option<gtk::gdk::Monitor>,
     session: Arc<Session>,
     progress: progress::Progress,
 }
@@ -191,7 +192,8 @@ impl App {
             .ok();
         let askpass_env = secrets.as_ref().map(|b| b.env()).unwrap_or_default();
         *self.secrets.borrow_mut() = secrets;
-        let (size, desktop) = session_window::initial_size(&connection);
+        let monitor = session_window::monitor_for(self.dialog.borrow().as_ref());
+        let desktop = session_window::desktop_size(&connection, monitor.as_ref());
         let target = connection.target(&self.ssh).and_then(|mut target| {
             target.desktop_size = Some(desktop);
             target.askpass_env = askpass_env;
@@ -209,7 +211,7 @@ impl App {
         *self.connecting.borrow_mut() = Some(Connecting {
             connection,
             target,
-            size,
+            monitor,
             session,
             progress,
         });
@@ -290,7 +292,7 @@ impl App {
             sessions,
             self.notify.clone(),
             &self.main_loop,
-            connecting.size,
+            connecting.monitor,
         );
         *self.window.borrow_mut() = Some(window);
     }

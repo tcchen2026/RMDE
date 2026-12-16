@@ -80,7 +80,9 @@ For notarization and tickets see [Apple's workflow](https://developer.apple.com/
    and the missing-SSH dialog on Windows.
 3. Download the signed DMG on a clean Mac. Check Gatekeeper, drag RMDE
    to Applications, open it and connect. Verify AppKit input, Metal drawing,
-   resizing, clipboard and file dialogs on both architectures.
+   resizing, clipboard and file dialogs on both architectures. Check Auto
+   on Retina, a fixed resolution, 1:1 window scrolling and full-screen
+   scaling on an external display.
    Open two accounts with **Command+N**. Switch between them from the
    Dock, restore a minimized window and cancel a transfer in one while
    typing in the other. Close both, reopen Connection Center from the

@@ -219,7 +219,7 @@ def replay(directory, media_frames, size, sequences):
 
 
 class Viewer:
-    def __init__(self, harness, name, config=None, mode='--headless'):
+    def __init__(self, harness, name, config=None, mode='--headless', resolution=None):
         self.directory = harness.directory / name
         self.directory.mkdir()
         self.control_path = self.directory / 'control.json'
@@ -232,7 +232,7 @@ class Viewer:
         self.log = (self.directory / 'client.log').open('wb')
         self.started = time.monotonic()
         self.process = subprocess.Popen([str(CLIENT_BINARY),
-            mode, '--profile', CLIENT_PROFILE,
+            mode, *(['--resolution', resolution] if resolution else []), '--profile', CLIENT_PROFILE,
             '--control-file', str(self.control_path), '-F', str(config or harness.config),
             '--remote-command', harness.remote('serve-stdio'), '--ssh-program', str(wrapper), harness.destination],
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)

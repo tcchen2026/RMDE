@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{alert, checkbox, entry};
 use crate::connections::{Connection, PROFILES};
+use crate::display::Display;
 use crate::login::{self, Logins};
 use crate::wake::Wake;
 use objc2::{
@@ -30,7 +31,8 @@ pub(super) struct Fields {
     command: Retained<NSTextField>,
     profile: Retained<NSPopUpButton>,
     full: Retained<NSButton>,
-    fit: Retained<NSButton>,
+    resolution: Retained<NSPopUpButton>,
+    scale: Retained<NSPopUpButton>,
     glass: Retained<NSButton>,
     clipboard: Retained<NSButton>,
     selected: Cell<Option<usize>>,
@@ -53,6 +55,11 @@ define_class!(
     }
 
     impl Center {
+        #[unsafe(method(rmdeResolution:))]
+        fn resolution_changed(&self, sender: &NSPopUpButton) {
+            self.ivars().scale.setEnabled(sender.indexOfSelectedItem() == 0);
+        }
+
         #[unsafe(method(rmdeToggleOptions:))]
         fn toggle(&self, _: &NSButton) {
             self.layout(!self.ivars().expanded.get());
@@ -117,7 +124,10 @@ impl Fields {
             self.profile.selectItemAtIndex(i as isize);
         }
         self.full.setState(isize::from(entry.fullscreen));
-        self.fit.setState(isize::from(entry.fit));
+        let (resolution, scale) = entry.display.indices();
+        self.resolution.selectItemAtIndex(resolution as isize);
+        self.scale.selectItemAtIndex(scale as isize);
+        self.scale.setEnabled(resolution == 0);
         self.glass.setState(isize::from(entry.glass));
         self.clipboard.setState(isize::from(entry.clipboard));
     }
@@ -149,7 +159,10 @@ impl Fields {
             remote_command: text(&self.command),
             profile: PROFILES[self.profile.indexOfSelectedItem() as usize % PROFILES.len()].0,
             fullscreen: self.full.state() == NSControlStateValueOn,
-            fit: self.fit.state() == NSControlStateValueOn,
+            display: Display::selected(
+                self.resolution.indexOfSelectedItem() as usize,
+                self.scale.indexOfSelectedItem() as usize,
+            ),
             glass: self.glass.state() == NSControlStateValueOn,
             clipboard: self.clipboard.state() == NSControlStateValueOn,
             ..entry.clone()
@@ -157,7 +170,7 @@ impl Fields {
     }
 
     fn panel(&self, mtm: MainThreadMarker, expanded: bool) -> Retained<NSView> {
-        let height = if expanded { 254.0 } else { 68.0 };
+        let height = if expanded { 318.0 } else { 68.0 };
         let panel = NSView::initWithFrame(
             NSView::alloc(mtm),
             NSRect::new(NSPoint::default(), NSSize::new(400.0, height)),
@@ -183,10 +196,10 @@ impl Fields {
             row(3, "Identity file", &self.identity);
             row(4, "Remote command", &self.command);
             row(5, "Network profile", &self.profile);
+            row(6, "Resolution", &self.resolution);
+            row(7, "DPI scaling", &self.scale);
             self.full.setFrameOrigin(NSPoint::new(0.0, 30.0));
-            self.fit.setFrameOrigin(NSPoint::new(168.0, 30.0));
             panel.addSubview(&self.full);
-            panel.addSubview(&self.fit);
             self.clipboard.setFrameSize(NSSize::new(194.0, 24.0));
             panel.addSubview(&self.clipboard);
             self.glass.setFrameSize(NSSize::new(196.0, 24.0));
@@ -233,6 +246,13 @@ impl Center {
         for (_, name) in PROFILES {
             profile.addItemWithTitle(&NSString::from_str(name));
         }
+        let popup = |labels: Vec<String>| {
+            let list = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), entry(), false);
+            for label in labels {
+                list.addItemWithTitle(&NSString::from_str(&label));
+            }
+            list
+        };
         let delegate = Self::alloc(mtm).set_ivars(Fields {
             window,
             hint,
@@ -248,7 +268,8 @@ impl Center {
             identity: field("SSH keys and agent"),
             command: field("rdehost SSH subsystem"),
             full: checkbox(mtm, "Full screen", 0.0, true),
-            fit: checkbox(mtm, "Fit to window", 0.0, false),
+            resolution: popup(Display::resolution_names()),
+            scale: popup(Display::scale_names()),
             clipboard: checkbox(mtm, "Share clipboard and files", 0.0, true),
             glass: checkbox(mtm, "Enable glass effects", 204.0, false),
             selected: Cell::new(None),
@@ -256,7 +277,10 @@ impl Center {
         let delegate: Retained<Self> = unsafe { msg_send![super(delegate), init] };
         let fields = delegate.ivars();
         fields.load(&fields.logins.initial);
+        // The center owns the pop-up and implements the matching action.
         unsafe {
+            fields.resolution.setTarget(Some(&delegate));
+            fields.resolution.setAction(Some(sel!(rmdeResolution:)));
             fields
                 .computer
                 .setDelegate(Some(ProtocolObject::from_ref(&*delegate)))
@@ -281,7 +305,7 @@ impl Center {
         let mtm = self.mtm();
         let f = self.ivars();
         f.expanded.set(expanded);
-        let height = if expanded { 364.0 } else { 178.0 };
+        let height = if expanded { 428.0 } else { 178.0 };
         let size = NSSize::new(444.0, height);
         let content =
             NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::default(), size));

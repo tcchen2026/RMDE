@@ -16,7 +16,7 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_foundation::*;
-use rdcore::{DesktopSize, Session, Target};
+use rdcore::{Session, Target};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -192,20 +192,21 @@ impl Delegate {
         let mtm = self.mtm();
         let screen = NSScreen::mainScreen(mtm).ok_or("No display available")?;
         let area = screen.visibleFrame().size;
-        let initial = NSSize::new((area.width * 0.8).round(), (area.height * 0.8).round());
+        let size = screen.frame().size;
+        let scale = screen.backingScaleFactor();
+        let desktop = connection.display.desktop(
+            (size.width * scale).round() as u32,
+            (size.height * scale).round() as u32,
+            scale,
+        );
+        let initial = NSSize::new(
+            (f64::from(desktop.width) / scale).min((area.width * 0.9).floor()),
+            (f64::from(desktop.height) / scale).min((area.height * 0.9).floor()),
+        );
         let window = super::window(mtm, initial, true);
         let renderer = Renderer::new()?;
         let mut target = connection.target(&state.ssh)?;
-        let size = if connection.fullscreen {
-            screen.frame().size
-        } else {
-            initial
-        };
-        let scale = screen.backingScaleFactor();
-        target.desktop_size = Some(DesktopSize::fit(
-            (size.width * scale) as u32,
-            (size.height * scale) as u32,
-        ));
+        target.desktop_size = Some(desktop);
         target.askpass = Some(std::env::current_exe()?);
         let broker = secrets::Broker::start().ok();
         if let Some(broker) = &broker {
@@ -269,7 +270,18 @@ impl Delegate {
             "Connecting to {}…",
             connection.address()
         )));
-        window.setContentView(Some(&view));
+        let scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(mtm),
+            NSRect::new(NSPoint::default(), initial),
+        );
+        scroll.setBackgroundColor(&NSColor::blackColor());
+        scroll.setAutohidesScrollers(true);
+        // Wheel input belongs to the remote application. Keep local scrollbars accessible.
+        scroll.setScrollerStyle(NSScrollerStyle::Legacy);
+        scroll.setHasVerticalScroller(true);
+        scroll.setHasHorizontalScroller(true);
+        scroll.setDocumentView(Some(&view));
+        window.setContentView(Some(&scroll));
         window.setDelegate(Some(ProtocolObject::from_ref(&*view)));
         window.setAcceptsMouseMovedEvents(true);
         window.center();

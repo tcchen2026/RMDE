@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The session window: the remote desktop at 1:1 with scrollbars, or fit
-//! to the window; or full screen with the connection bar. The window menu
-//! is the system menu, and the title carries the state. Input goes to the
-//! remote desktop. With resize-v1, the desktop follows the window's size,
-//! or the monitor's in full screen. With ime-v1, the local input method
-//! composes for the remote text field. With cursor-v1, the host's cursor
-//! shape is shown locally.
+//! A 1:1 scrolling window or a full-screen view of the same virtual desktop.
+//! The drawing, pointer and IME paths share the same pixel transform.
 use super::connection_bar::ConnectionBar;
 use super::{dialog, ui};
 use crate::connections::{Connection, Keys};
@@ -38,16 +33,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Repaints are coalesced to at most 60 per second.
 const FRAME: Duration = Duration::from_micros(16_667);
-/// One desktop_size request this long, in ms, after the user stops resizing.
-const RESIZE_DEBOUNCE: u32 = 300;
 
 const CLASS: PCWSTR = w!("RdeclientSession");
 const REPAINT: usize = 1;
-const RESIZE: usize = 2;
 
 /// The window menu's own items: below 0xF000, low four bits clear.
 const FULL_SCREEN: usize = 0x10;
-const FIT: usize = 0x20;
 const REFRESH: usize = 0x30;
 const DISCONNECT: usize = 0x40;
 
@@ -133,21 +124,17 @@ pub struct SessionWindow {
     notify: Arc<dyn Fn() + Send + Sync>,
     /// Shared with the control thread; Reconnect replaces the session.
     sessions: Sessions,
-    fit: Cell<bool>,
     fullscreen: Cell<bool>,
     /// Where the window was before full screen.
     placement: Cell<WINDOWPLACEMENT>,
     state: Cell<Option<State>>,
-    /// The size last asked of the host, in HELLO or a desktop_size request.
-    requested: Cell<Option<DesktopSize>>,
-    sized: Cell<bool>,
     quitting: Cell<bool>,
     image: RefCell<Option<Image>>,
     repaint_due: Cell<bool>,
     painted: Cell<Instant>,
     /// The 1:1 view's scroll position.
     scroll: Cell<(i32, i32)>,
-    pointer: Cell<(i32, i32)>,
+    pointer: Cell<Option<(i32, i32)>>,
     /// Held mouse buttons, as bits from BTN_LEFT; they keep the capture.
     buttons: Cell<u32>,
     no_wheel: Cell<bool>,
@@ -182,20 +169,14 @@ fn size(rect: &RECT) -> (i32, i32) {
     (rect.right - rect.left, rect.bottom - rect.top)
 }
 
-/// The window's client size and HELLO's desktop size, before anything
-/// connects: 80% of the work area, or the monitor in full screen. Window
-/// coordinates are device pixels (per-monitor DPI awareness).
-pub fn initial_size(connection: &Connection) -> ((i32, i32), DesktopSize) {
-    let info = monitor(None);
-    let (width, height) = size(&info.rcWork);
-    let (width, height) = (width * 4 / 5, height * 4 / 5);
-    let desktop = if connection.fullscreen {
-        let (w, h) = size(&info.rcMonitor);
-        DesktopSize::fit(w as u32, h as u32)
-    } else {
-        DesktopSize::fit(width as u32, height as u32)
-    };
-    ((width, height), desktop)
+fn monitor_dpi(window: Option<HWND>) -> u32 {
+    unsafe { window.map_or_else(|| GetDpiForSystem(), |hwnd| GetDpiForWindow(hwnd)) }.max(96)
+}
+
+/// PerMonitorV2 supplies physical monitor pixels even at fractional DPI.
+pub fn desktop_size(connection: &Connection, window: Option<HWND>) -> DesktopSize {
+    let (w, h) = size(&monitor(window).rcMonitor);
+    connection.display.desktop(w as u32, h as u32, f64::from(monitor_dpi(window)) / 96.0)
 }
 
 /// A CSS cursor name as the nearest system cursor.
@@ -325,33 +306,29 @@ fn write_clipboard(hwnd: HWND, text: &str) {
 }
 
 impl SessionWindow {
-    /// Opens on an attached session; `size` is the client size from
-    /// `initial_size`.
+    /// Use the login window's monitor for both the request and the session.
     pub fn new(
         connection: Connection,
         target: Target,
         sessions: Sessions,
         notify: Arc<dyn Fn() + Send + Sync>,
-        (width, height): (i32, i32),
+        source: Option<HWND>,
     ) -> Rc<Self> {
         let this = Rc::new(Self {
             hwnd: Cell::new(HWND::default()),
-            fit: Cell::new(connection.fit),
             fullscreen: Cell::new(false),
             placement: Cell::new(WINDOWPLACEMENT::default()),
-            requested: Cell::new(target.desktop_size),
             connection,
             target,
             notify,
             sessions,
             state: Cell::new(None),
-            sized: Cell::new(false),
             quitting: Cell::new(false),
             image: RefCell::new(None),
             repaint_due: Cell::new(false),
             painted: Cell::new(Instant::now()),
             scroll: Cell::new((0, 0)),
-            pointer: Cell::new((0, 0)),
+            pointer: Cell::new(None),
             buttons: Cell::new(0),
             no_wheel: Cell::new(false),
             break_down: Cell::new(false),
@@ -362,7 +339,7 @@ impl SessionWindow {
             field: Cell::new(None),
             bar: RefCell::new(None),
         });
-        this.create(width, height);
+        this.create(source);
         let hwnd = this.hwnd.get();
         let (minimized, restored, closed) = (Rc::downgrade(&this), Rc::downgrade(&this), Rc::downgrade(&this));
         let bar = ConnectionBar::new(
@@ -398,7 +375,6 @@ impl SessionWindow {
             let menu = GetSystemMenu(hwnd, false);
             for (id, text) in [
                 (FULL_SCREEN, w!("&Full screen\tCtrl+Alt+Break")),
-                (FIT, w!("Fit &session to window")),
                 (REFRESH, w!("&Refresh")),
                 (DISCONNECT, w!("&Disconnect")),
             ] {
@@ -406,7 +382,6 @@ impl SessionWindow {
             }
             let _ = InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND | MF_SEPARATOR, 0, None);
         }
-        this.set_fit(this.fit.get());
         if this.connection.fullscreen {
             this.set_fullscreen(true);
         }
@@ -419,15 +394,17 @@ impl SessionWindow {
         this
     }
 
-    /// Creates the window with this client size, centred in the work area.
-    fn create(self: &Rc<Self>, width: i32, height: i32) {
+    fn create(self: &Rc<Self>, source: Option<HWND>) {
         let style = WS_OVERLAPPEDWINDOW;
-        let mut rect = RECT { left: 0, top: 0, right: width, bottom: height };
+        let status = self.session().status();
+        let mut rect = RECT {
+            left: 0, top: 0, right: status.width as i32, bottom: status.height as i32,
+        };
         unsafe {
-            let _ = AdjustWindowRectExForDpi(&mut rect, style, false, WINDOW_EX_STYLE(0), GetDpiForSystem());
+            let _ = AdjustWindowRectExForDpi(&mut rect, style, false, WINDOW_EX_STYLE(0), monitor_dpi(source));
         }
-        let work = monitor(None).rcWork;
-        let (w, h) = size(&rect);
+        let work = monitor(source).rcWork;
+        let (w, h) = (size(&rect).0.min(size(&work).0), size(&rect).1.min(size(&work).1));
         let (x, y) = (work.left + (size(&work).0 - w) / 2, work.top + (size(&work).1 - h) / 2);
         let title = format!("{} - RMDE", self.connection.computer);
         let hwnd = ui::create_window(self, CLASS, WINDOW_EX_STYLE(0), style, &title, (x, y, w, h), None);
@@ -469,21 +446,6 @@ impl SessionWindow {
         let percent = crate::file_transfer::percent(&session);
         if self.transfer.replace(percent) != percent || changed {
             self.show_status(&status);
-        }
-        // A session that closed before the window opened (a quick takeover)
-        // sizes the window too.
-        let first = match status.state {
-            State::Attached => true,
-            State::Closed => previous.is_none() && status.generation > 0,
-            State::Connecting => false,
-        };
-        if changed && first {
-            if status.resize {
-                // The window may have changed while connecting.
-                self.size_changed();
-            } else {
-                self.size_window(status.width, status.height);
-            }
         }
         if changed {
             match status.state {
@@ -702,78 +664,6 @@ impl SessionWindow {
         }
         self.update_hook(self.active());
         self.layout();
-        self.size_changed();
-    }
-
-    fn set_fit(self: &Rc<Self>, fit: bool) {
-        self.fit.set(fit);
-        unsafe {
-            let check = if fit { MF_CHECKED } else { MF_UNCHECKED };
-            CheckMenuItem(GetSystemMenu(self.hwnd.get(), false), FIT as u32, (MF_BYCOMMAND | check).0);
-        }
-        self.layout();
-        self.size_changed();
-    }
-
-    /// Without resize-v1, sizes the window to the desktop on the first
-    /// attach, within the work area; scrollbars cover the rest. In full
-    /// screen, that is the size it leaves full screen at.
-    fn size_window(&self, width: u32, height: u32) {
-        if self.sized.replace(true) {
-            return;
-        }
-        let hwnd = self.hwnd.get();
-        let mut rect = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
-        unsafe {
-            // Full screen drops the frame; the size is for the window with it.
-            let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32) | WS_OVERLAPPEDWINDOW;
-            let _ = AdjustWindowRectExForDpi(&mut rect, style, false, WINDOW_EX_STYLE(0), GetDpiForWindow(hwnd));
-        }
-        let work = monitor(Some(hwnd)).rcWork;
-        let (w, h) = (size(&rect).0.min(size(&work).0), size(&rect).1.min(size(&work).1));
-        let (x, y) = (work.left + (size(&work).0 - w) / 2, work.top + (size(&work).1 - h) / 2);
-        if self.fullscreen.get() {
-            // The placement is in workspace coordinates, from the work area.
-            let screen = monitor(Some(hwnd)).rcMonitor;
-            let (dx, dy) = (work.left - screen.left, work.top - screen.top);
-            let mut placement = self.placement.get();
-            placement.rcNormalPosition = RECT { left: x - dx, top: y - dy, right: x - dx + w, bottom: y - dy + h };
-            self.placement.set(placement);
-            return;
-        }
-        unsafe {
-            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-    }
-
-    /// Restarts the debounce for one desktop_size request. *Fit session to
-    /// window* keeps the desktop's size.
-    fn size_changed(&self) {
-        if !self.fit.get() {
-            unsafe { SetTimer(Some(self.hwnd.get()), RESIZE, RESIZE_DEBOUNCE, None) };
-        }
-    }
-
-    fn request_size(&self) {
-        let Some(size) = self.content_size() else {
-            return;
-        };
-        if self.requested.get() != Some(size) && self.session().desktop_size(size).is_ok() {
-            self.requested.set(Some(size));
-        }
-    }
-
-    /// The desktop size to ask for: the client area's without its
-    /// scrollbars, which come and go with the desktop, or the monitor's in
-    /// full screen. Smaller windows get scrollbars.
-    fn content_size(&self) -> Option<DesktopSize> {
-        let hwnd = self.hwnd.get();
-        if self.fullscreen.get() {
-            let (w, h) = size(&monitor(Some(hwnd)).rcMonitor);
-            return Some(DesktopSize::fit(w as u32, h as u32));
-        }
-        let (w, h) = self.unscrolled_size();
-        (w > 0 && h > 0).then(|| DesktopSize::fit(w as u32, h as u32))
     }
 
     /// The client size without the scrollbars that are showing.
@@ -801,14 +691,12 @@ impl SessionWindow {
         size(&rect)
     }
 
-    /// 1:1 in a window smaller than the desktop scrolls; fit and full
-    /// screen don't. Showing a scrollbar resizes the client area, which
-    /// comes back here; a desktop that fits once they are gone hides them.
+    /// Account for both scrollbars when testing whether the desktop fits.
     fn layout(&self) {
         let hwnd = self.hwnd.get();
         let desktop = self.image.borrow().as_ref().map_or((0, 0), |i| (i.width as i32, i.height as i32));
         let (uw, uh) = self.unscrolled_size();
-        let scrolls = !self.fit.get() && !self.fullscreen.get() && (desktop.0 > uw || desktop.1 > uh);
+        let scrolls = !self.fullscreen.get() && (desktop.0 > uw || desktop.1 > uh);
         for (bar, length) in [(SB_HORZ, desktop.0), (SB_VERT, desktop.1)] {
             // Read each time: the first bar may have shrunk the client area.
             let (cw, ch) = self.client_size();
@@ -823,10 +711,7 @@ impl SessionWindow {
             };
             unsafe { SetScrollInfo(hwnd, bar, &info, true) };
         }
-        self.scroll.set((self.scroll_position(SB_HORZ), self.scroll_position(SB_VERT)));
-        unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
+        self.update_viewport();
     }
 
     fn scroll_position(&self, bar: SCROLLBAR_CONSTANTS) -> i32 {
@@ -872,26 +757,30 @@ impl SessionWindow {
             ..Default::default()
         };
         unsafe { SetScrollInfo(self.hwnd.get(), bar, &info, true) };
+        self.update_viewport();
+    }
+
+    fn update_viewport(&self) {
         self.scroll.set((self.scroll_position(SB_HORZ), self.scroll_position(SB_VERT)));
+        if self.state.get() == Some(State::Attached) {
+            self.update_field(&self.session());
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd.get()), None, false);
         }
     }
 
-    /// Client pixels per desktop pixel, and the desktop's top-left corner
-    /// in the client. Fit and full screen centre it.
+    /// Device pixels per desktop pixel, and the rendered top-left corner.
     fn placement(&self) -> Option<(f64, i32, i32)> {
         let (dw, dh) = self.image.borrow().as_ref().map(|i| (i.width as i32, i.height as i32))?;
         let (cw, ch) = self.client_size();
-        if self.fit.get() {
+        if self.fullscreen.get() {
             let scale = (f64::from(cw) / f64::from(dw)).min(f64::from(ch) / f64::from(dh));
             if scale <= 0.0 {
                 return None;
             }
             let length = |v: i32| (f64::from(v) * scale).round() as i32;
             Some((scale, (cw - length(dw)) / 2, (ch - length(dh)) / 2))
-        } else if self.fullscreen.get() {
-            Some((1.0, ((cw - dw) / 2).max(0), ((ch - dh) / 2).max(0)))
         } else {
             let (x, y) = self.scroll.get();
             Some((1.0, -x, -y))
@@ -907,14 +796,17 @@ impl SessionWindow {
     }
 
     /// Client to desktop coordinates.
-    fn desktop_point(&self, (x, y): (i32, i32)) -> (i32, i32) {
-        let Some((scale, left, top)) = self.placement() else {
-            return (0, 0);
-        };
-        (
-            (f64::from(x - left) / scale).floor() as i32,
-            (f64::from(y - top) / scale).floor() as i32,
-        )
+    fn desktop_point(&self, (x, y): (i32, i32)) -> Option<(i32, i32)> {
+        let (scale, left, top) = self.placement()?;
+        let image = self.image.borrow();
+        let image = image.as_ref()?;
+        let point = crate::display::hit_test(
+            (f64::from(x - left) / scale, f64::from(y - top) / scale),
+            (image.width, image.height),
+            self.buttons.get() != 0,
+        );
+        self.pointer.set(point);
+        point
     }
 
     fn schedule_repaint(&self) {
@@ -963,7 +855,7 @@ impl SessionWindow {
         let Some((scale, left, top)) = self.placement() else {
             return;
         };
-        // One pixel more around a scaled rectangle, which blends its neighbours.
+        // Include both edges when the scaled rectangle lands between pixels.
         let at = |v: u32, origin: i32, up: bool| {
             let v = f64::from(v) * scale;
             origin + if up { v.ceil() as i32 + 1 } else { v.floor() as i32 - 1 }
@@ -1003,8 +895,8 @@ impl SessionWindow {
         }
     }
 
-    /// Draws the desktop's part under `part` (client coordinates): 1:1, or
-    /// the source rectangle rounded outward and stretched with HALFTONE.
+    /// BeginPaint clips the blit to the update region. Keep the same origin
+    /// for every scaled repaint so fractional updates sample identical pixels.
     fn draw(&self, hdc: HDC, image: &Image, part: RECT, (scale, left, top): (f64, i32, i32)) {
         unsafe {
             if scale == 1.0 {
@@ -1012,27 +904,14 @@ impl SessionWindow {
                 let _ = BitBlt(hdc, part.left, part.top, w, h, Some(image.dc), part.left - left, part.top - top, SRCCOPY);
                 return;
             }
-            let source = |v: i32, origin: i32, limit: u32, up: bool| {
-                let v = f64::from(v - origin) / scale;
-                (if up { v.ceil() } else { v.floor() } as i32).clamp(0, limit as i32)
-            };
-            let (x0, x1) = (source(part.left, left, image.width, false), source(part.right, left, image.width, true));
-            let (y0, y1) = (source(part.top, top, image.height, false), source(part.bottom, top, image.height, true));
-            let to = |v: i32, origin: i32| origin + (f64::from(v) * scale).round() as i32;
-            SetStretchBltMode(hdc, HALFTONE);
-            let _ = SetBrushOrgEx(hdc, 0, 0, None);
+            // Integer zoom repeats whole pixels. HALFTONE can change its
+            // sampling grid on a clipped update.
+            SetStretchBltMode(hdc, COLORONCOLOR);
             let _ = StretchBlt(
-                hdc,
-                to(x0, left),
-                to(y0, top),
-                to(x1, left) - to(x0, left),
-                to(y1, top) - to(y0, top),
-                Some(image.dc),
-                x0,
-                y0,
-                x1 - x0,
-                y1 - y0,
-                SRCCOPY,
+                hdc, left, top,
+                (f64::from(image.width) * scale).round() as i32,
+                (f64::from(image.height) * scale).round() as i32,
+                Some(image.dc), 0, 0, image.width as i32, image.height as i32, SRCCOPY,
             );
         }
     }
@@ -1073,16 +952,15 @@ impl SessionWindow {
                 bar.summon();
             }
         }
-        let (x, y) = self.desktop_point(at);
-        self.pointer.set((x, y));
-        let _ = self.session().pointer_move(x, y);
+        if let Some((x, y)) = self.desktop_point(at) {
+            let _ = self.session().pointer_move(x, y);
+        }
     }
 
     /// BTN_LEFT, BTN_RIGHT or BTN_MIDDLE; held buttons keep the capture,
     /// so a drag continues outside the window.
     fn button(&self, code: u16, pressed: bool, at: (i32, i32)) {
-        let (x, y) = self.desktop_point(at);
-        self.pointer.set((x, y));
+        let Some((x, y)) = self.desktop_point(at) else { return };
         let bit = 1 << (code - 272);
         let held = self.buttons.get();
         unsafe {
@@ -1108,7 +986,7 @@ impl SessionWindow {
             return;
         }
         let (dx, dy) = if horizontal { (delta, 0) } else { (0, -delta) };
-        let (x, y) = self.pointer.get();
+        let Some((x, y)) = self.pointer.get() else { return };
         if let Err(error) = self.session().wheel(x, y, dx, dy) {
             if error == "host lacks wheel-v1" {
                 self.no_wheel.set(true);
@@ -1117,6 +995,8 @@ impl SessionWindow {
     }
 
     fn focus_lost(&self) {
+        self.buttons.set(0);
+        self.pointer.set(None);
         let session = self.session();
         let _ = session.release_all();
     }
@@ -1136,10 +1016,9 @@ impl SessionWindow {
 
     pub fn reconnect(self: &Rc<Self>) {
         let mut target = self.target.clone();
-        target.desktop_size = self.content_size().or(target.desktop_size);
+        target.desktop_size = Some(desktop_size(&self.connection, Some(self.hwnd.get())));
         match Session::connect(target.clone(), self.notify.clone()) {
             Ok(session) => {
-                self.requested.set(target.desktop_size);
                 let old = std::mem::replace(&mut *self.sessions.lock().unwrap(), Arc::new(session));
                 old.close();
                 self.state.set(None);
@@ -1181,7 +1060,6 @@ impl ui::Window for SessionWindow {
             WM_SIZE => {
                 if wparam.0 as u32 != SIZE_MINIMIZED {
                     self.layout();
-                    self.size_changed();
                 }
             }
             WM_DPICHANGED => {
@@ -1202,22 +1080,13 @@ impl ui::Window for SessionWindow {
                 let _ = DefWindowProcW(hwnd, msg, wparam, lparam);
                 ui::modal_wakes(hwnd, false);
             },
-            WM_TIMER => match wparam.0 {
-                REPAINT => {
-                    unsafe {
-                        let _ = KillTimer(Some(hwnd), REPAINT);
-                    }
-                    self.repaint_due.set(false);
-                    self.repaint();
+            WM_TIMER if wparam.0 == REPAINT => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), REPAINT);
                 }
-                RESIZE => {
-                    unsafe {
-                        let _ = KillTimer(Some(hwnd), RESIZE);
-                    }
-                    self.request_size();
-                }
-                _ => return None,
-            },
+                self.repaint_due.set(false);
+                self.repaint();
+            }
             WM_ENTERMENULOOP | WM_EXITMENULOOP => {
                 ui::modal_wakes(hwnd, msg == WM_ENTERMENULOOP);
                 return None;
@@ -1252,7 +1121,6 @@ impl ui::Window for SessionWindow {
             }
             WM_SYSCOMMAND => match wparam.0 & 0xfff0 {
                 FULL_SCREEN => self.set_fullscreen(true),
-                FIT => self.set_fit(!self.fit.get()),
                 REFRESH => {
                     let _ = self.session().refresh();
                 }

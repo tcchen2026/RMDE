@@ -4,6 +4,7 @@
 //! five tabs. Positions are 96-DPI pixels; the dialog is 500 wide.
 use super::ui::{self, Brushes, Fonts, IDCANCEL, IDOK};
 use crate::connections::{Connection, Keys, PROFILES};
+use crate::display::Display;
 use crate::login::{self, Logins};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -22,7 +23,7 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WIDTH: i32 = 500;
@@ -41,7 +42,8 @@ const IDENTITY: i32 = 112;
 const BROWSE: i32 = 113;
 const FULL_SCREEN: i32 = 120;
 const WINDOW: i32 = 121;
-const FIT: i32 = 122;
+const RESOLUTION: i32 = 122;
+const SCALE: i32 = 125;
 const BAR: i32 = 123;
 const GLASS: i32 = 124;
 const KEYS: i32 = 130;
@@ -102,7 +104,10 @@ impl State {
             );
             ui::set_checked(self.item(FULL_SCREEN), c.fullscreen);
             ui::set_checked(self.item(WINDOW), !c.fullscreen);
-            ui::set_checked(self.item(FIT), c.fit);
+            let (resolution, scale) = c.display.indices();
+            ui::send(self.item(RESOLUTION), CB_SETCURSEL, resolution, 0);
+            ui::send(self.item(SCALE), CB_SETCURSEL, scale, 0);
+            self.update_scale();
             ui::set_checked(self.item(GLASS), c.glass);
             ui::set_checked(self.item(BAR), c.connection_bar);
             let keys = Keys::ALL.iter().position(|k| k.0 == c.keys).unwrap_or(0);
@@ -114,6 +119,11 @@ impl State {
             ui::set_text(self.item(PORT), &port.map_or(String::new(), |p| p.to_string()));
             ui::set_text(self.item(REMOTE_COMMAND), c.remote_command.as_deref().unwrap_or(""));
         });
+    }
+
+    fn update_scale(&self) {
+        let auto = ui::send(self.item(RESOLUTION), CB_GETCURSEL, 0, 0).0 == 0;
+        unsafe { let _ = EnableWindow(self.item(SCALE), auto); }
     }
 
     /// The same validation as the GTK dialog.
@@ -128,7 +138,7 @@ impl State {
             remote_command: text(REMOTE_COMMAND),
             profile: PROFILES[selected(PROFILE) % PROFILES.len()].0,
             fullscreen: ui::checked(self.item(FULL_SCREEN)),
-            fit: ui::checked(self.item(FIT)),
+            display: Display::selected(selected(RESOLUTION), selected(SCALE)),
             glass: ui::checked(self.item(GLASS)),
             connection_bar: ui::checked(self.item(BAR)),
             keys: Keys::ALL[selected(KEYS) % Keys::ALL.len()].0,
@@ -277,6 +287,10 @@ impl State {
                 if !self.syncing.get() {
                     self.computer_changed(id);
                 }
+                Some(1)
+            }
+            (RESOLUTION, CBN_SELCHANGE) => {
+                self.update_scale();
                 Some(1)
             }
             (id, CBN_SELCHANGE) if COMPUTER.contains(&id) => {
@@ -498,13 +512,20 @@ impl State {
             );
         });
         let display = page(&|| {
-            group("Display configuration", (28, 110, 444, 128));
-            check(FULL_SCREEN, "&Full screen", true, true, (44, 134, 400, 22));
-            check(WINDOW, "&Window", true, false, (44, 158, 400, 22));
-            check(FIT, "Fit &session to window", false, true, (44, 182, 400, 22));
-            check(GLASS, "Enable glass effec&ts", false, false, (44, 206, 400, 22));
-            group("Connection bar", (28, 248, 444, 56));
-            check(BAR, "Display the connection &bar when I use the full screen", false, false, (44, 272, 412, 22));
+            let resolutions = Display::resolution_names();
+            let scales = Display::scale_names();
+            let sizes: Vec<_> = resolutions.iter().map(String::as_str).collect();
+            let factors: Vec<_> = scales.iter().map(String::as_str).collect();
+            group("Remote desktop", (28, 110, 444, 100));
+            label("&Resolution:", (44, 134, 120, 20));
+            combo(RESOLUTION, false, &sizes, (176, 130, 280, 242));
+            label("DPI &scaling:", (44, 168, 120, 20));
+            combo(SCALE, false, &factors, (176, 164, 280, 210));
+            group("View", (28, 220, 444, 126));
+            check(FULL_SCREEN, "&Full screen (fit)", true, true, (44, 242, 200, 22));
+            check(WINDOW, "&Window (1:1)", true, false, (250, 242, 190, 22));
+            check(BAR, "Show the connection &bar in full screen", false, true, (44, 275, 412, 22));
+            check(GLASS, "Enable glass effec&ts", false, false, (44, 306, 400, 22));
         });
         let key_names: Vec<&str> = Keys::ALL.iter().map(|k| k.2).collect();
         let resources = page(&|| {

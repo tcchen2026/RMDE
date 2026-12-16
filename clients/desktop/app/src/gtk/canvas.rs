@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The remote desktop as a grid of tile textures: a repaint copies and
-//! uploads only the tiles whose pixels changed. 1:1 is in device pixels, so
-//! a HiDPI screen shows the desktop unscaled. Fit scales it into the
-//! widget, letterboxed.
+//! uploads only changed tiles. Windowed pixels are 1:1 on every display.
+//! Full screen fits the complete desktop without changing its aspect ratio.
 use gtk::{gdk, glib, graphene, prelude::*, subclass::prelude::*};
 use gtk4 as gtk;
 use rdcore::Frame;
@@ -46,7 +45,6 @@ mod imp {
     pub struct Canvas {
         pub tiles: RefCell<Tiles>,
         pub fit: Cell<bool>,
-        pub center: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -98,9 +96,8 @@ glib::wrapper! {
 }
 
 impl Canvas {
-    pub fn new(fit: bool) -> Self {
+    pub fn new() -> Self {
         let canvas: Self = glib::Object::new();
-        canvas.imp().fit.set(fit);
         // A new scale changes the logical size of 1:1.
         canvas.connect_scale_factor_notify(|canvas| canvas.queue_resize());
         canvas
@@ -124,11 +121,6 @@ impl Canvas {
     pub fn set_fit(&self, fit: bool) {
         self.imp().fit.set(fit);
         self.queue_resize();
-    }
-
-    /// Centres a desktop smaller than the widget, as full screen does.
-    pub fn set_center(&self, center: bool) {
-        self.imp().center.set(center);
         self.queue_draw();
     }
 
@@ -150,7 +142,7 @@ impl Canvas {
         };
         // Whole device pixels keep 1:1 exact.
         let offset = |space: f64, length: f64| {
-            if fit || imp.center.get() {
+            if fit {
                 (((space - length * scale) / 2.0).max(0.0) * device).floor() / device
             } else {
                 0.0
@@ -160,13 +152,12 @@ impl Canvas {
     }
 
     /// Widget to desktop coordinates.
-    pub fn desktop_point(&self, x: f64, y: f64) -> (i32, i32) {
-        let Some((scale, left, top)) = self.placement() else {
-            return (0, 0);
-        };
-        (
-            ((x - left) / scale).floor() as i32,
-            ((y - top) / scale).floor() as i32,
+    pub fn desktop_point(&self, x: f64, y: f64, drag: bool) -> Option<(i32, i32)> {
+        let (scale, left, top) = self.placement()?;
+        crate::display::hit_test(
+            ((x - left) / scale, (y - top) / scale),
+            self.desktop_size(),
+            drag,
         )
     }
 

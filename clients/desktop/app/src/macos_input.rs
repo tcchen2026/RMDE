@@ -12,16 +12,14 @@ pub struct Placement {
 }
 
 impl Placement {
-    /// Work in backing pixels. Keep the entire desktop reachable while
-    /// waiting for a resize, or if a small server caps the desktop size.
+    /// Windowed content scrolls at 1:1. Only full screen scales the image.
     pub fn new(screen: (u32, u32), drawable: (f64, f64), fit: bool) -> Option<Self> {
         let (w, h) = (f64::from(screen.0), f64::from(screen.1));
         let (dw, dh) = drawable;
         if w == 0.0 || h == 0.0 || dw < 1.0 || dh < 1.0 || !dw.is_finite() || !dh.is_finite() {
             return None;
         }
-        let scale = (dw / w).min(dh / h);
-        let scale = if fit { scale } else { scale.min(1.0) };
+        let scale = if fit { (dw / w).min(dh / h) } else { 1.0 };
         Some(Self {
             left: ((dw - w * scale) / 2.0).floor().max(0.0),
             top: ((dh - h * scale) / 2.0).floor().max(0.0),
@@ -32,19 +30,11 @@ impl Placement {
     }
 
     pub fn point(self, x: f64, y: f64, drag: bool) -> Option<(i32, i32)> {
-        let (x, y) = (x - self.left, y - self.top);
-        if !x.is_finite()
-            || !y.is_finite()
-            || (!drag && (x < 0.0 || y < 0.0 || x >= self.width || y >= self.height))
-        {
-            return None;
-        }
-        let axis = |p: f64, size: f64| {
-            (p / self.scale)
-                .floor()
-                .clamp(0.0, (size / self.scale).round() - 1.0) as i32
-        };
-        Some((axis(x, self.width), axis(y, self.height)))
+        crate::display::hit_test(
+            ((x - self.left) / self.scale, (y - self.top) / self.scale),
+            ((self.width / self.scale).round() as u32, (self.height / self.scale).round() as u32),
+            drag,
+        )
     }
 
     pub fn caret(self, (x, y, w, h): (i32, i32, i32, i32)) -> (f64, f64, f64, f64) {
@@ -123,6 +113,10 @@ mod tests {
         assert_eq!(p.point(928.0, 380.0, false), None);
         assert_eq!(p.point(9999.0, -100.0, true), Some((319, 0)));
         assert_eq!(p.point(f64::NAN, 0.0, true), None);
+        let clipped = Placement::new((1920, 1080), (960.0, 540.0), false).unwrap();
+        assert_eq!(clipped.scale, 1.0);
+        let full = Placement::new((1920, 1080), (960.0, 540.0), true).unwrap();
+        assert_eq!(full.scale, 0.5);
         let p = Placement::new((320, 200), (1000.0, 500.0), true).unwrap();
         assert_eq!(p.point(500.0, 250.0, false), Some((160, 100)));
         assert_eq!(p.caret((160, 100, 0, 12)), (500.0, 250.0, 2.5, 30.0));

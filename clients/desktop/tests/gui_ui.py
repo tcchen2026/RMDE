@@ -10,13 +10,10 @@ transport, so no account is needed:
 2. Progress: Cancel returns to the dialog. Error: Details holds ssh's
    messages, OK returns to the dialog; from the command line, exit 1.
    Closing the dialog without connecting removes the control file.
-3. Full screen, under xfwm4: the desktop takes the monitor's size, the
-   connection bar drops down from the top edge, Alt+Tab goes to the remote
-   desktop only in full screen, and Ctrl+Alt+Break and the bar's restore
-   button toggle the window. In the window menu, Fit stops resize requests
-   and Disconnect asks first.
-4. HiDPI (GDK_SCALE=2): 1:1 is in device pixels, and HELLO asks for the
-   window's size in device pixels.
+3. Full screen under xfwm4 uses a 150% virtual desktop. Ctrl+Alt+Break
+   and the bar's restore button keep its size. Check pointer mapping, key
+   routing, scrolling and the Disconnect prompt.
+4. HiDPI (GDK_SCALE=2) halves the automatic resolution. Windows are 1:1.
 5. BBR advice: after a session whose host reported another TCP congestion
    control, a message follows the session window; hidden, it stays away
    for that computer for 30 days.
@@ -135,7 +132,7 @@ def check_dialog(directory):
     saved = json.loads(path.read_text())['recent']
     expected = dict(computer='fixture', identity=None, port=None,
                     remote_command='~/.rmde/rmde-server serve-stdio', profile='medium',
-                    fullscreen=False, fit=False, glass=False, connection_bar=True, keys='fullscreen', clipboard=True)
+                    fullscreen=False, resolution='auto', scale='auto', glass=False, connection_bar=True, keys='fullscreen', clipboard=True)
     assert saved == [expected], saved
     # The next start offers the last connection; Enter connects to it.
     client = Client(directory, env=env)
@@ -236,9 +233,7 @@ def check_glass(directory):
                 press(dialog, 'alt+o')
                 wait_for(lambda: geometry(dialog)[3] > 400, 'Show Options did not open')
                 time.sleep(.3)
-                click_in(dialog, 142, 96)
-                time.sleep(.3)
-                click_in(dialog, 52, 265)
+                press(dialog, 'alt+d', 'alt+t')
                 screenshot(dialog, 'options-glass')
             keys(dialog, 'alt+c')
             find_window('^alice@glass-test - RMDE$')
@@ -359,13 +354,15 @@ def check_fullscreen(directory):
     try:
         time.sleep(1)
         xdotool('mousemove', 900, 600)
-        client = Client(directory, '--fullscreen', 'resize', env=env)
+        client = Client(directory, '--fullscreen', '--scale', '150%', 'resize', env=env)
         window = find_window('^resize - RMDE$')
         control = client.connect()
         control.request('wait', media_frames=16)
         wait_for(lambda: geometry(window) == (0, 0, *SCREEN), 'not full screen')
-        assert client.hello_size() == SCREEN, client.hello_size()
-        golden(window)
+        assert client.hello_size() == (1280, 800), client.hello_size()
+        click_in(window, 150, 75)
+        wait_for(lambda: any(c.get('kind') == 'button' and (c['x'],c['y']) == (100,50)
+                             for c in client.commands()), 'scaled pointer missed its desktop pixel')
         # The bar hides; the top edge brings it back.
         blue = bytes([0xbd, 0x65, 0x00])  # the accent, #0065bd
         bar = lambda: region(capture(window), SCREEN[0] // 2 - 100, 4, 1, 1) == blue
@@ -378,11 +375,9 @@ def check_fullscreen(directory):
         wait_for(lambda: len(key_commands(client, 15)) == 2, 'Alt+Tab did not reach the remote desktop')
         xdotool('mousemove', 900, 600)
         keys(window, 'ctrl+alt+Pause')
-        wait_for(lambda: geometry(window)[2:] == (1536, 960), 'Ctrl+Alt+Break did not restore the window')
+        wait_for(lambda: geometry(window)[2] == 1280, 'Ctrl+Alt+Break did not restore the 1:1 window')
         width, height = geometry(window)[2:]
-        wait_for(lambda: any(c['op'] == 'desktop_size' for c in client.commands()), 'no desktop_size')
-        request = [c for c in client.commands() if c['op'] == 'desktop_size'][-1]
-        assert request['width'] == width and height - 60 < request['height'] < height, request
+        golden(window)
         assert not key_commands(client, 119), 'Ctrl+Alt+Break reached the remote desktop'
         screenshot(window, 'window-resize')
         # A window leaves Alt+Tab to the window manager.
@@ -391,32 +386,24 @@ def check_fullscreen(directory):
         assert len(key_commands(client, 15)) == 2, 'Alt+Tab reached the remote desktop from a window'
         keys(window, 'ctrl+alt+Pause')
         wait_for(lambda: geometry(window) == (0, 0, *SCREEN), 'Ctrl+Alt+Break did not go full screen')
-        wait_for(lambda: [c for c in client.commands() if c['op'] == 'desktop_size'][-1]['width'] == SCREEN[0],
-                 'full screen did not ask for the monitor size')
+        assert not any(c['op'] == 'desktop_size' for c in client.commands())
         # The bar's restore button, next to its close button at the right end.
         xdotool('mousemove', SCREEN[0] // 2, 0)
         wait_for(bar, 'the top edge does not show the bar')
         xdotool('mousemove', SCREEN[0] // 2 + 137, 12)
         xdotool('click', 1)
-        wait_for(lambda: geometry(window)[2:] == (1536, 960), 'restore did not leave full screen')
-        # The window menu, at the status line's right end: with Fit, a
-        # resize keeps the desktop's size; Disconnect asks first.
-        time.sleep(1)
-        requests = len([c for c in client.commands() if c['op'] == 'desktop_size'])
-        click_in(window, width - 16, height - 10)
-        time.sleep(.3)
-        xdotool('key', 's')
-        time.sleep(.3)
-        xdotool('windowsize', '--sync', window, 1200, 800)
-        time.sleep(1)
-        assert len([c for c in client.commands() if c['op'] == 'desktop_size']) == requests, 'Fit resized'
-        screenshot(window, 'window-menu-fit')
-        click_in(window, 1200 - 16, 800 - 10)
+        wait_for(lambda: geometry(window)[2] == width, 'restore did not leave full screen')
+        xdotool('windowsize', '--sync', window, 1200, 720)
+        time.sleep(.6)
+        assert not any(c['op'] == 'desktop_size' for c in client.commands())
+        golden(window)
+        screenshot(window, 'window-scrollbars')
+        click_in(window, 1200 - 16, 720 - 10)
         time.sleep(.3)
         xdotool('key', 'd')
         keys(find_window('^RMDE$'), 'Return')
         client.wait_exit()
-        return dict(hello=list(SCREEN), restored=[width, height], request=request)
+        return dict(hello=[1280,800], restored=[width, height])
     finally:
         if client:
             client.close()
@@ -440,9 +427,9 @@ def check_hidpi(directory):
     try:
         window = find_window('^resize - RMDE$')
         client.connect().request('wait', media_frames=16)
-        assert geometry(window)[2:] == (1536, 960), geometry(window)
         width, height = client.hello_size()
-        assert width == 1536 and 960 - 120 < height < 960 and height % 2 == 0, (width, height)
+        assert (width, height) == (960, 600), (width, height)
+        assert geometry(window)[2] == 960, geometry(window)
         golden(window)
     finally:
         client.close()
@@ -495,6 +482,37 @@ def check_bbr(directory):
     return dict(days=round(days, 3))
 
 
+def check_display(directory):
+    """Select fractional DPI and a fixed resolution, then reconnect from history."""
+    for first in (True, False):
+        client = Client(directory, env=environment(directory))
+        try:
+            dialog = find_window('^RMDE Connection$')
+            if first:
+                press(dialog, 'alt+m', 'ctrl+a')
+                xdotool('type', '--delay', 10, 'fixture')
+                press(dialog, 'alt+o')
+                wait_for(lambda: geometry(dialog)[3] > 400, 'Show Options did not open')
+                time.sleep(.3)
+                press(dialog, 'alt+d', 'alt+w')
+                for row, steps in [(216, 3), (175, 2)]:
+                    click_in(dialog, 220, row)
+                    time.sleep(.25)
+                    for key in ['Home', *(['Down'] * steps), 'Return']:
+                        xdotool('key', key)
+                    time.sleep(.3)
+                screenshot(dialog, 'options-resolution')
+            keys(dialog, 'alt+c')
+            find_window('^fixture - RMDE$')
+            client.connect().request('wait', media_frames=16)
+            assert client.hello_size() == (1280, 720), client.hello_size()
+        finally:
+            client.close()
+        recent = json.loads((directory / 'config/rdeclient/connections.json').read_text())['recent'][0]
+        assert recent['resolution'] == '1280x720' and recent['scale'] == '150%', recent
+    return dict(resolution=recent['resolution'], scale=recent['scale'])
+
+
 def main():
     assert os.environ.get('DISPLAY'), 'run under xvfb-run'
     (ROOT / 'tmp').mkdir(exist_ok=True)
@@ -506,7 +524,7 @@ def main():
         for name, check in (('dialog', check_dialog), ('progress_error', check_progress_and_error), ('login', check_login),
                             ('install', check_install), ('files', check_file_dialog), ('glass', check_glass),
                             ('fullscreen', check_fullscreen),
-                            ('hidpi', check_hidpi), ('bbr', check_bbr)):
+                            ('hidpi', check_hidpi), ('bbr', check_bbr), ('display', check_display)):
             results.append(dict(name=name, **check(directory)))
             print('PASS', name, flush=True)
         passed = True

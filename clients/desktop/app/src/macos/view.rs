@@ -10,7 +10,7 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 use objc2_metal::{MTLClearColor, MTLPixelFormat};
 use objc2_metal_kit::MTKView;
-use rdcore::{Cursor, DesktopSize, Field, Purpose, Session, State};
+use rdcore::{Cursor, Field, Purpose, Session, State};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ pub(super) struct DesktopState {
     logins: Cell<u32>,
     attached: Cell<bool>,
     frames: Cell<u64>,
-    requested: Cell<Option<DesktopSize>>,
+    desktop: Cell<(u32, u32)>,
     failed: Cell<bool>,
     modifiers: Cell<u128>,
     wheel: Cell<(f64, f64)>,
@@ -74,6 +74,12 @@ define_class!(
         #[unsafe(method(windowDidEndLiveResize:))]
         fn resized_live(&self, _: &NSNotification) { self.resize_desktop(); }
 
+        #[unsafe(method(windowDidEnterFullScreen:))]
+        fn entered_fullscreen(&self, _: &NSNotification) { self.resize_desktop(); }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn left_fullscreen(&self, _: &NSNotification) { self.resize_desktop(); }
+
         #[unsafe(method(windowDidChangeBackingProperties:))]
         fn changed_scale(&self, _: &NSNotification) { self.resize_desktop(); }
     }
@@ -82,7 +88,7 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn paint(&self, _: NSRect) {
             let state = self.ivars();
-            let result = state.renderer.borrow_mut().draw(self, &state.session, state.connection.fit);
+            let result = state.renderer.borrow_mut().draw(self, &state.session, self.fullscreen());
             match result {
                 Ok(Some(p)) => state.placement.set(Some(p)),
                 Ok(None) => {}
@@ -286,7 +292,7 @@ impl Desktop {
             attached: Cell::default(),
             failed: Cell::new(false),
             frames: Cell::default(),
-            requested: Cell::default(),
+            desktop: Cell::default(),
             field: Cell::default(),
             modifiers: Cell::default(),
             wheel: Cell::default(),
@@ -374,25 +380,28 @@ impl Desktop {
         let _ = self.ivars().session.pointer_button(x, y, code, pressed);
     }
 
+    fn fullscreen(&self) -> bool {
+        self.window().is_some_and(|w| w.styleMask().contains(NSWindowStyleMask::FullScreen))
+    }
+
     fn resize_desktop(&self) {
+        let Some(scroll) = self.enclosingScrollView() else { return };
+        let fullscreen = self.fullscreen();
+        if scroll.hasVerticalScroller() == fullscreen {
+            scroll.setHasVerticalScroller(!fullscreen);
+            scroll.setHasHorizontalScroller(!fullscreen);
+        }
+        // The document is the full 1:1 canvas. Only full screen follows the viewport.
+        let (width, height) = self.ivars().desktop.get();
+        let size = if fullscreen || width == 0 {
+            scroll.contentSize()
+        } else {
+            self.convertSizeFromBacking(NSSize::new(f64::from(width), f64::from(height)))
+        };
+        if self.frame().size != size {
+            self.setFrameSize(size);
+        }
         self.setNeedsDisplay(true);
-        let state = self.ivars();
-        if state.connection.fit || !state.attached.get() {
-            return;
-        }
-        let size = self.convertRectToBacking(self.bounds()).size;
-        if size.width < 1.0 || size.height < 1.0 {
-            return;
-        }
-        let target = DesktopSize::fit(size.width as u32, size.height as u32);
-        let status = state.session.status();
-        if status.resize
-            && state.requested.get() != Some(target)
-            && ((status.width, status.height) == (target.width, target.height)
-                || state.session.desktop_size(target).is_ok())
-        {
-            state.requested.set(Some(target));
-        }
     }
 
     /// Check the pasteboard before forwarding input, including menu clicks.
@@ -502,6 +511,9 @@ impl Desktop {
                 let _ = connections::remember(&path, &state.connection);
             }
             self.offer_clipboard();
+        }
+        let size = (status.width, status.height);
+        if state.desktop.replace(size) != size {
             self.resize_desktop();
         }
         let field = session.field().filter(|f| f.purpose != Purpose::Password);

@@ -161,8 +161,9 @@ before spawning a replacement. The child still takes its own exclusive lock.
 - Config comes from `~/.config/rdehost/session.json` (the passwd home): the
   Python host's keys plus `text_antialias` (default false; each attach
   then sets it from the client's profile, on for high only) and `autostart`, a list
-  of argv. Without the file, the desktop opens a built-in terminal
-  (`"autostart": [["builtin:terminal"]]`); `demo` (default false) starts
+  of argv. A new desktop starts with just the shell. To open Terminal
+  automatically, set `"autostart": [["builtin:terminal"]]`.
+  `demo` (default false) starts
   the `gtk-eight` test app. `server_max_bps` defaults to 10000000, the protocol's maximum, so
   the client's profile budget and `--speed` set the ceiling; an
   administrator can lower it.
@@ -287,7 +288,8 @@ built; on a Pi it would run zstd at level 1 with a 1 MiB window, and its
 CPU cost there is not measured yet.
 
 **Desktop size** defaults to 1280x720 on hosts with less than 1 GB of RAM,
-and a client's `resize-v1` request is capped at 1920x1080 there.
+and a client's `resize-v1` request is capped at 1920x1080 there. When
+capping a request, preserve the aspect ratio within the protocol limits.
 
 **Builds.** `rdehost` is a static musl binary for `x86_64` and ARMv6 (Pi
 Zero, `arm-unknown-linux-musleabihf`), so it runs on any Linux with

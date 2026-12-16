@@ -57,7 +57,33 @@ The same client binary links the system GTK 4 (4.0 or later) and glibc
 Before GTK 4.18, set `XKB_DEFAULT_LAYOUT` and optionally
 `XKB_DEFAULT_VARIANT` when the default US layout does not match.
 
+## Resolution and scaling
+
+Open **Show Options → Display** on Linux or Windows, or **Show Options**
+in the Mac Connection Center. RMDE remembers these choices for each login.
+
+- **Resolution** defaults to **Auto**. At sign-in RMDE divides the
+  monitor's physical pixel dimensions by **DPI scaling**. Auto uses the
+  current system scale. On a 3840×2160 display, 150% gives 2560×1440 and
+  200% gives 1920×1080. A fixed resolution such as 1280×720 ignores DPI.
+  For crisp pixel duplication on a 4K Windows display, select 200% or
+  a fixed 1920×1080 desktop.
+- **Full screen** fits the desktop to the monitor without stretching its
+  aspect ratio. Different aspect ratios leave bars along two edges.
+- **Window** shows one physical pixel per desktop pixel. Use the
+  scrollbars if the desktop is larger than the window. Resizing the
+  window or toggling full screen keeps applications in place.
+
+The server can limit the requested size. The maximum is 3840×2160,
+or 1920×1080 on hosts with less than 1 GiB of memory. Within those
+limits RMDE preserves the aspect ratio. A lower virtual resolution reduces the number of pixels the server needs to send.
+
 ## Disconnecting and switching computers
+
+A new desktop opens with the taskbar and no applications. Open Terminal
+from Start when needed. To start it automatically, add
+`"autostart": [["builtin:terminal"]]` to `~/.config/rdehost/session.json`.
+Changes to startup settings apply to the next new desktop.
 
 Choose **Start → Disconnect** to leave the desktop and its applications
 running in the background. Reconnect with the same Linux account to
@@ -171,9 +197,8 @@ See [Microsoft's installation instructions](https://learn.microsoft.com/en-us/wi
 
 **Show Options** has the same settings as on Linux. Run
 `rmde-client.exe --help` for command-line options.
-The window menu (click the icon in the title bar) has Full screen, Fit
-session to window, Refresh and Disconnect. Ctrl+Alt+Break toggles full
-screen.
+The window menu (click the icon in the title bar) has Full screen,
+Refresh and Disconnect. Ctrl+Alt+Break toggles full screen.
 
 Build it on Linux with `make client-windows`, which needs Rust's
 `x86_64-pc-windows-gnu` target and mingw-w64. The standalone executable
@@ -311,8 +336,9 @@ clear the Remote command field under Advanced. The examples in
 `server/deploy/` use a manual installation for sshd, `authorized_keys` and a systemd
 user unit. Run `rdeclient --help` to see all options. The default profile
 is medium. Try `--profile low` on connections below about 300 KB/s.
-`--speed` sets a bandwidth ceiling and defaults to automatic. Use `--fit`
-to scale the desktop to the window.
+`--speed` sets a bandwidth ceiling and defaults to automatic.
+For [display settings](#resolution-and-scaling), use `--resolution 1920x1080`
+for a preset or `--resolution auto --scale 150%` for a DPI override.
 
 ### Migrating from the retired Python host
 

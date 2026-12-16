@@ -43,6 +43,7 @@ Mac packages, see [Release](release.md).
 | Wire format, delivery, codec | `proto/src/`, `server/rdehost/src/{delivery,pacing}.rs`, `clients/desktop/core/src/model.rs` |
 | Shell, Files, Terminal, Notepad | `server/rdapps/src/`, `server/rdui/src/`, [Native UI](NATIVE.md), [Shell](DESKTOP.md) |
 | Mac session lifetime and Dock | `clients/desktop/app/src/macos/application.rs` owns the process. Each `view.rs` instance belongs to one window. |
+| Virtual resolution and DPI | `clients/desktop/app/src/display.rs` and the three native connection dialogs |
 | Native windows and settings | `clients/desktop/app/src/{gtk,win32,macos}/` and `connections.rs` |
 | File approval, SFTP | `proto/src/files.rs`, `server/rdehost/src/daemon/files.rs`, the client `file_transfer.rs` files and `core/src/{session/files,sftp}.rs` |
 
@@ -150,6 +151,11 @@ Apple signing service still need the [release checks](release.md#before-publicat
   cancellation and **Log Off**. A dismissed prompt must leave state intact.
 - Try the same input, damage and paste changes with native apps, a Wayland
   client and an X11 client. Do not optimize only for bundled apps.
+- Start an unconfigured desktop and check that it opens without applications.
+  At 3840×2160 and 200%, Auto must negotiate 1920×1080. Check the window
+  at 1:1, scroll to the lower right and toggle full screen. Its virtual
+  resolution must stay fixed. Use an explicit control request to test
+  live resolution changes.
 - Copy text remotely without changing focus. A local copy should transfer
   its contents only on demand. Check repeated pastes, a newer copy, and
   disabled sharing. Terminal must preview multiline and large pastes.

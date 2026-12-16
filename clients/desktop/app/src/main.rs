@@ -5,6 +5,7 @@ mod bbr;
 mod cli;
 mod connections;
 mod control;
+mod display;
 mod file_transfer;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod gtk;

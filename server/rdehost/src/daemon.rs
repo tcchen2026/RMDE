@@ -1796,14 +1796,15 @@ impl Host {
     }
 }
 
-/// resize-v1: the size the host grants; scale 2 waits for the client's HiDPI work.
+/// The client accounts for DPI in the requested dimensions. Wire scale stays at one.
 fn grant(request: DesktopSize, small: bool) -> DesktopSize {
-    let (width, height) = if small { (1920, 1080) } else { (3840, 2160) };
-    DesktopSize {
-        width: request.width.min(width),
-        height: request.height.min(height),
-        scale: 1,
+    if !small || (request.width <= 1920 && request.height <= 1080) {
+        return DesktopSize { scale: 1, ..request };
     }
+    // Preserve the monitor's shape when limiting a low-memory desktop.
+    let factor = (1920.0 / f64::from(request.width)).min(1080.0 / f64::from(request.height));
+    let even = |n| (f64::from(n) * factor / 2.0).round() as u32 * 2;
+    DesktopSize::fit(even(request.width), even(request.height))
 }
 fn range(value: &Value, key: &str, low: i64, high: i64) -> wire::Result<i64> {
     value[key]
@@ -1916,7 +1917,9 @@ mod tests {
         };
         assert_eq!(grant(size(3840, 2160, 2), false), size(3840, 2160, 1));
         assert_eq!(grant(size(3840, 2160, 1), true), size(1920, 1080, 1));
-        assert_eq!(grant(size(2560, 720, 1), true), size(1920, 720, 1));
+        assert_eq!(grant(size(2560, 720, 1), true), size(1920, 540, 1));
+        assert_eq!(grant(size(1920, 1200, 1), true), size(1728, 1080, 1));
+        assert_eq!(grant(size(3840, 480, 1), true), size(1920, 480, 1));
         assert_eq!(grant(size(640, 480, 1), true), size(640, 480, 1));
         for value in [
             json!({"width": 640, "height": 480, "scale": 1}),

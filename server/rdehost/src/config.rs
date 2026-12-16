@@ -68,13 +68,7 @@ impl Config {
             .open(path)
         {
             Ok(file) => file,
-            // A new user's desktop opens a terminal, from which anything starts.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    autostart: vec![vec!["builtin:terminal".into()]],
-                    ..Self::default()
-                })
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e.to_string()),
         };
         let metadata = file.metadata().map_err(|e| e.to_string())?;
@@ -209,6 +203,18 @@ impl Config {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn a_new_desktop_starts_empty_unless_autostart_is_configured() {
+        let missing = std::env::temp_dir().join(format!("no-session-{}.json", std::process::id()));
+        let uid = rustix::process::getuid().as_raw();
+        assert!(Config::load(&missing, uid).unwrap().applications().is_empty());
+        let example =
+            serde_json::from_str(include_str!("../../deploy/session.json.example")).unwrap();
+        assert!(Config::parse(example).unwrap().applications().is_empty());
+        let custom = Config::parse(json!({"autostart":[["builtin:terminal"]]})).unwrap();
+        assert_eq!(custom.applications(), vec![vec!["builtin:terminal"]]);
+    }
+
     #[test]
     fn default_speed_leaves_the_ceiling_to_the_client() {
         assert_eq!(Config::default().max_bps, 10000000);

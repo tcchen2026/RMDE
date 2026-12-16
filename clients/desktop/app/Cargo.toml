@@ -32,7 +32,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "block2", "NSAlert", "NSApplication", "NSBitmapImageRep", "NSButton", "NSCell", "NSComboBox", "NSControl",
     "NSCursor", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSImage", "NSMenu", "NSMenuItem",
     "NSPasteboard", "NSPasteboardItem", "NSSavePanel", "NSPanel", "NSResponder", "NSRunningApplication",
-    "NSScreen", "NSScrollView", "NSSecureTextField", "NSText", "NSTextField", "NSTextView",
+    "NSScreen", "NSScrollView", "NSScroller", "NSColor", "NSSecureTextField", "NSText", "NSTextField", "NSTextView",
     "NSImageRep", "NSPopUpButton", "objc2-core-foundation",
     "NSTextInputClient", "NSTextInputContext", "NSView", "NSWindow",
 ] }

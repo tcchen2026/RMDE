@@ -96,7 +96,7 @@ def check(engine, directory):
     with process(command, directory / 'engine.log') as daemon:
         wait_for(lambda: ready(engine), f'{engine} did not start', timeout=20)
         path = directory / 'control.json'
-        args = [CLIENT, '--window', '--fit',
+        args = [CLIENT, '--window',
                 '--control-file', str(path), '--ssh-program', str(TARGET / 'rdcore-fake-ssh'), 'ime']
         with process(args, directory / 'client.log') as client:
             wait_for(path.exists, 'no control file', timeout=20)

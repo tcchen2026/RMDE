@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! resize-v1: the desktop follows the client's window.
+//! resize-v1 negotiates a virtual desktop size at login or on request.
 use crate::wire::Result;
 use serde_json::{json, Value};
 
@@ -14,7 +14,7 @@ pub struct DesktopSize {
 }
 
 impl DesktopSize {
-    /// A window's size as a request: clamped to the ranges, rounded down to even.
+    /// Clamp requested dimensions to the protocol bounds and round down to even.
     pub fn fit(width: u32, height: u32) -> Self {
         Self {
             width: width.clamp(640, 3840) & !1,

@@ -388,8 +388,8 @@ preselect a destination. Selecting a saved entry restores its options.
 
 - **Show Options** opens five tabs.
   - **General**: Computer, User name, Identity file (Browse).
-  - **Display**: Full screen (default) or window; *Fit session to window*;
-    *Display the connection bar when I use the full screen* (on).
+  - **Display** offers resolution and DPI scaling (both Auto), full
+    screen (default) or a 1:1 window, and a connection bar (on).
     *Enable glass effects* is off by default. The saved
     connection's `glass` setting controls the HELLO offer.
   - **Local Resources**: *Apply key combinations* (Alt+Tab, Super/Windows
@@ -415,13 +415,11 @@ preselect a destination. Selecting a saved entry restores its options.
   pointer leaves, and comes back when the pointer touches the top edge.
   Ctrl+Alt+Break toggles full screen.
   The connection bar is implemented in each platform UI directory.
-- **Windowed** shows the desktop at 1:1 with scrollbars, or scaled to fit
-  (letterboxed) when *Fit session to window* is on. When the host offers
-  `resize-v1`, the desktop instead follows the window size, as mstsc's
-  dynamic resolution does, unless *Fit session to window* is on. In full
-  screen, the desktop takes the monitor's size. 1:1 is pixel exact. A
-  window menu offers Full screen, Fit session to window, Refresh and
-  Disconnect.
+- **Windowed** uses one physical pixel per desktop pixel. Scrollbars
+  expose content outside the viewport. **Full screen** scales the entire
+  desktop to fit, preserving the aspect ratio. Position the pointer and
+  input method using the same transform. Empty margins ignore clicks.
+  The window menu offers Full screen, Refresh and Disconnect.
 - Keys are physical: Linux evdev = hardware keycode - 8; Windows uses a scan
   code table. With `repeat-v1`, the system's key repeats are sent as
   repeats (`state` 2), and the remote apps don't repeat on their own;
@@ -465,10 +463,13 @@ preselect a destination. Selecting a saved entry restores its options.
 Settings and the recent list are stored in `~/.config/rdeclient/` (Windows:
 `%APPDATA%\rdeclient\`).
 
-A windowed session opens at 80% of the monitor; GTK 4 has no portable work
-area, and the margin leaves room for panels. With `resize-v1`, HELLO carries
-the content area's size (without the status line), and resizing sends one
-`desktop_size` 300 ms after the last change.
+`app/src/display.rs` determines the virtual resolution once per login.
+For Auto, divide physical monitor pixels by the system scale or the
+selected percentage. Fit the result within the protocol bounds and round
+to even pixels. A fixed preset takes precedence. HELLO carries the size
+with wire scale 1. The host can grant a smaller size. A window resize or
+full-screen toggle only changes the view. An explicit `desktop_size`
+control request can still renegotiate the live desktop via `resize-v1`.
 
 **Not yet possible with the host:** audio, drives and printers.
 
@@ -478,7 +479,7 @@ The macOS 13+ app shares `rdcore`, connection settings, askpass broker,
 control server and Unix wake socket with the desktop client. It defaults
 to `/usr/bin/ssh`. The AppKit panel uses an editable `NSComboBox` and a
 user name field. **Show Options** reveals the port, identity file, remote
-command, profile, full screen, fit, glass and clipboard settings.
+command, profile, resolution, DPI, full screen, glass and clipboard settings.
 Cancel is the default when SSH asks to trust an unknown host.
 
 - `macos/application.rs` owns one AppKit run loop. Its delegate retains
@@ -503,9 +504,8 @@ Cancel is the default when SSH asks to trust an unknown host.
   Uploads and draws share one queue with at most three commands in flight.
   The Metal shader embedded in the executable compiles at startup.
 - The viewport, pointer and IME caret use the same backing pixel coordinates.
-  Fit can enlarge the desktop. With fit off, a smaller desktop stays at
-  1:1 and a larger one scales down while waiting for a remote resize.
-  Live window dragging defers resize requests until the drag ends.
+  An `NSScrollView` holds the full Metal document at 1:1 in a window.
+  Full screen sizes the drawable to the viewport and lets Metal scale it.
 - Physical key codes map to evdev. The host starts with the US keymap.
   When the host reports a text field, `NSTextInputClient` keeps preedit
   local and forwards committed text. Password fields receive physical keys.
@@ -516,7 +516,7 @@ Cancel is the default when SSH asks to trust an unknown host.
 On a Mac, check the signed bundle with `codesign --verify --strict RMDE.app`.
 Test an SSH key and a password, unknown and changed host keys, takeover,
 clipboard copies and delayed paste requests, text composition, moving between
-Retina and non-Retina screens, fit, and full screen. Verify idle GPU
+Retina and non-Retina screens, scrolling and full screen. Verify idle GPU
 activity and texture uploads with Metal validation enabled.
 
 ## Windows UI (R6b)
@@ -547,18 +547,19 @@ that differ. Design by the Lead, 2026-10-29.
   question, takeover, host keys, passwords, the BBR advice) is one
   message box with an optional heading, check box, details, password
   field or moving bar.
-- **The window menu is the system menu**, as mstsc's: Full screen, Fit
-  session to window, Refresh and Disconnect are added above Close. There
+- **The system menu** includes Full screen, Refresh and Disconnect
+  above Close. There
   is no status line; the title carries the state: "host - RMDE", or
   "host (connecting…) - RMDE" and "host (disconnected) - RMDE". Keys,
   Alt and F10 included, go to the remote computer, so the menu opens
   from the title bar.
 - **Drawing.** Frames go into a DIB section of the desktop's size; only
   the damaged rectangle is copied and invalidated, at most 60 times a
-  second. WM_PAINT blits 1:1, or `StretchBlt` with HALFTONE when fitting,
-  only for the part being painted. Around the desktop is black, as in
-  mstsc. A window opens at 80% of the work area; without resize-v1 it
-  takes the desktop's size on the first attach.
+  second. A 1:1 view uses `BitBlt`. Full screen uses `StretchBlt` with
+  `COLORONCOLOR` for exact pixel repetition at integer magnification.
+  Keep a stable source and destination when painting a clipped update.
+  The Windows client uses [per-monitor DPI awareness](https://learn.microsoft.com/en-us/windows/win32/hidpi/high-dpi-desktop-application-development-on-windows)
+  and the login monitor's DPI for Auto.
 - **Keys.** WM_KEYDOWN/UP and their SYS forms give the scan code and the
   extended bit; `windows_keys::evdev` maps them. While the window is
   active and key combinations go to the remote computer, a low-level
@@ -593,7 +594,7 @@ rdeclient [options] [destination]
   -p PORT  -i IDENTITY  -F SSH_CONFIG  --remote-command CMD  --ssh-program PATH
   --profile low|medium|high|huge-latency   (default medium)
   --speed auto|128K|1M|... a lower ceiling than the profile's (default auto)
-  --fullscreen | --window   --fit
+  --fullscreen | --window   --resolution auto|WxH   --scale auto|PERCENT
   --headless               no UI; requires destination and --control-file
   --control-file PATH      enable WebSocket control; see CONTROL.md
 ```

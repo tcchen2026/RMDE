@@ -315,7 +315,7 @@ def check_dialog(wine):
     saved = json.loads((wine.directory / 'appdata/rdeclient/connections.json').read_text())['recent']
     expected = dict(computer='fixture', identity=None, port=None,
                     remote_command='~/.rmde/rmde-server serve-stdio',
-                    profile='medium', fullscreen=False, fit=False, glass=False, connection_bar=True,
+                    profile='medium', fullscreen=False, resolution='auto', scale='auto', glass=False, connection_bar=True,
                     keys='fullscreen', clipboard=True)
     assert saved == [expected], saved
     client = Client(wine)
@@ -543,6 +543,26 @@ def golden(window, x=4, y=30):
              'canvas differs from golden.bgra at the client origin')
 
 
+def fullscreen_pixels(window):
+    """A smaller desktop must fill the monitor with exact integer magnification."""
+    raise_window(window)
+    def matches():
+        width, height, pixels = capture(window)
+        if (width, height) != SCREEN:
+            return False
+        # The top edge can have the connection bar over it.
+        for row in (8, 37, 99, 162, 199):
+            for y in (row * 6, row * 6 + 5):
+                for x in range(320):
+                    i = (row * 320 + x) * 4
+                    j = (y * width + x * 6) * 4
+                    color = GOLDEN[i:i+3]
+                    if pixels[j:j+3] != color or pixels[j+20:j+23] != color:
+                        return False
+        return True
+    wait_for(matches, 'full screen did not scale 320x200 to 1920x1200')
+
+
 def menu(window, item):
     # Alt and F10 belong to the remote desktop; open the native title-bar menu.
     left, top, width, _ = geometry(window)
@@ -552,7 +572,7 @@ def menu(window, item):
     xdotool('click', 3)
     time.sleep(.2)
     # Wine's 96-DPI menu adds About Wine after Close; click the named rows.
-    row = {'fullscreen': 115, 'fit': 132, 'refresh': 150, 'disconnect': 168}[item]
+    row = {'fullscreen': 115, 'refresh': 132, 'disconnect': 150}[item]
     xdotool('mousemove', '--sync', x + 40, y + row)
     xdotool('click', 1)
 
@@ -587,7 +607,7 @@ def check_session(wine):
         golden(window)
         menu(window, 'fullscreen')
         wait_for(lambda: geometry(window) == (0, 0, *SCREEN), 'Full screen did not fill the monitor')
-        golden(window, (SCREEN[0] - 320) // 2, (SCREEN[1] - 200) // 2)
+        fullscreen_pixels(window)
         shot(window, 'fullscreen')
         xdotool('key', '--clearmodifiers', 'ctrl+alt+Pause')
         wait_for(lambda: geometry(window)[2:] == (328, 234), 'Ctrl+Alt+Break did not restore the window')
@@ -601,11 +621,8 @@ def check_session(wine):
         xdotool('mouseup', 1)
         wait_for(lambda: geometry(window)[2] > width + 100, 'window border did not resize')
         golden(window)
-        menu(window, 'fit')
-        wait_for(lambda: region(capture(window), 4, 30, 320, 200) != GOLDEN_RGB, 'Fit did not scale the canvas')
-        shot(window, 'window-fit')
-        menu(window, 'fit')
-        golden(window)
+        assert not any(c['op'] == 'desktop_size' for c in client.commands())
+        shot(window, 'window-resized')
         menu(window, 'disconnect')
         confirm = find_window('^RMDE$')
         shot(confirm, 'disconnect-confirm')
@@ -624,14 +641,17 @@ def check_session(wine):
 
 
 def check_fullscreen_bar(wine):
-    client = Client(wine, '--fullscreen', 'resize')
+    client = Client(wine, '--fullscreen', '--scale', '150%', 'resize')
     try:
         window = find_window('^resize - RMDE$')
         control = client.connect()
         control.request('wait', media_frames=16)
         wait_for(lambda: geometry(window) == (0, 0, *SCREEN), 'full-screen start has the wrong monitor size')
-        golden(window, 0, 0)
-        click_in(window, 400, 300)
+        status = control.request('status')
+        assert (status['width'], status['height']) == (1280, 800)
+        click_in(window, 150, 75)
+        wait_for(lambda: any(c.get('kind') == 'button' and (c['x'],c['y']) == (100,50)
+                             for c in client.commands()), 'scaled pointer missed its desktop pixel')
         shown = lambda: bool(subprocess.run(
             ['xdotool', 'search', '--onlyvisible', '--name', '^resize$'], capture_output=True).stdout)
         xdotool('mousemove', 500, 400)
@@ -663,16 +683,38 @@ def check_fullscreen_bar(wine):
         find_window('^resize$')
         xdotool('mousemove', left + width - 45, 12)
         xdotool('click', 1)
-        wait_for(lambda: geometry(window)[2:] == (1544, 994), 'bar Restore did not restore the window')
-        def resized():
-            status = control.request('status')
-            return (status['width'], status['height']) == (1536, 960)
-        wait_for(resized, 'Restore did not request the window client size')
+        wait_for(lambda: geometry(window)[2:] == (1288, 834), 'Restore should use a 1:1 client area')
+        time.sleep(.5)
+        assert not any(c['op'] == 'desktop_size' for c in client.commands())
+        status = control.request('status')
+        assert (status['width'], status['height']) == (1280, 800)
         golden(window)
         shot(window, 'bar-restored')
     finally:
         client.close()
-    return dict(bar=[left, top, width, height], hook_keys=expected, restored=[1536, 960])
+    return dict(bar=[left, top, width, height], hook_keys=expected, restored=[1280, 800])
+
+
+def check_letterbox(wine):
+    """A mismatched aspect ratio only leaves margins on one axis."""
+    client = Client(wine, '--fullscreen', '--resolution', '1280x720', 'resize')
+    try:
+        window = find_window('^resize - RMDE$')
+        control = client.connect()
+        control.request('wait', media_frames=16)
+        wait_for(lambda: geometry(window) == (0, 0, *SCREEN), 'full-screen size')
+        # A 16:9 picture on this 16:10 screen has a 60-pixel margin above it.
+        click_in(window, 200, 20)
+        click_in(window, 150, 135)
+        def buttons():
+            return [(c['x'], c['y'], c['state']) for c in client.commands()
+                    if c.get('kind') == 'button']
+        wait_for(lambda: len(buttons()) >= 2, 'missing desktop click')
+        time.sleep(.2)
+        assert buttons() == [(100, 50, 1), (100, 50, 0)], buttons()
+    finally:
+        client.close()
+    return dict(margin=60, scale=1.5)
 
 
 def check_fullscreen_dialog(wine):
@@ -682,7 +724,7 @@ def check_fullscreen_dialog(wine):
         control = client.connect()
         control.request('wait', media_frames=16)
         wait_for(lambda: geometry(window) == (0, 0, *SCREEN), 'full-screen start did not fill the monitor')
-        golden(window, (SCREEN[0] - 320) // 2, (SCREEN[1] - 200) // 2)
+        fullscreen_pixels(window)
         click_in(window, 400, 300)
         # Raising the session covers an already-visible bar in Wine. Let it
         # hide, then summon it above the session before clicking its buttons.
@@ -761,6 +803,32 @@ def check_takeover(wine):
     return dict(reconnected=True)
 
 
+def check_display(wine):
+    """The display tab saves both choices. A preset ignores the saved DPI."""
+    for first in (True, False):
+        client = Client(wine)
+        try:
+            dialog = find_window('^RMDE Connection$')
+            if first:
+                press(dialog, 'alt+m', 'ctrl+a')
+                xdotool('type', '--delay', 10, 'fixture')
+                press(dialog, 'alt+o')
+                click_in(dialog, 98, 112)
+                press(dialog, 'alt+w', 'alt+s', 'Home', 'Down', 'Down', 'Down')
+                press(dialog, 'alt+r', 'Home', 'Down', 'Down')
+                shot(dialog, 'options-resolution')
+            press(dialog, 'alt+c')
+            find_window('^fixture - RMDE$')
+            control = client.connect()
+            control.request('wait', media_frames=16)
+            assert 'HELLO desktop_size 1280 720' in control.request('status')['ssh_log']
+        finally:
+            client.close()
+        recent = json.loads((wine.directory / 'appdata/rdeclient/connections.json').read_text())['recent'][0]
+        assert recent['resolution'] == '1280x720' and recent['scale'] == '150%', recent
+    return dict(resolution=recent['resolution'], scale=recent['scale'])
+
+
 def gui_tests(directory):
     with Wine('wine-client-gui', directory, graphical=True) as wine:
         try:
@@ -770,7 +838,8 @@ def gui_tests(directory):
                                 ('glass', check_glass),
                                 ('system_ssh', check_system_ssh),
                                 ('session', check_session), ('fullscreen_bar', check_fullscreen_bar),
-                                ('fullscreen_dialog', check_fullscreen_dialog), ('takeover', check_takeover)):
+                                ('fullscreen_dialog', check_fullscreen_dialog), ('takeover', check_takeover),
+                                ('display', check_display), ('letterbox', check_letterbox)):
                 checks[name] = check(wine)
                 print(f'PASS {name}', flush=True)
                 (directory / 'checks.json').write_text(json.dumps(checks, indent=2) + '\n')

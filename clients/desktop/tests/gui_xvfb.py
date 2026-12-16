@@ -9,9 +9,9 @@
 4. Takeover: the dialog offers Reconnect and Close; Reconnect attaches again.
    Then closing the window asks first and leaves the desktop running.
    Checked with a fake that revokes once, then against bear.
-5. resize-v1: HELLO carries the window's size, a burst of resizes gives one
-   request after the debounce, and --fit sends none (fake). Against bear, a
-   maximized terminal follows the window, and a new attach resizes again.
+5. The viewer requests one virtual size at login. Resizing the local
+   window leaves it alone. An explicit resize-v1 command still changes the
+   live desktop and its maximized terminal without a new connection.
 Also clipboard sync between two windows, wheel-v1 and ime-v1, against fakes.
 
 Screenshots go to build/ui/. Kills only processes it starts.
@@ -90,13 +90,13 @@ def check_window_pixels(directory):
         assert gui.process.wait(timeout=5) == 0
     finally:
         gui.close()
-    # Fit scales the desktop to the window instead of scrolling.
-    gui = Gui(directory, 'fixture', '--fit')
+    # Enlarging the window must leave every desktop pixel at 1:1.
+    gui = Gui(directory, 'fixture')
     try:
         gui.control.request('wait', media_frames=16)
         xdotool('windowsize', '--sync', gui.window, 640, 425)
         time.sleep(.5)
-        screenshot(gui.window, 'window-fit')
+        gui.golden()
         gui.process.terminate()
         assert gui.process.wait(timeout=5) == 0
         assert not gui.control_path.exists()
@@ -123,37 +123,27 @@ def check_wheel(directory):
 
 
 def check_resize_fake(directory):
-    """resize-v1 against a fake host that answers desktop_size with DESKTOP."""
-    gui = Gui(directory, 'resize')
-    try:
-        gui.control.request('wait', media_frames=16)
-        status = gui.control.request('status')
-        hello = [line for line in status['ssh_log'].splitlines() if line.startswith('HELLO desktop_size')]
-        # 80% of the 1920x1200 screen, less the status line.
-        assert geometry(gui.window)[2:] == (1536, 960), geometry(gui.window)
-        assert hello == [f"HELLO desktop_size {status['width']} {status['height']}"], hello
-        assert status['width'] == 1536 and 900 < status['height'] < 960, status
-        for width, height in ((1000, 700), (1010, 710), (1021, 721)):
-            xdotool('windowsize', '--sync', gui.window, width, height)
-            time.sleep(.1)
-        time.sleep(1)
-        requests = [c for c in gui.commands() if c['op'] == 'desktop_size']
-        assert len(requests) == 1 and requests[0]['width'] == 1020 and requests[0]['height'] % 2 == 0, requests
-        snapshot = gui.control.request('snapshot')
-        assert (snapshot['width'], snapshot['height']) == (requests[0]['width'], requests[0]['height'])
-        gui.golden()
-        screenshot(gui.window, 'window-resized')
-    finally:
-        gui.close()
-    gui = Gui(directory, 'resize', '--fit')
-    try:
-        gui.control.request('wait', media_frames=16)
-        xdotool('windowsize', '--sync', gui.window, 800, 600)
-        time.sleep(1)
-        assert not [c for c in gui.commands() if c['op'] == 'desktop_size'], '--fit resized the desktop'
-    finally:
-        gui.close()
-    return dict(hello=hello[0], request=requests[0])
+    """Window size is local. A fixed resolution ignores the saved DPI factor."""
+    for options, size in (((), (1920, 1200)), (('--resolution', '1280x720', '--scale', '200%'), (1280, 720))):
+        gui = Gui(directory, 'resize', *options)
+        try:
+            gui.control.request('wait', media_frames=16)
+            status = gui.control.request('status')
+            assert (status['width'], status['height']) == size
+            hello = [line for line in status['ssh_log'].splitlines() if line.startswith('HELLO desktop_size')]
+            assert hello == [f'HELLO desktop_size {size[0]} {size[1]}'], hello
+            for width, height in ((1000, 700), (1010, 710), (1021, 721)):
+                xdotool('windowsize', '--sync', gui.window, width, height)
+                time.sleep(.1)
+            time.sleep(.6)
+            assert not any(c['op'] == 'desktop_size' for c in gui.commands())
+            snapshot = gui.control.request('snapshot')
+            assert (snapshot['width'], snapshot['height']) == size
+            gui.golden()
+            screenshot(gui.window, 'window-resized')
+        finally:
+            gui.close()
+    return dict(auto=[1920, 1200], fixed=[1280, 720])
 
 
 def check_ime(directory):
@@ -322,7 +312,7 @@ def check_bear(harness, results):
     preflight = harness.status(missing=True)
     assert preflight is None or not preflight['attached'], 'test desktop already has a viewer; refusing takeover'
     harness.prepare_gtk()
-    viewer = Viewer(harness, 'gui', mode='--window')
+    viewer = Viewer(harness, 'gui', mode='--window', resolution='1280x720')
     control = viewer.connect()
     choose_desktop('alt+c')
     control.request('wait', media_frames=1)
@@ -431,8 +421,7 @@ def check_bear(harness, results):
 
 
 def check_bear_resize(harness, results):
-    """resize-v1 against bear: the window's size, then a resize, then a new
-    attach of another size; a maximized terminal follows each time."""
+    """Keep the virtual size on window changes and accept explicit live changes."""
     assert not harness.status()['attached'], 'test desktop already has a viewer; refusing takeover'
     terminal = Terminal(harness)
     viewers = []
@@ -444,21 +433,21 @@ def check_bear_resize(harness, results):
         window = find_window(f'^{harness.destination} - RMDE$')
         status = control.request('status')
         first = (status['width'], status['height'])
-        assert first[0] == 1536 and 900 < first[1] < 960, first
+        assert first == (1920, 1200), first
         terminal.follow(*first)
         control.request('wait', idle_ms=1000)
         viewers[0].snapshot('attached')
         xdotool('windowsize', '--sync', window, 1200, 800)
-        end = time.monotonic() + 10
-        while (status := control.request('status'))['width'] != 1200:
-            assert time.monotonic() < end, 'the desktop did not follow the window'
-            time.sleep(.05)
-        resized = (status['width'], status['height'])
-        assert abs(resized[1] - (800 - (960 - first[1]))) <= 1, resized
+        time.sleep(.6)
+        status = control.request('status')
+        assert (status['width'], status['height']) == first
+        terminal.follow(*first)
+        resized = (1280, 720)
+        control.request('desktop_size', width=resized[0], height=resized[1])
         terminal.follow(*resized)
         control.request('wait', idle_ms=1000)
         viewers[0].snapshot('resized')
-        # A new window, at 80% of the screen again, takes over and resizes.
+        # A new viewer negotiates its own desktop size when taking over.
         viewers.append(Viewer(harness, 'resize-second', mode='--window'))
         second = viewers[1].connect()
         choose_desktop('alt+t')

@@ -145,16 +145,18 @@ names it doesn't know. Defined so far:
     crosses the wire. For `password`, the client turns its input method
     off.
   - X11 apps under Xwayland don't take part; they get keys.
-- **`resize-v1`.** The desktop follows the client's window, like mstsc's
-  dynamic resolution.
+- **`resize-v1`.** A client can request the initial virtual desktop size
+  and explicitly change it during a session. The GUI computes Auto from
+  the monitor and local DPI at login. Window resizing and full-screen
+  changes only affect local presentation.
   - HELLO may carry `"desktop_size": {"width":W, "height":H, "scale":1}`,
     so an attach starts at the client's size without a resize right after.
     The host applies it before WELCOME, whose `width` and `height` give the
     result.
   - The client sends COMMAND `desktop_size` with `width` and `height`
     (640..3840 by 480..2160, even numbers) and `scale` (1 or 2). It
-    debounces: one request 300 ms after the user stops resizing. Values
-    outside those ranges are a protocol error, like any invalid COMMAND.
+    uses the same bounds for initial and live requests. Values outside
+    those ranges are a protocol error.
   - The host reconfigures its output, re-lays out maximized and fullscreen
     windows (apps get a configure), and sends DESKTOP (kind 17, JSON:
     `width`, `height`, `scale`, `generation`). DESKTOP comes before any SCENE
@@ -166,15 +168,11 @@ names it doesn't know. Defined so far:
     clamped to the desktop, instead of closing the attachment.
   - The client resizes its canvas on DESKTOP. Window caches are unaffected,
     because they're per window.
-  - A request the host can't satisfy gets a REPLY with the size it chose.
-    Hosts with less than 1 GB of RAM cap the desktop at 1920x1080. Scale 2
-    waits for the client's HiDPI work, so for now the host answers it with
-    scale 1.
+  - The host replies to an unsatisfied COMMAND with the granted size.
+    Hosts with less than 1 GiB of RAM cap the desktop at 1920×1080.
+    Wire scale 2 is reserved. The host grants scale 1. Local DPI scaling
+    changes the requested pixel dimensions only.
   - The desktop keeps its last size after the viewer detaches.
-  - Scale 2 makes apps render at twice the size: four times the pixels and
-    bytes. So it's off by default, and the client offers it only as an
-    option. On slow links, scale 1 with client-side upscaling is the better
-    trade.
 - **`pacing-v1`** (job HP). Adaptive pacing, as
   `clients/desktop/docs/ARCHITECTURE.md` "Connection speed" describes,
   within windows-v1:

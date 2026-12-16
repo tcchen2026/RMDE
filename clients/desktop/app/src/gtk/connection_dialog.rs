@@ -5,6 +5,7 @@
 // combo box, which is what mstsc's Computer field is.
 #![allow(deprecated)]
 use crate::connections::{Connection, Keys, PROFILES};
+use crate::display::Display;
 use crate::login::{self, Logins};
 use gtk::{gio, glib, prelude::*};
 use gtk4 as gtk;
@@ -21,7 +22,8 @@ struct Fields {
     identity: gtk::Entry,
     full_screen: gtk::CheckButton,
     window: gtk::CheckButton,
-    fit: gtk::CheckButton,
+    resolution: gtk::DropDown,
+    scale: gtk::DropDown,
     glass: gtk::CheckButton,
     bar: gtk::CheckButton,
     keys: gtk::DropDown,
@@ -44,7 +46,10 @@ impl Fields {
         );
         self.full_screen.set_active(c.fullscreen);
         self.window.set_active(!c.fullscreen);
-        self.fit.set_active(c.fit);
+        let (resolution, scale) = c.display.indices();
+        self.resolution.set_selected(resolution as u32);
+        self.scale.set_selected(scale as u32);
+        self.scale.set_sensitive(resolution == 0);
         self.glass.set_active(c.glass);
         self.bar.set_active(c.connection_bar);
         let keys = Keys::ALL.iter().position(|k| k.0 == c.keys).unwrap_or(0);
@@ -70,7 +75,7 @@ impl Fields {
             remote_command: text(&self.remote_command),
             profile: PROFILES[self.speed.selected() as usize % PROFILES.len()].0,
             fullscreen: self.full_screen.is_active(),
-            fit: self.fit.is_active(),
+            display: Display::selected(self.resolution.selected() as usize, self.scale.selected() as usize),
             glass: self.glass.is_active(),
             connection_bar: self.bar.is_active(),
             keys: Keys::ALL[self.keys.selected() as usize % Keys::ALL.len()].0,
@@ -202,7 +207,13 @@ pub fn show(
     ];
     let speed_names: Vec<&str> = PROFILES.iter().map(|s| s.1).collect();
     let key_names: Vec<&str> = Keys::ALL.iter().map(|k| k.2).collect();
-    let full_screen = gtk::CheckButton::with_mnemonic("_Full screen");
+    let dropdown = |names: Vec<String>| {
+        let items: Vec<_> = names.iter().map(String::as_str).collect();
+        let control = gtk::DropDown::from_strings(&items);
+        control.set_hexpand(true);
+        control
+    };
+    let full_screen = gtk::CheckButton::with_mnemonic("_Full screen (fit)");
     let fields = Rc::new(Fields {
         logins,
         computer,
@@ -217,15 +228,16 @@ pub fn show(
             .placeholder_text("Your SSH keys and agent")
             .build(),
         window: gtk::CheckButton::builder()
-            .label("_Window")
+            .label("_Window (1:1)")
             .use_underline(true)
             .group(&full_screen)
             .build(),
         full_screen,
-        fit: gtk::CheckButton::with_mnemonic("Fit _session to window"),
+        resolution: dropdown(Display::resolution_names()),
+        scale: dropdown(Display::scale_names()),
         glass: gtk::CheckButton::with_mnemonic("Enable glass effec_ts"),
         bar: gtk::CheckButton::with_mnemonic(
-            "Display the connection _bar when I use the full screen",
+            "Show the connection _bar in full screen",
         ),
         keys: gtk::DropDown::from_strings(&key_names),
         clipboard: gtk::CheckButton::with_mnemonic("C_lipboard and files"),
@@ -240,6 +252,10 @@ pub fn show(
             .hexpand(true)
             .build(),
         syncing: Cell::new(false),
+    });
+    let scale = fields.scale.clone();
+    fields.resolution.connect_selected_notify(move |choice| {
+        scale.set_sensitive(choice.selected() == 0);
     });
     fields.load(&fields.logins.initial);
     fields.computer_changed();
@@ -299,12 +315,20 @@ pub fn show(
         2,
         1,
     );
-    let display = column(&[
-        fields.full_screen.upcast_ref(),
-        fields.window.upcast_ref(),
-        fields.fit.upcast_ref(),
-        fields.glass.upcast_ref(),
-    ]);
+    let display = grid();
+    let resolution = label("Resolution:");
+    resolution.set_mnemonic_widget(Some(&fields.resolution));
+    display.attach(&resolution, 0, 0, 1, 1);
+    display.attach(&fields.resolution, 1, 0, 1, 1);
+    let scale = label("DPI _scaling:");
+    scale.set_mnemonic_widget(Some(&fields.scale));
+    display.attach(&scale, 0, 1, 1, 1);
+    display.attach(&fields.scale, 1, 1, 1, 1);
+    let view = grid();
+    view.attach(&fields.full_screen, 0, 0, 1, 1);
+    view.attach(&fields.window, 1, 0, 1, 1);
+    view.attach(&fields.bar, 0, 1, 2, 1);
+    view.attach(&fields.glass, 0, 2, 2, 1);
     let keys = grid();
     keys.attach(
         &label("Apply key combinations (Alt+Tab, Super):"),
@@ -349,8 +373,8 @@ pub fn show(
         (
             "_Display",
             page(&[
-                group("Display configuration", &display),
-                group("Connection bar", &column(&[fields.bar.upcast_ref()])),
+                group("Remote desktop", &display),
+                group("View", &view),
             ]),
         ),
         (

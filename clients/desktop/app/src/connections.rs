@@ -2,6 +2,7 @@
 //! Recent connections with their options, newest first, in
 //! `$XDG_CONFIG_HOME/rdeclient/connections.json` (mode 0600). Nothing secret
 //! is stored: ssh asks for passwords and passphrases each time.
+use crate::display::Display;
 use rdcore::{Profile, Target};
 use serde_json::{json, Value};
 use std::fs;
@@ -166,7 +167,7 @@ pub struct Connection {
     pub remote_command: Option<String>,
     pub profile: Profile,
     pub fullscreen: bool,
-    pub fit: bool,
+    pub display: Display,
     pub glass: bool,
     pub connection_bar: bool,
     pub keys: Keys,
@@ -182,7 +183,7 @@ impl Default for Connection {
             remote_command: Some(DEFAULT_COMMAND.into()),
             profile: Profile::Medium,
             fullscreen: true,
-            fit: false,
+            display: Display::default(),
             glass: false,
             connection_bar: true,
             keys: Keys::FullScreen,
@@ -235,7 +236,8 @@ impl Connection {
             "remote_command": self.remote_command,
             "profile": self.profile.name(),
             "fullscreen": self.fullscreen,
-            "fit": self.fit,
+            "resolution": self.display.resolution(),
+            "scale": self.display.scale(),
             "glass": self.glass,
             "connection_bar": self.connection_bar,
             "keys": self.keys.name(),
@@ -263,7 +265,12 @@ impl Connection {
             .and_then(Profile::parse)
             .unwrap_or(c.profile);
         c.fullscreen = flag("fullscreen", c.fullscreen);
-        c.fit = flag("fit", c.fit);
+        if let Some(resolution) = text("resolution") {
+            let _ = c.display.set_resolution(resolution);
+        }
+        if let Some(scale) = text("scale") {
+            let _ = c.display.set_scale(scale);
+        }
         c.glass = flag("glass", false);
         c.connection_bar = flag("connection_bar", c.connection_bar);
         c.keys = text("keys").and_then(Keys::parse).unwrap_or(c.keys);
@@ -415,7 +422,7 @@ mod tests {
             remote_command: Some("rdehost serve-stdio".into()),
             profile: Profile::HugeLatency,
             fullscreen: false,
-            fit: true,
+            display: Display::selected(2, 3),
             connection_bar: false,
             keys: Keys::Remote,
             clipboard: false,

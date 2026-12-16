@@ -15,7 +15,8 @@ pub const HELP: &str = "[options] [destination]
   --speed auto|lan|128K|1M|... (bytes/s, K=1024, M=1048576; default auto)
   --profile low|medium|high|huge-latency (default medium)
   --fullscreen | --window  full screen (the default) or a window
-  --fit                    scale the desktop to the window instead of 1:1
+  --resolution auto|WxH    virtual desktop size, e.g. 1920x1080 (default auto)
+  --scale auto|PERCENT     DPI for automatic resolution, e.g. 150% (default system)
   --headless               no UI; requires destination and --control-file
   --takeover               allow one takeover in headless mode
   --control-file PATH      enable authenticated loopback WebSocket control";
@@ -88,12 +89,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
                 ssh.takeover = true;
                 continue;
             }
-            if matches!(flag, "--fullscreen" | "--window" | "--fit") {
+            if matches!(flag, "--fullscreen" | "--window") {
                 view = true;
-                match flag {
-                    "--fit" => connection.fit = true,
-                    _ => connection.fullscreen = flag == "--fullscreen",
-                }
+                connection.fullscreen = flag == "--fullscreen";
                 continue;
             }
             if flag.starts_with('-') {
@@ -105,6 +103,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
                         | "--ssh-program"
                         | "--speed"
                         | "--profile"
+                        | "--resolution"
+                        | "--scale"
                         | "--control-file"
                 ) {
                     return Err(format!("unknown option: {flag}"));
@@ -124,6 +124,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
                     "--speed" => {
                         let value = utf8(value)?;
                         ssh.max_bps = speed(&value)?;
+                    }
+                    "--resolution" => {
+                        view = true;
+                        connection.display.set_resolution(&utf8(value)?)?;
+                    }
+                    "--scale" => {
+                        view = true;
+                        connection.display.set_scale(&utf8(value)?)?;
                     }
                     "--profile" => {
                         connection.profile = Profile::parse(&utf8(value)?)
@@ -232,7 +240,7 @@ mod tests {
         let gui = parse(["bear@localhost"].map(OsString::from))
             .unwrap()
             .unwrap();
-        assert!(gui.connection.fullscreen && !gui.connection.fit && !gui.headless);
+        assert!(gui.connection.fullscreen && !gui.headless);
         assert_eq!(gui.connection.profile, Profile::Medium);
         assert!(gui.connection.target(&gui.ssh).unwrap().bundled_server.is_some());
         assert_eq!(
@@ -244,10 +252,18 @@ mod tests {
             .unwrap();
         assert_eq!(subsystem.connection.remote_command, None);
         assert!(subsystem.connection.target(&subsystem.ssh).unwrap().bundled_server.is_none());
-        let gui = parse(["--window", "--fit", "bear@localhost"].map(OsString::from))
-            .unwrap()
-            .unwrap();
-        assert!(!gui.connection.fullscreen && gui.connection.fit && gui.control_file.is_none());
+        let gui = parse(
+            ["--window", "--resolution", "1280x720", "--scale", "150%", "bear@localhost"]
+                .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!gui.connection.fullscreen && gui.control_file.is_none());
+        assert_eq!(gui.connection.display.resolution(), "1280x720");
+        assert_eq!(gui.connection.display.scale(), "150%");
+        for args in [["--resolution", "0x0"], ["--resolution", "1234x5678"], ["--scale", "0%"]] {
+            assert!(parse(args.map(OsString::from)).is_err());
+        }
         // No destination: the connection dialog.
         let dialog = parse(["--ssh-program", "fake"].map(OsString::from))
             .unwrap()
