@@ -96,6 +96,38 @@ fn a_file_offer_is_not_approval_and_a_decline_cannot_be_reused() {
 }
 
 #[test]
+fn concurrent_desktops_keep_their_own_clipboard_input_and_lifetime() {
+    let open = |destination| {
+        let mut target = Target::new(destination);
+        target.ssh_program = env!("CARGO_BIN_EXE_rdcore-fake-ssh").into();
+        target.askpass = Some(target.ssh_program.clone());
+        target.clipboard = true;
+        let session = start(target, Arc::new(|| {})).unwrap();
+        attached(&session);
+        session
+    };
+    let first = open("clipboard-source");
+    let second = open("clipboard-target");
+    let key = |session: &Session, key| {
+        session.key(key, true).unwrap();
+        session.key(key, false).unwrap();
+    };
+    first.clipboard_changed(true).unwrap();
+    key(&first, 60);
+    wait(5, || first.clipboard_action() == Some(rdcore::ClipboardAction::Paste(1)));
+    assert!(second.clipboard_action().is_none());
+    first.clipboard_answer(1, Some("only the first desktop")).unwrap();
+    wait(5, || first.ssh_log().contains("only the first desktop"));
+    first.close();
+    assert_eq!(second.status().state, State::Attached);
+    key(&second, 59);
+    wait(5, || second.clipboard_action() == Some(rdcore::ClipboardAction::Copy("hello".into())));
+    assert!(!second.ssh_log().contains("only the first desktop"));
+    assert_eq!(first.status().state, State::Closed);
+    second.close();
+}
+
+#[test]
 fn a_server_cannot_enable_file_access_for_a_headless_client() {
     let (session, _) = connect("file-disabled");
     wait(5, || session.status().state == State::Closed);

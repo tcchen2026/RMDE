@@ -81,6 +81,10 @@ For notarization and tickets see [Apple's workflow](https://developer.apple.com/
 3. Download the signed DMG on a clean Mac. Check Gatekeeper, drag RMDE
    to Applications, open it and connect. Verify AppKit input, Metal drawing,
    resizing, clipboard and file dialogs on both architectures.
+   Open two accounts with **Command+N**. Switch between them from the
+   Dock, restore a minimized window and cancel a transfer in one while
+   typing in the other. Close both, reopen Connection Center from the
+   Dock and verify that **Command+Q** disconnects without logging off.
 4. Check that `rmde-client --version` and
    `~/.rmde/rmde-server --version` show the same version, revision,
    build time and protocol. Exercise a newer server, a declined takeover,

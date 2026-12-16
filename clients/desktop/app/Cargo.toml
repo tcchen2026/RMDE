@@ -22,13 +22,14 @@ libc = "0.2"
 gtk4 = "0.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std", "NSArray", "NSAttributedString", "NSData", "NSError", "NSFileHandle",
     "NSGeometry", "NSNotification", "NSObject", "NSRange", "NSRunLoop", "NSString", "NSURL",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std", "NSAlert", "NSApplication", "NSBitmapImageRep", "NSButton", "NSCell", "NSComboBox", "NSControl",
+    "std", "block2", "NSAlert", "NSApplication", "NSBitmapImageRep", "NSButton", "NSCell", "NSComboBox", "NSControl",
     "NSCursor", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSImage", "NSMenu", "NSMenuItem",
     "NSPasteboard", "NSPasteboardItem", "NSSavePanel", "NSPanel", "NSResponder", "NSRunningApplication",
     "NSScreen", "NSScrollView", "NSSecureTextField", "NSText", "NSTextField", "NSTextView",

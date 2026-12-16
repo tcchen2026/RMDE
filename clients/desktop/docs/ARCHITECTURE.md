@@ -481,10 +481,22 @@ user name field. **Show Options** reveals the port, identity file, remote
 command, profile, full screen, fit, glass and clipboard settings.
 Cancel is the default when SSH asks to trust an unknown host.
 
-- AppKit observes socket readiness through `NSFileHandle`. The GUI drains
-  and rearms it on the main thread. A paused `MTKView` repaints on demand.
-  A closed stream ends the session without taking control back from a
-  new viewer.
+- `macos/application.rs` owns one AppKit run loop. Its delegate retains
+  one modeless Connection Center and a set of independent session windows.
+  [Dock menu](https://developer.apple.com/documentation/appkit/nsapplicationdelegate/applicationdockmenu%28_%3A%29)
+  items use monotonically assigned IDs. Closing a window cannot retarget
+  a menu item to another connection. Reopening with no windows brings up
+  Connection Center. Closing the center never closes a session.
+- Each window owns its own SSH session, credentials broker, file prompts,
+  Metal renderer, input state and clipboard offers. Authentication and
+  transfer sheets attach to the requesting window. The optional local
+  control token remains bound to the first window.
+- AppKit observes a shared wake socket through `NSFileHandle`. Each
+  window has a pending flag. The delegate drains the socket, updates only
+  pending or closing views and rearms it on the main thread. A paused
+  `MTKView` repaints on demand. SSH shutdown runs off the UI thread.
+  Quitting joins pending disconnects. Transport loss never takes control
+  back from another viewer.
 - The core produces a composed BGRA desktop. Only rows in the damaged
   rectangle are packed for upload. A new texture takes a complete frame.
   Each command uses a fresh Metal buffer, retained until the GPU finishes.

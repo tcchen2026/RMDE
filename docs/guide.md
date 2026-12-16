@@ -199,6 +199,17 @@ You can also connect from Terminal.
 /Applications/RMDE.app/Contents/MacOS/rmde-client --window alice@example.org
 ```
 
+**Connection Center** opens on launch. To connect to another desktop,
+press **Command+N** or right-click the RMDE Dock icon and choose
+**Connection Center**. The Dock menu lists running sessions by address.
+Select one to bring it forward, including a minimized window. Different
+Linux users can have separate desktops on the same host.
+
+**Command+W** closes only the current window. Closing the last window
+keeps the app in the Dock. Click its icon to open Connection Center
+again. **Command+Q** disconnects every session and quits RMDE. The
+remote desktops keep running until you log off.
+
 The app uses the desktop Rust core, native AppKit controls and an
 event-driven Metal view. The [release workflow](release.md) signs the app
 and DMG with Developer ID and submits the DMG to Apple for notarization.

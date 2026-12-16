@@ -2,10 +2,10 @@
 use super::metal::Renderer;
 use crate::connections::{self, Connection};
 use crate::macos_input::{evdev, wheel, Placement};
-use crate::{secrets, termination, wake::Wake};
+use crate::{secrets, wake::Wake};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly};
+use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use objc2_metal::{MTLClearColor, MTLPixelFormat};
@@ -20,13 +20,13 @@ pub(super) struct DesktopState {
     session: Arc<Session>,
     connection: Connection,
     wake: Arc<Wake>,
-    handle: Retained<NSFileHandle>,
+    closing: Cell<bool>,
     broker: Option<secrets::Broker>,
     logins: Cell<u32>,
     attached: Cell<bool>,
     frames: Cell<u64>,
     requested: Cell<Option<DesktopSize>>,
-    failure: RefCell<Option<String>>,
+    failed: Cell<bool>,
     modifiers: Cell<u128>,
     wheel: Cell<(f64, f64)>,
     field: Cell<Option<Field>>,
@@ -79,13 +79,6 @@ define_class!(
     }
 
     impl Desktop {
-        #[unsafe(method(rmdeUpdate:))]
-        fn notified(&self, _: &NSNotification) {
-            self.ivars().wake.drain();
-            self.arm();
-            self.update();
-        }
-
         #[unsafe(method(drawRect:))]
         fn paint(&self, _: NSRect) {
             let state = self.ivars();
@@ -281,22 +274,17 @@ impl Desktop {
         let preedit = NSTextField::labelWithString(ns_string!(""), mtm);
         preedit.setDrawsBackground(true);
         preedit.setHidden(true);
-        let handle = NSFileHandle::initWithFileDescriptor_closeOnDealloc(
-            NSFileHandle::alloc(),
-            wake.fd(),
-            false,
-        );
         let this = Self::alloc(mtm).set_ivars(DesktopState {
             renderer: RefCell::new(renderer),
             placement: Cell::default(),
             connection,
             session,
-            handle,
+            closing: Cell::new(false),
             wake,
             broker,
             logins: Cell::default(),
             attached: Cell::default(),
-            failure: RefCell::default(),
+            failed: Cell::new(false),
             frames: Cell::default(),
             requested: Cell::default(),
             field: Cell::default(),
@@ -328,49 +316,35 @@ impl Desktop {
         view
     }
 
-    pub(super) fn listen(&self) {
-        // Register on the app thread so the notification returns here.
-        unsafe {
-            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
-                self,
-                sel!(rmdeUpdate:),
-                Some(NSFileHandleDataAvailableNotification),
-                Some(&self.ivars().handle),
-            );
-        }
-        self.arm();
+    pub(super) fn closing_session(&self) -> bool {
+        self.ivars().closing.get()
     }
 
-    fn arm(&self) {
-        let modes = NSArray::from_slice(&[unsafe { NSRunLoopCommonModes }]);
-        self.ivars()
-            .handle
-            .waitForDataInBackgroundAndNotifyForModes(Some(&modes));
+    pub(super) fn connection(&self) -> &Connection {
+        &self.ivars().connection
     }
 
-    pub(super) fn unlisten(&self) {
-        unsafe {
-            NSNotificationCenter::defaultCenter().removeObserver(self);
-        }
-        self.ivars().wake.notify();
-    }
-
-    pub(super) fn failure(&self) -> Option<String> {
-        self.ivars().failure.take()
+    pub(super) fn session(&self) -> &Arc<Session> {
+        &self.ivars().session
     }
 
     fn fail(&self, error: String) {
-        self.ivars().failure.replace(Some(error));
-        self.stop();
+        if self.ivars().failed.replace(true) || self.closing_session() {
+            return;
+        }
+        let Some(window) = self.window() else { return self.stop() };
+        if let Some(sheet) = window.attachedSheet() {
+            window.endSheet_returnCode(&sheet, NSModalResponseCancel);
+        }
+        let view = self.retain();
+        let notice = super::alert(self.mtm(), "RMDE", &error, &["Close"]);
+        super::sheet(&window, &notice, move |_| view.stop());
     }
 
     fn stop(&self) {
-        let app = NSApplication::sharedApplication(self.mtm());
-        app.stop(None);
-        // stop: alone cannot wake a nextEvent call blocked in the run loop.
-        if let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
-            NSEventType::ApplicationDefined, NSPoint::default(), NSEventModifierFlags::empty(), 0.0, 0, None, 0, 0, 0) {
-            app.postEvent_atStart(&event, true);
+        // Let the application retire this window after the callback returns.
+        if !self.ivars().closing.replace(true) {
+            self.ivars().wake.notify();
         }
     }
 
@@ -463,10 +437,8 @@ impl Desktop {
         }
     }
 
-    fn update(&self) {
-        if termination::requested() {
-            return self.stop();
-        }
+    pub(super) fn update(&self) {
+        if self.ivars().failed.get() { return; }
         let Some(window) = self.window() else { return };
         let state = self.ivars();
         let session = &state.session;
@@ -478,17 +450,14 @@ impl Desktop {
                     let mut buttons = vec!["Cancel"];
                     buttons.extend_from_slice(prompt.actions);
                     let confirm = super::alert(self.mtm(), &prompt.title, &prompt.message, &buttons);
-                    let answer = confirm.runModal();
-                    let button = if answer == NSAlertSecondButtonReturn {
-                        Some(0)
-                    } else if answer == NSAlertThirdButtonReturn {
-                        Some(1)
-                    } else {
-                        None
-                    };
-                    if !connections::answer_prompt(request, session, button) {
-                        self.stop();
-                    }
+                    let view = self.retain();
+                    super::sheet(&window, &confirm, move |answer| {
+                        let button = [NSAlertSecondButtonReturn, NSAlertThirdButtonReturn]
+                            .iter().position(|&response| response == answer);
+                        if !view.closing_session() && !connections::answer_prompt(request, view.session(), button) {
+                            view.stop();
+                        }
+                    });
                 }
                 return;
             }
@@ -510,7 +479,7 @@ impl Desktop {
             }
             State::Attached => {}
         }
-        super::file_transfer::handle(self.mtm(), &state.connection.computer, session);
+        super::file_transfer::handle(&window, &state.connection.address(), session);
         let first = !state.attached.replace(true);
         let logins = session.lanes().logins;
         if first || logins > state.logins.get() {
@@ -521,7 +490,7 @@ impl Desktop {
         state.logins.set(logins);
         let percent = crate::file_transfer::percent(session);
         if state.transfer.replace(percent) != percent || first {
-            let host = state.connection.host();
+            let host = state.connection.address();
             let title = match percent {
                 Some(n) => format!("{host} (file transfer {n}%) — RMDE"),
                 None => format!("{host} — RMDE"),

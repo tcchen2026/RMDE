@@ -42,6 +42,7 @@ Mac packages, see [Release](release.md).
 | Wayland, X11, input, clipboard | `server/rdehost/src/compositor.rs`, `compositor/x11.rs`, `clients/desktop/core/src/clipboard.rs` |
 | Wire format, delivery, codec | `proto/src/`, `server/rdehost/src/{delivery,pacing}.rs`, `clients/desktop/core/src/model.rs` |
 | Shell, Files, Terminal, Notepad | `server/rdapps/src/`, `server/rdui/src/`, [Native UI](NATIVE.md), [Shell](DESKTOP.md) |
+| Mac session lifetime and Dock | `clients/desktop/app/src/macos/application.rs` owns the process. Each `view.rs` instance belongs to one window. |
 | Native windows and settings | `clients/desktop/app/src/{gtk,win32,macos}/` and `connections.rs` |
 | File approval, SFTP | `proto/src/files.rs`, `server/rdehost/src/daemon/files.rs`, the client `file_transfer.rs` files and `core/src/{session/files,sftp}.rs` |
 

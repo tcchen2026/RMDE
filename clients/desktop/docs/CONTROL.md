@@ -3,6 +3,12 @@
 The control channel lets tests, agents and tools observe and drive a running
 `rdeclient`. It works with or without a window (`--headless`).
 
+In a multi-window macOS process, `--control-file` belongs to the first
+desktop only. Bringing another window forward never redirects control.
+Closing the controlled session removes its endpoint. Other windows
+continue independently. A controlled process exits when the last window
+closes. A normal GUI launch stays in the Dock.
+
 ## Security
 
 Anyone with the token sees and controls the remote desktop, so:
@@ -60,7 +66,7 @@ echoes it:
 | `wait` | `idle_ms`, or `media_frames`; optional `timeout_ms` (30000) | When no media frame arrived for `idle_ms`, or `media_frames` is reached. Error if closed or timed out. |
 | `rect_wait` | `x`, `y`, `width`, `height` (at most 4096 pixels), optional `hash` (16 hex digits, FNV-1a-64 of row-major RGB), optional `timeout_ms` (30000) | Waits until the rectangle changes from when the wait was registered, or until it has `hash`. Replies with `frame_ms` (the client's monotonic milliseconds since the session started, for the media message that made the match), `media_frames`, `bytes_received` and `hash`. One wait at a time. For latency tests without PNGs. |
 | `lanes` | | The screen lanes (lanes-v1): `active` (the lane number, or null), `connected` (lane numbers with a WELCOME), `switches` (spares made active), `failures` (logins that failed since the last success). |
-| `close` | | Detaches and exits the process after replying |
+| `close` | | Detaches the controlled session after replying. Other macOS windows stay open. |
 
 Input ops reply after queueing, not after the host applied them. Use `wait`
 before `snapshot`.

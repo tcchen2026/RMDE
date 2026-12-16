@@ -110,6 +110,15 @@ impl Server {
     /// request or termination. Headless, it also ends when the controller
     /// disconnects after the session closed.
     pub fn run(&self, sessions: &Mutex<Arc<Session>>, headless: bool) -> io::Result<()> {
+        self.run_until(sessions, headless, crate::termination::requested)
+    }
+
+    pub fn run_until(
+        &self,
+        sessions: &Mutex<Arc<Session>>,
+        headless: bool,
+        stopped: impl Fn() -> bool,
+    ) -> io::Result<()> {
         let mut client: Option<Connection> = None;
         let mut current: Option<Arc<Session>> = None;
         let mut media_frames = 0;
@@ -117,7 +126,7 @@ impl Server {
         let mut state = State::Connecting;
         loop {
             self.wake.drain();
-            if crate::termination::requested() {
+            if stopped() {
                 return Ok(());
             }
             let session = sessions.lock().unwrap().clone();

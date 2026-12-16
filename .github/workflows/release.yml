@@ -98,6 +98,8 @@ jobs:
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
           rustup default stable
           make RMDE_PREBUILT=1 client-macos
+          cargo test --locked --manifest-path clients/desktop/Cargo.toml -p rdcore \
+            --test session concurrent_desktops_keep_their_own_clipboard_input_and_lifetime
           python3 -B clients/desktop/tests/check_package.py macos
       - name: Sign, notarize, staple and verify the DMG
         env:
