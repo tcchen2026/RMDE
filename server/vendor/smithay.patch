@@ -1,0 +1,219 @@
+--- a/src/wayland/xwayland_shell.rs
++++ b/src/wayland/xwayland_shell.rs
+@@ -265,6 +265,9 @@
+                 }
+ 
+                 compositor::add_pre_commit_hook::<D, _>(&surface, serial_commit_hook);
++                compositor::add_destruction_hook::<D, _>(&surface, |state, surface| {
++                    state.xwayland_shell_state().by_serial.retain(|_, known| known != surface);
++                });
+ 
+                 data_init.init(id, XWaylandSurfaceUserData { wl_surface: surface });
+                 // We call the handler callback once the serial is set.
+--- a/src/xwayland/xserver.rs
++++ b/src/xwayland/xserver.rs
+@@ -360,7 +360,9 @@
+ }
+ 
+ /// Inner `ClientData`-type of an xwayland client.
+-#[derive(Debug)]
++///
++/// The default leaves process management to the compositor.
++#[derive(Debug, Default)]
+ pub struct XWaylandClientData {
+     /// client state of the [`crate::wayland::compositor`] module
+     #[cfg(feature = "wayland_frontend")]
+@@ -375,14 +377,15 @@
+             error!("Xwayland disconnected: {}", err);
+         }
+ 
+-        let mut child = self.child.lock().unwrap().take().unwrap();
+-        thread::spawn(move || {
+-            if let Ok(status) = child.wait() {
+-                if !status.success() {
+-                    error!("Xwayland terminated: {}", status);
++        if let Some(mut child) = self.child.lock().unwrap().take() {
++            thread::spawn(move || {
++                if let Ok(status) = child.wait() {
++                    if !status.success() {
++                        error!("Xwayland terminated: {}", status);
++                    }
+                 }
+-            }
+-        });
++            });
++        }
+     }
+ }
+ 
+--- a/src/xwayland/xwm/mod.rs
++++ b/src/xwayland/xwm/mod.rs
+@@ -384,6 +384,10 @@
+     fn property_notify(&mut self, xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+         let _ = (xwm, window, property);
+     }
++    /// A client replied to `_NET_WM_PING`; the compositor matches the timestamp.
++    fn pong(&mut self, xwm: XwmId, window: X11Surface, timestamp: u32) {
++        let _ = (xwm, window, timestamp);
++    }
+     /// Window requests to be maximized.
+     fn maximize_request(&mut self, xwm: XwmId, window: X11Surface) {
+         let _ = (xwm, window);
+@@ -492,10 +496,42 @@
+     client_list_stacking: Vec<X11Window>,
+ 
+     span: tracing::Span,
++    sources: SourceRemover,
++    source: Option<calloop::RegistrationToken>,
++}
++
++struct SourceRemover(Box<dyn Fn(calloop::RegistrationToken)>);
++
++impl SourceRemover {
++    fn remove(&self, token: calloop::RegistrationToken) {
++        (self.0)(token);
++    }
++}
++
++impl std::fmt::Debug for SourceRemover {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("SourceRemover")
++    }
+ }
+ 
+ impl Drop for X11Wm {
+     fn drop(&mut self) {
++        // Transfer callbacks call xwm_state, so none may outlive this WM.
++        for selection in [&mut self.clipboard, &mut self.primary, &mut self.dnd.selection] {
++            for transfer in selection.incoming.values_mut() {
++                if let Some(token) = transfer.token.take() {
++                    self.sources.remove(token);
++                }
++            }
++            for transfer in selection.outgoing.values_mut() {
++                if let Some(token) = transfer.token.take() {
++                    self.sources.remove(token);
++                }
++            }
++        }
++        if let Some(token) = self.source.take() {
++            self.sources.remove(token);
++        }
+         xwm_id::remove(self.id.0);
+     }
+ }
+@@ -790,7 +826,12 @@
+         if !_xfixes_data.present {
+             return Err(ConnectionError::UnsupportedExtension.into());
+         }
+-        conn.xfixes_query_version(1, 0)?.reply_unchecked()?; // we just need version 1 for clipboard monitoring
++        let fixes = conn.xfixes_query_version(6, 0)?.reply()?;
++        if fixes.major_version >= 6 {
++            // The WM must not keep an otherwise idle Xwayland alive.
++            conn.xfixes_set_client_disconnect_mode(x11rb::protocol::xfixes::ClientDisconnectFlags::TERMINATE)?
++                .check()?;
++        }
+ 
+         let clipboard = XWmSelection::new(&conn, &screen, &atoms, atoms.CLIPBOARD)?;
+         let primary = XWmSelection::new(&conn, &screen, &atoms, atoms.PRIMARY)?;
+@@ -798,7 +839,7 @@
+         let wm_window = OwnedX11Window::new(win, &conn);
+ 
+         drop(_guard);
+-        let wm = Self {
++        let mut wm = Self {
+             id,
+             conn,
+             client_scale,
+@@ -817,11 +858,20 @@
+             client_list: Vec::new(),
+             client_list_stacking: Vec::new(),
+             span,
++            sources: SourceRemover(Box::new({
++                let handle = handle.downgrade();
++                move |token| {
++                    if let Some(handle) = handle.upgrade() {
++                        handle.remove(token);
++                    }
++                }
++            })),
++            source: None,
+         };
+ 
+         let event_handle = handle.clone();
+         let dh = dh.clone();
+-        handle.insert_source(source, move |event, _, data| match event {
++        wm.source = Some(handle.insert_source(source, move |event, _, data| match event {
+             calloop::channel::Event::Msg(event) => {
+                 if let Err(err) = handle_event(&event_handle, &dh, data, id, event) {
+                     warn!(id = id.0, err = ?err, "Failed to handle X11 event");
+@@ -830,7 +880,7 @@
+             calloop::channel::Event::Closed => {
+                 data.disconnected(id);
+             }
+-        })?;
++        })?);
+         Ok(wm)
+     }
+ 
+@@ -2080,6 +2130,17 @@
+                 );
+             }
+             match msg.type_ {
++                x if x == xwm.atoms.WM_PROTOCOLS
++                    && msg.format == 32
++                    && msg.window == xwm.screen.root
++                    && msg.data.as_data32()[0] == xwm.atoms._NET_WM_PING =>
++                {
++                    let data = msg.data.as_data32();
++                    if let Some(surface) = xwm.windows.iter().find(|w| w.window_id() == data[2]).cloned() {
++                        drop(_guard);
++                        state.pong(xwm_id, surface, data[1]);
++                    }
++                }
+                 x if x == xwm.atoms.WL_SURFACE_ID => {
+                     let wid = msg.data.as_data32()[0];
+                     info!(
+--- a/src/xwayland/xwm/surface.rs
++++ b/src/xwayland/xwm/surface.rs
+@@ -109,6 +109,7 @@
+ pub(super) enum WMProtocol {
+     TakeFocus,
+     DeleteWindow,
++    Ping,
+ }
+ 
+ impl PartialEq for X11Surface {
+@@ -866,6 +867,7 @@
+             .filter_map(|atom| match atom {
+                 x if x == self.atoms.WM_TAKE_FOCUS => Some(WMProtocol::TakeFocus),
+                 x if x == self.atoms.WM_DELETE_WINDOW => Some(WMProtocol::DeleteWindow),
++                x if x == self.atoms._NET_WM_PING => Some(WMProtocol::Ping),
+                 _ => None,
+             })
+             .collect::<Vec<_>>();
+@@ -982,6 +984,24 @@
+         &self.user_data
+     }
+ 
++    /// Ping a client that advertises `_NET_WM_PING` in `WM_PROTOCOLS`.
++    /// Returns false if the client does not support pings.
++    pub fn send_ping(&self, timestamp: u32) -> Result<bool, ConnectionError> {
++        if !self.state.lock().unwrap().protocols.contains(&WMProtocol::Ping) {
++            return Ok(false);
++        }
++        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
++        let event = ClientMessageEvent::new(
++            32,
++            self.window,
++            self.atoms.WM_PROTOCOLS,
++            [self.atoms._NET_WM_PING, timestamp, self.window, 0, 0],
++        );
++        conn.send_event(false, self.window, EventMask::NO_EVENT, event)?;
++        conn.flush()?;
++        Ok(true)
++    }
++
+     /// Send a close request to this window.
+     ///
+     /// Will outright destroy windows that don't support the `NET_DELETE_WINDOW` protocol.

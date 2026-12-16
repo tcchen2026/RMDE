@@ -1,0 +1,12 @@
+[package]
+name = "rddraw"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "The shared strike and draw-v1 commands on canonical RGB332 or RGB565 window pixels"
+
+[dependencies]
+rdproto = { path = "../proto" }
+
+[build-dependencies]
+sha2 = "0.10"

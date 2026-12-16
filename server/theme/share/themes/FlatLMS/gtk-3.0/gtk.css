@@ -1,0 +1,64 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * FlatLMS: GTK 3 theme, deliberately no blur, shadows, rounded corners or motion.
+ * This styles GTK widgets, not arbitrary application canvas content.
+ */
+* {
+  border-radius: 0;
+  box-shadow: none;
+  text-shadow: none;
+  -gtk-icon-shadow: none;
+  background-image: none;
+  transition-property: none;
+  transition-duration: 0s;
+  animation: none;
+}
+window, window.background, dialog, .background {
+  background-color: #eeeeee;
+  color: #202020;
+}
+decoration, decoration:backdrop {
+  border: 1px solid #646464;
+  border-radius: 0;
+  box-shadow: none;
+  margin: 0;
+  padding: 0;
+}
+headerbar, .titlebar {
+  min-height: 28px;
+  padding: 3px 8px;
+  margin: 0;
+  border: 0;
+  border-bottom: 1px solid #646464;
+  background-color: #d8d8d8;
+  color: #141414;
+}
+headerbar:backdrop, .titlebar:backdrop { background-color: #e4e4e4; color: #555555; }
+headerbar .title { font-weight: bold; }
+label { color: inherit; }
+button {
+  min-height: 26px;
+  min-width: 20px;
+  padding: 3px 8px;
+  border: 1px solid #777777;
+  background-color: #e2e2e2;
+  color: #111111;
+}
+button:hover { background-color: #f4f4f4; }
+button:active, button:checked { background-color: #c5d7e4; }
+button:disabled, label:disabled { color: #777777; }
+button:focus, entry:focus { border-color: #235a80; outline: 1px solid #235a80; outline-offset: -2px; }
+entry, textview, textview text {
+  background-color: #ffffff;
+  color: #101010;
+  caret-color: #101010;
+}
+entry { min-height: 28px; padding: 3px 6px; border: 1px solid #777777; }
+selection { background-color: #235a80; color: #ffffff; }
+separator { min-height: 1px; min-width: 1px; background-color: #a0a0a0; }
+menu, menuitem, popover { background-color: #f2f2f2; color: #171717; padding: 4px; }
+menuitem:hover { background-color: #d1e0ea; }
+check, radio { min-width: 14px; min-height: 14px; border: 1px solid #666666; background-color: #ffffff; }
+check:checked, radio:checked { background-color: #235a80; color: #ffffff; }
+scrollbar { background-color: #e2e2e2; }
+scrollbar slider { min-width: 10px; min-height: 10px; background-color: #999999; border: 1px solid #777777; }
+tooltip { border: 1px solid #646464; background-color: #ffffdf; color: #111111; }

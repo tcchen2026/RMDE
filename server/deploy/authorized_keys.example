@@ -1,0 +1,4 @@
+# Replace PLACEHOLDER with a real public key; NEVER copy this line unchanged.
+# Requires no Subsystem entry when a fixed remote command is used.
+restrict,command="/usr/local/bin/rdehost serve-stdio" ssh-ed25519 PLACEHOLDER rdehost-only
+# Do not use this as a general SSH key. command= alone does not disable forwarding.

@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// The application manifest (RT_MANIFEST, ID 1), and the icon that
+// build.rs draws (ID 1, the first, so Explorer shows it).
+1 24 "rdeclient.manifest"
+1 ICON "rdeclient.ico"

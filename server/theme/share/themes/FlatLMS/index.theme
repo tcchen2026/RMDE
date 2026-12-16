@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=FlatLMS
+Comment=Rectangular software-rendered GTK3 theme without shadows
+Type=X-GNOME-Metatheme
+
+[X-GNOME-Metatheme]
+GtkTheme=FlatLMS

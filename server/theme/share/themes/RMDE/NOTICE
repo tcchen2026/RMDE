@@ -1,0 +1,6 @@
+RMDE GTK theme 2.0
+Original GTK 3 and GTK 4 CSS and small SVG glyphs, licensed under Apache-2.0.
+Windows 8 and Windows 10 are visual references, not sources of bundled
+theme resources.
+This package does not include Microsoft theme files, logos, or font files.
+Not affiliated with or endorsed by Microsoft.

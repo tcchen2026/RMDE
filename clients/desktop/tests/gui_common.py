@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: Apache-2.0
+"""X11 input and capture helpers shared by the GTK and Wine GUI checks."""
+import ctypes
+import ctypes.util
+import struct
+import subprocess
+import time
+
+
+def xdotool(*args):
+    return subprocess.run(['xdotool', *map(str, args)], check=True, capture_output=True, text=True, timeout=20).stdout
+
+
+def find_window(name, timeout=10):
+    end = time.monotonic() + timeout
+    while True:
+        found = subprocess.run(['xdotool', 'search', '--onlyvisible', '--name', name], capture_output=True, text=True)
+        ids = found.stdout.split()
+        if ids:
+            return int(ids[-1])
+        assert time.monotonic() < end, f'no window {name!r}'
+        time.sleep(.05)
+
+
+def geometry(window):
+    values = dict(line.split('=') for line in xdotool('getwindowgeometry', '--shell', window).split())
+    return int(values['X']), int(values['Y']), int(values['WIDTH']), int(values['HEIGHT'])
+
+
+def xwd(window, screen=False):
+    args = ['xwd', '-silent', '-id', str(window)]
+    if screen:
+        args.append('-screen')
+    result = subprocess.run(args, capture_output=True, timeout=20)
+    if result.returncode:
+        raise RuntimeError(f'xwd {window}: {result.stderr.decode(errors="replace").strip()}')
+    return result.stdout
+
+
+def capture(window, *, screen=False):
+    """Returns (width, height, BGRX bytes) of an X window, decoded from xwd."""
+    data = xwd(window, screen)
+    header = struct.unpack('>25I', data[:100])
+    size, version, image_format, depth, width, height = header[:6]
+    byte_order, bits, line, colors = header[7], header[11], header[12], header[19]
+    # GTK creates its first window before GL picks a 32-bit visual; xwd
+    # reports such depth-24 windows as 24 bits per pixel, in 4 bytes each.
+    assert (version, image_format, byte_order) == (7, 2, 0) and depth in (24, 32), header
+    assert bits in (24, 32) and line == width * 4, header
+    start = size + colors * 12
+    rows = [data[start + y * line:start + y * line + width * 4] for y in range(height)]
+    return width, height, b''.join(rows)
+
+
+def region(image, x, y, width, height):
+    image_width, _, pixels = image
+    rows = [pixels[((y + row) * image_width + x) * 4:((y + row) * image_width + x + width) * 4] for row in range(height)]
+    # xwd's fourth byte is padding; the client's canvas is opaque.
+    return bytes(b for i, b in enumerate(b''.join(rows)) if i % 4 != 3)
+
+
+def save_screenshot(window, path, *, screen=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    end = time.monotonic() + 5
+    while len(set(capture(window, screen=screen)[2])) < 3:  # not drawn yet
+        assert time.monotonic() < end, f'{path.name}: window stays blank'
+        time.sleep(.05)
+    time.sleep(.2)
+    subprocess.run(['convert', 'xwd:-', str(path)], input=xwd(window, screen), check=True, timeout=20)
+    return path
+
+
+def close_request(window):
+    """Sends WM_DELETE_WINDOW, as a window manager's close button does."""
+    x11 = ctypes.CDLL(ctypes.util.find_library('X11'))
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+
+    class ClientMessage(ctypes.Structure):
+        _fields_ = [('type', ctypes.c_int), ('serial', ctypes.c_ulong), ('send_event', ctypes.c_int),
+                    ('display', ctypes.c_void_p), ('window', ctypes.c_ulong), ('message_type', ctypes.c_ulong),
+                    ('format', ctypes.c_int), ('data', ctypes.c_long * 5)]
+
+    class Event(ctypes.Union):
+        _fields_ = [('xclient', ClientMessage), ('pad', ctypes.c_long * 24)]
+
+    x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.POINTER(Event)]
+    # Without argtypes, ctypes passes the display pointer as a 32-bit int.
+    x11.XFlush.argtypes = x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    display = x11.XOpenDisplay(None)
+    assert display
+    event = Event()
+    event.xclient.type = 33  # ClientMessage
+    event.xclient.window = window
+    event.xclient.message_type = x11.XInternAtom(display, b'WM_PROTOCOLS', 0)
+    event.xclient.format = 32
+    event.xclient.data[0] = x11.XInternAtom(display, b'WM_DELETE_WINDOW', 0)
+    x11.XSendEvent(display, window, 0, 0, ctypes.byref(event))
+    x11.XFlush(display)
+    x11.XCloseDisplay(display)
+
+
+def keys(window, *names):
+    xdotool('windowfocus', '--sync', window)
+    for name in names:
+        xdotool('key', '--clearmodifiers', name)
+
+
+def login_config(directory):
+    """Avoid the real user's SSH configuration in login window tests."""
+    config = directory / 'ssh-config'
+    config.write_text('Host fixture silent nohost\n  User tester\n'
+                      'Host work-vps home-lab\n  User alice\n'
+                      'Host *.invalid\n  User test\n')
+    config.chmod(0o600)
+    return config
+
+
+def wait_for(condition, message, timeout=10):
+    end = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < end, message
+        time.sleep(.05)

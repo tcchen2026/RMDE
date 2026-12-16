@@ -1,0 +1,2 @@
+# Test-only reference decoder; liblz4 is a system library.
+Pillow

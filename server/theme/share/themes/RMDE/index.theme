@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=RMDE
+Comment=A modern, simple desktop style for RMDE; original Apache-2.0 GTK 3 and 4 theme
+Type=X-GNOME-Metatheme
+
+[X-GNOME-Metatheme]
+GtkTheme=RMDE

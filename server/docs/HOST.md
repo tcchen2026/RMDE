@@ -1,0 +1,656 @@
+# Rust host design (`rdehost`)
+
+Lead's design, 2026-10-26; not implemented yet. The host runs arbitrary Linux
+desktop apps in one persistent desktop per user and streams them over SSH
+with RDH1 windows-v1. It ships as one binary with no Python. The Python host
+is retired once the Rust host passes H1 (job H1b). A Python reference decoder
+stays as a test-only oracle.
+
+Target apps: GTK 3 and 4, Qt 5 and 6 (KDE apps such as Kate, KWrite, KStars
+and Kolf), Electron and Chromium (VS Code), Firefox, LibreOffice, AbiWord,
+Java, SDL and GL games, and X11-only apps through Xwayland.
+
+## Why a real Wayland server
+
+The shim replaces `libwayland-client` inside each app. In the R1 probe, each
+toolkit hit a different gap in emulating that library: threads (Qt 5), event
+order (Qt 6), first buffer (GTK 4), and the display socket (Firefox).
+Chromium and VS Code bypass it entirely. A real compositor speaks the
+standard Wayland protocol to each app's unmodified system library, so
+compatibility comes from the protocol, not from emulating one library.
+Smithay 0.7 provides the protocol handling.
+
+The shim's useful ideas carry over unchanged:
+
+- source-dirty and delivery-dirty are kept separate;
+- a buffer is released right after its last read;
+- opaque and input regions are honoured;
+- one ordered queue carries all output.
+
+## Spike results (2026-10-26)
+
+A Lead's research agent built a minimal headless Smithay 0.7 compositor
+(`tmp/smithay-spike2/`, with a README; ignored, kept on this machine). With
+`wl_shm` only, all 15 test apps rendered their real UI:
+
+- GTK 3: gtk-eight, Thunar, AbiWord, Xfce Terminal;
+- GTK 4: zenity, pavucontrol;
+- Qt 6: Kate, KWrite, Kolf; Qt 5: KStars;
+- Chromium, VS Code (including a tooltip popup), Firefox;
+- LibreOffice Writer and Calc, with the menu bar the shim lost;
+- eglgears (Mesa falls back to software).
+
+The shim managed 35 of 64 apps, with no Qt at all. The spike found these
+requirements, which H1 must meet:
+
+- Send the first configure on the first commit, for toplevels and popups.
+  Override Smithay's default maximize and fullscreen handlers, which
+  configure too early.
+- Give new toplevels a default size. Firefox opens at 450x200 if
+  configured 0x0. Honour requests to start maximized (LibreOffice).
+- Clipboard and primary-selection focus follow keyboard focus.
+- Track the whole app process tree: Kate and KWrite fork, and the launched
+  process exits within 70 ms. The daemon is a child subreaper
+  (`PR_SET_CHILD_SUBREAPER`), and `stop` ends every descendant.
+- Stop the session's dbus-daemon only after the apps, or Chromium crashes on
+  shutdown.
+- In H4, own `org.freedesktop.Notifications` on the session bus, so app
+  notifications become host notices (`docs/DESKTOP.md`). Until then,
+  Chromium may start a desktop's notification daemon if one is installed,
+  for example Xfce's, which complains about a missing layer-shell. That's
+  a known issue, not an H1 requirement.
+- 10 of the 15 apps start `xdg-desktop-portal` through D-Bus. It connects as
+  a Wayland client and mounts a FUSE file system under `$XDG_RUNTIME_DIR`.
+  H1 records what each app needs from it. It doesn't block startup.
+- Smithay has no renderer-free capture path. Its desktop helpers hold each
+  buffer until the next commit, so H1 writes its own damage-aware copy,
+  flatten and frame-callback queues (about 250 lines in the spike) and
+  skips the `desktop` feature. Copy damaged regions only: whole-buffer
+  copies cost about 60 MB/s for Kolf alone.
+- Firefox commits empty frames at 60 Hz while visible. Skip re-flattening
+  when nothing is damaged.
+
+The build was 12.5 s clean, with a 2.5 MB stripped binary. Its runtime
+libraries were libxkbcommon, libgcc_s and libc; the Wayland server is pure
+Rust. Not tested in the spike: input beyond initial focus, popup grabs,
+scale 2, Xwayland. GTK 3 apps took about 3.3 s to their first window. The
+Lead traced it to the uim input module's fd loop under a huge fd limit;
+the app environment below fixes it (0.15–0.19 s).
+
+## Processes and files
+
+Each desktop client carries the static Linux amd64 host and offers to
+install it over SSH as `~/.rmde/rmde-server` with mode 0700. It runs
+`serve-stdio` as the SSH user. Installation requires confirmation and
+leaves SSH settings and system services alone. Replacing the executable
+leaves existing desktops running until their owners log off. Use
+`~/.rmde/rmde-server --version` to identify the installed file.
+
+`rdehost daemon` is one process: Wayland server, compositor, window manager,
+capture, encoder and session manager, all on one event loop. The only
+separate processes are the apps, Xwayland (on demand), a session D-Bus for
+the apps, and the per-connection `serve-stdio` bridge. The bridge hands its
+stdin and stdout descriptors to the daemon over the socket (SCM_RIGHTS), then
+waits for the daemon to finish with them. It copies no bytes and holds no
+buffers, and it shares the daemon's code pages, being the same binary.
+With the descriptors goes one byte: 'N' when sshd's client address
+(`SSH_CONNECTION`) isn't loopback, else 'F'. A lowercase tag marks the
+bridge that started a fresh desktop. Handoff version 3 requires
+takeover confirmation. The bridge refuses to hand an active older daemon
+a new connection because it would silently replace the viewer. The owner
+can save work and log off to start the updated daemon on the next login.
+
+| Command | Role |
+| --- | --- |
+| `rdehost daemon` | One per UID. Owns the compositor, the apps and the attachment socket. |
+| `rdehost serve-stdio` | Run by sshd. Starts the daemon if it isn't running, then passes its stdio descriptors to the daemon and waits. |
+| `rdehost start` | Starts the daemon if it isn't running, then prints `status`. |
+| `rmde-server --logout` | End this user's desktop and wait for app shutdown. Succeeds if it already ended. |
+| `rdehost status`, `rdehost stop` | Management over the same socket. `stop` is Log off. `stop` refuses a desktop run by another host. |
+
+`status` and `stop` must always answer, however many windows the desktop
+has: titles in the reply are capped at 256 UTF-8 bytes, as on the taskbar, and
+the reply isn't held to an attachment's 16 KiB control queue. `stop` takes
+effect before the reply is sent.
+
+- The runtime is `/tmp/rdehost-<uid>/` (mode 0700): `attach.sock`,
+  `session.json`, `apps.log`, and `xdg/wayland-0` for apps. Every command
+  takes `--runtime DIR` for tests. (The retired Python host used
+  `/tmp/rdhost-<uid>/`; `make stop-python` ends a desktop still running
+  there.)
+- Apps get `XDG_RUNTIME_DIR=<runtime>/xdg` and `WAYLAND_DISPLAY=wayland-0`,
+  so they never meet a local desktop session of the same user.
+- `HOME` is the passwd home. `XDG_CACHE_HOME` isn't set, so caches stay in
+  `~/.cache` on disk, not in the runtime, which is often RAM.
+- With `--runtime` (tests and isolated runs), the session bus and the apps
+  get `HOME=<runtime>/home` instead, created 0700, so an isolated run never
+  writes to the user's home.
+- Like a second login, the desktop's session bus starts its own settings
+  and file services (xfconfd, dconf-service, gvfsd) against the user's
+  home, next to those of any local session. A setting changed in both
+  sessions keeps the last write, as with two local logins.
+- They also get `GDK_BACKEND=wayland`, `QT_QPA_PLATFORM=wayland`,
+  `MOZ_ENABLE_WAYLAND=1`, `ELECTRON_OZONE_PLATFORM_HINT=wayland` and, once
+  Xwayland runs, `DISPLAY`. `LD_PRELOAD`, `LD_LIBRARY_PATH` and `SSH_*` are
+  removed.
+- Apps start with a soft `RLIMIT_NOFILE` of 1024, keeping the hard limit,
+  as systemd does by default. With this machine's 524288, GTK 3's uim input
+  module loops `fcntl` over every possible fd and delays the first window
+  by 3.2 s; at 1024 it appears in 0.19 s. Other old code does the same.
+- The host is the input method (`ime-v1`, WINDOW_PROTOCOL.md). It offers
+  `zwp_text_input_v3`, reports the focused field (its cursor rectangle and
+  purpose) to the client, and gives the client's chosen text to the field
+  as `commit_string` and `done`. Smithay's `text_input` module forwards
+  only to a separate input-method client, so `text_input.rs` owns the
+  Dispatch, as `shm.rs` does for pools. Built-in apps report their field
+  through `App::ime()` and get the text as `Event::Input`.
+- Apps' input-method modules: GTK chooses its own (`GTK_IM_MODULE` is
+  removed, inherited values included): GTK 3.24 and 4 take text-input-v3
+  on Wayland, and an app on X11 gets an X11 module, not the Wayland one,
+  which would crash it (H2b). Qt: `QT_IM_MODULES="wayland;compose"` (Qt 6.7 and later read the list) and
+  `QT_IM_MODULE=compose` (Qt 5's qtwayland has no text-input-v3), and
+  `XMODIFIERS=@im=none`. There's no input-method daemon in the session;
+  without a client input method, keys type as keys.
+- Config comes from `~/.config/rdehost/session.json` (the passwd home): the
+  Python host's keys plus `text_antialias` (default false; each attach
+  then sets it from the client's profile, on for high only) and `autostart`, a list
+  of argv. Without the file, the desktop opens a built-in terminal
+  (`"autostart": [["builtin:terminal"]]`); `demo` (default false) starts
+  the `gtk-eight` test app. `server_max_bps` defaults to 10000000, the protocol's maximum, so
+  the client's profile budget and `--speed` set the ceiling; an
+  administrator can lower it.
+  (The Python host's 128000 held every link to 128 KB/s. Unacknowledged
+  media stay within the 64 KiB credit either way.)
+- Apps always get `FONTCONFIG_FILE` pointing at a file in the runtime. It
+  includes `/etc/fonts/fonts.conf`, then sets `antialias` to
+  `text_antialias`, `hinting` true, `hintstyle hintfull` and `rgba none`.
+  An attach rewrites it, and the toolkit settings, for its profile; apps
+  read them when they start, so running apps keep theirs until H2 makes
+  the change live.
+  - The Lead verified that this alone switches GTK 3 apps (gtk-eight,
+    Xfce Terminal, AbiWord) to unantialiased text, even with the GSettings
+    memory backend.
+  - GTK 4 has its own `gtk-font-rendering` setting; the defaults layer
+    below sets it to `manual`.
+  - Qt and Chromium follow it too, except Chromium's tab titles (measured;
+    see the defaults layer).
+- A second viewer must [confirm takeover](WINDOW_PROTOCOL.md#switching-viewers)
+  for the current generation. Pending viewers cannot resize the desktop,
+  send input or replace the controller. Start → Disconnect detaches only
+  the current viewer and leaves the applications running.
+- The desktop runs until Log Off or `stop`. On `stop`,
+  apps get SIGTERM, then SIGKILL after 5 s.
+
+## Remoting defaults layer
+
+Calm apps cost fewer bytes and less CPU: no blinking cursors, no animations,
+no smooth scrolling, no antialiasing. The host never edits the user's files,
+and the user's own settings still win. A Lead's agent measured each
+mechanism on the spike compositor with all 15 test apps (2026-10-27; data in
+`tmp/defaults-check/`).
+
+**Environment (H1).** These work and break nothing:
+
+- Soft `RLIMIT_NOFILE` 1024 and built-in input methods (since replaced by
+  ime-v1's Wayland modules), as in "Processes and files". First windows: GTK 3 3.3 s → 0.2–0.9 s, Firefox 4.8 s →
+  1.5 s, LibreOffice 9.4 s → 3.0 s. App CPU at start: GTK 3 3.2 s → 0.1 s.
+  The hard limit stays. Some apps raise their own soft limit (LibreOffice
+  and VS Code to the hard limit, Firefox to 65536), and their children
+  inherit it.
+- `FONTCONFIG_FILE`, with antialiasing off and full hinting. Text goes mono
+  in every toolkit except Chromium's tab titles. Small GTK text gets uneven
+  letter gaps but stays readable.
+- `GSK_RENDERER=cairo` and `QT_QUICK_BACKEND=software`, plus `--disable-gpu`
+  for Chromium and Electron. Chromium, Electron and VS Code launch with
+  `--ozone-platform=wayland` for text input unless the command selects
+  an Ozone platform or platform hint. The host inserts its options before
+  the literal argument separator `--`.
+
+**Theme.** Apps get `GTK_THEME=RMDE` unless the user's environment
+names another theme. Its colours, like the kit's and the KDE scheme's, are
+exact RGB565 values (`docs/DESKTOP.md`), the 16-bit profiles' format. The
+low profile's RGB332 maps them by the perceptual table in
+`rdproto::color`, so dark greys turn black rather than the olive (36, 36,
+0) that plain rounding gives. GTK 3 on Wayland otherwise takes its theme from
+GSettings, where the same user's local desktop may have chosen one (the
+user saw no RMDE theme on 2026-10-27: their dconf said `Xfce`).
+
+**GSettings override (H2).** On Wayland, GTK 3 and GTK 4 take blink,
+animation and font settings, and the theme, from GSettings
+(`org.gnome.desktop.interface`), not from `settings.ini`.
+
+- The host writes a schema directory in the runtime with a copy of that
+  schema (and its enums), plus an override file:
+  - `cursor-blink=false`, `enable-animations=false`;
+  - `font-antialiasing='none'`, `font-hinting='full'`,
+    `font-rendering='manual'` when antialiasing is off;
+  - `gtk-theme='RMDE'`;
+  - in `org.gnome.desktop.wm.preferences`,
+    `button-layout=':minimize,maximize,close'`, so GTK title bars show
+    the three buttons of every RemoteDE frame (GNOME's default shows only
+    close; seen on bear, 2026-10-28).
+- It compiles the directory with `glib-compile-schemas` and points
+  `GSETTINGS_SCHEMA_DIR` at it. Overrides change only defaults, so the
+  user's own dconf values still win. Hosts without the schema or the tool
+  skip this, and the log says so.
+- **Measured:**
+  - GTK 4 entry blink: 315 commits → 2;
+  - LibreOffice blink: 1.8/s → 0;
+  - start-up animation commits: Thunar 18 → 4, Chromium 19 → 7;
+  - Chromium's tab titles go mono.
+- Keep `gtk-3.0` and `gtk-4.0` `settings.ini` in an `XDG_CONFIG_DIRS` layer
+  as well, for hosts without the GNOME schema.
+
+**What ignores both:**
+
+- Qt/KDE cursor blink (KTextEditor, 2 commits/s). It needs plasma-integration
+  with `CursorBlinkRate=0` in `kdeglobals`, or qt6ct; neither is installed
+  here. `QT_QPA_PLATFORMTHEME=gtk3` was tried and rejected: it only slows
+  the blink and adds 220 ms to start-up.
+- AbiWord's own blink timer.
+- VS Code: only its own `settings.json` controls it. The [guide](../../docs/guide.md#vs-code)
+  recommends `"workbench.reduceMotion": "on"`, `"editor.cursorBlinking":
+  "solid"`, `"editor.smoothScrolling": false` and
+  `"terminal.integrated.gpuAcceleration": "off"`.
+
+A blinking caret costs a few bytes a second at RGB332, so these leftovers
+are cosmetic, not a bandwidth problem.
+
+## Small hosts: Pi Zero and 512 MB VPS
+
+The targets include a Raspberry Pi Zero (one ARMv6 core at 1 GHz, 512 MB)
+and 512 MB VPSs without graphics acceleration. The design suits them: the
+host never composites the desktop and needs no GPU. It only copies damaged
+regions and encodes them; the client composes.
+
+**Budgets** (H1 measures them at 1920x1080 with gtk-eight and a terminal
+mapped):
+
+- `rdehost` RSS of at most 30 MB, including window pixels (2 B per window
+  pixel), and a `serve-stdio` bridge of at most 2 MB of private memory;
+- no periodic wakeups while nothing changes;
+- Xwayland started only on demand.
+
+**No GPU.** The app environment in the defaults layer above keeps toolkits
+off software OpenGL, which is very slow on ARMv6.
+
+**Codec.** windows-v1 uses RGB332 on low and RGB565 on other profiles,
+with per-cell LZ4 and optional palettes. windows-v2 (`WINDOW_PROTOCOL_V2.md`) is designed but not
+built; on a Pi it would run zstd at level 1 with a 1 MiB window, and its
+CPU cost there is not measured yet.
+
+**Desktop size** defaults to 1280x720 on hosts with less than 1 GB of RAM,
+and a client's `resize-v1` request is capped at 1920x1080 there.
+
+**Builds.** `rdehost` is a static musl binary for `x86_64` and ARMv6 (Pi
+Zero, `arm-unknown-linux-musleabihf`), so it runs on any Linux with
+nothing installed. D-Bus (a session bus for apps) and Xwayland are optional
+companions: used when present, skipped with a log line when not.
+
+A Lead's prototype proved the recipe on 2026-10-27 (`tmp/static-arm/`, with
+a README; ignored, kept on this machine):
+
+- musl 1.2.6 and libxkbcommon 1.7.0 built from pinned, checksummed sources
+  with clang and lld; libxkbcommon is linked statically;
+- a probe with rdehost's dependency set (Smithay 0.7, calloop, rustix) is
+  1.68 MB stripped for ARMv6 and 1.80 MB for x86_64;
+- under `qemu-arm -cpu arm1176` (the Pi Zero's core) it runs a Wayland
+  display and a seat, serves a keymap to a client, and uses 4.2 MB of guest
+  RSS;
+- a full rebuild takes about 1.5 minutes.
+
+**Keymaps.** Smithay creates its XKB context with `xkb_context_new`, which
+returns NULL when no XKB data is on disk, and Smithay then crashes. The
+library crate wraps `xkb_context_new` and `xkb_keymap_new_from_names` with
+`-Wl,--wrap` (`cargo:rustc-link-arg` in `build.rs`, so test binaries get it
+too), in every build, so tests cover the same path as the target:
+
+1. With system XKB data, keymaps compile from the client's names (keymap-v1),
+   with full fidelity: variants and options work.
+2. Without it, the host uses a keymap embedded at build time for the
+   layout, or `us` for an unknown layout. Variants and options are ignored,
+   and the user is told, for example "Keyboard variant 'dvorak' isn't
+   available on this host; using 'us'. Install xkb-data for variants and
+   options." It goes to the log, and to a toast (`docs/DESKTOP.md`).
+
+Nine layouts are embedded: `us`, `de`, `fr`, `gb`, `es`, `it`, `jp`, `ru`
+and `cn`. They cost about 590 KB of the binary, uncompressed. That costs
+disk, not RAM: unused pages are never read in.
+
+**Linking.** Prefer static-pie, Rust's default for x86_64 musl, so the
+executable image keeps ASLR. Use plain static (`relocation-model=static`)
+only for a target where static-pie fails, and say so in the build script.
+
+Job H1s brings the recipe into the repo and tests `rdehost` under
+`qemu-arm`. Real Pi measurements wait for the user's permission to use a
+device.
+
+**Apps:** on a Pi Zero, terminals, light editors and file managers are
+realistic. Chromium no longer supports ARMv6, and VS Code doesn't run
+there. On a 512 MB VPS, one heavy app (VS Code or Firefox, 300–500 MB) at
+a time.
+
+## X11 apps: Xwayland
+
+User decision, 2026-10-26: X11-only apps run through Xwayland, as on every
+major Wayland desktop. Examples are JetBrains IDEs (Java), Emacs without
+pgtk, Wine, xterm and older games.
+
+- Each X11 window becomes an ordinary surface, so streaming, window
+  management, input and clipboard treat it like any Wayland window.
+  Smithay's X11 window manager handles the glue, including clipboard
+  bridging.
+- Xwayland is an optional system dependency, like `ssh`. If it's missing,
+  the host still owns the X11 display socket. When an X11 client connects,
+  it identifies the app from the peer's pid, closes the connection, and
+  alerts the user: "Kolf needs X11 support. Install the `xwayland` package
+  on this computer." The alert goes in `apps.log`, and to a toast
+  (`docs/DESKTOP.md`, "Notices"). Everything else
+  keeps working.
+- It starts on demand: the host listens on the X11 display socket and
+  launches Xwayland when the first X11 client connects. That saves 30–60 MB
+  on small hosts. It exits when its last X11 client closes (`-terminate`,
+  without a delay, which Xwayland 22 doesn't accept), and the next X11
+  client starts it again. After three failed starts, the host waits 30 s
+  before the next and says so; a missing Xwayland gets only the install
+  notice, for each app.
+- There's no GPU, so X11 OpenGL apps render in software.
+- The experimental X11 server (`server/host/x11_server.py`, `arena.py` and
+  its tests) goes with the Python host in H1b.
+
+## Compositor
+
+One calloop event loop, single-threaded, as the Python host. Encoding runs in
+it with a per-tick budget. It moves to a worker only if measurements demand
+it. Our logic runs on that one loop. Library helper threads
+are acceptable, for example Smithay's thread that unmaps destroyed shm
+pools; the pool-churn leak test bounds them.
+
+**Advertised globals:**
+
+- `wl_compositor`, `wl_subcompositor`;
+- `wl_shm` (ARGB8888, XRGB8888);
+- `wl_output` and `xdg-output` (desktop size, scale 1);
+- `xdg_wm_base`;
+- `xdg-decoration` and KDE's `org_kde_kwin_server_decoration`, both
+  preferring server-side: the host draws the kit's frame (W8,
+  `docs/DESKTOP.md`);
+- `wl_seat`: keyboard with a US xkb keymap, and pointer;
+- `wl_data_device_manager` and primary selection;
+- `wp_viewporter`, `wp_fractional_scale_v1` (1.0);
+- `wp_presentation`, `xdg-activation`, `wp_cursor_shape_v1` (cursors are
+  accepted; shapes go to the client with cursor-v1);
+- relative pointer and pointer constraints, for games;
+- `xwayland_shell_v1`, in H3.
+
+**Not advertised yet:** `linux-dmabuf` (there's no GPU here, and apps fall
+back to `wl_shm`), text-input (no IME), layer-shell and screencopy.
+
+**Buffers.** On commit, the damaged part of the surface tree is quantized
+straight from the app's buffer into the window's canonical pixels, and the
+`wl_buffer` is released at once. There is no intermediate BGRA shadow.
+
+- Capture keeps RGB565 and optional A8. The encoder separately stores
+  each sent cell in its negotiated format. Hidden updates retain their
+  last sent base until delivery resumes or a new epoch replaces it.
+- Pixels never cross the socket. The app's buffer lives in memory shared
+  through `wl_shm` (a memfd passed once), and each frame costs about 100
+  bytes of messages. The host reads only damaged regions, in one pass that
+  also quantizes. Frames with no damage cost nothing.
+- **SIGBUS safety.** A client can shrink its memfd after creating a pool,
+  and a later read would raise SIGBUS and kill the whole desktop. The host
+  must guard every read of client memory, as libwayland's
+  `wl_shm_buffer_begin_access` does. Check whether Smithay's
+  `with_buffer_contents` already does; if not, add a guard. H1 tests it with
+  a client that truncates its pool while committing. Frame
+callbacks fire after the copy, at most 60 Hz per surface. A fully hidden
+window gets at most 1 Hz, which saves app CPU; on reveal it gets a frame
+callback at once and repaints.
+
+A storm window (one that repaints most of itself many times a second) gets its frame callbacks no faster
+than its content is encoded and sent, at most 10 Hz. Pacing the app's
+frames bounds both the app's and the host's work; pacing the network alone
+wouldn't. Given the 60 fps noise app (`server/examples/storm.c`) through the
+shim, the Python host delivered only 9 of its cells in 8 s, starved by
+copying source pixels.
+
+**Windows.** A SCENE window is one `xdg_toplevel` with its subsurfaces
+flattened, or one `xdg_popup` stacked above its parent. Its content is the
+xdg window geometry. Client-side shadows outside the geometry are dropped,
+which saves bandwidth and alpha; the viewer draws its own instead
+(`shadow-v1`). A window is opaque unless its surfaces have
+non-opaque parts inside the geometry. With `shadow-v1` the host flags
+each window's shadow (`Window::casts_shadow`), and its frame pieces, which
+`stack_frames` keeps just under it, as FRAME.
+
+When the viewer requests `glass-v2`, the kit marks the frame and any
+frosted toolbar or dark client area. The compositor knows their extent
+from the surface material. A cell behind a frosted area stays eligible
+for scheduling and delivery. Opaque areas still occlude. On attachment
+the kit repaints the affected surfaces before the first tiles go out.
+
+SCENE carries at most 128 windows (windows-v1's limit): the topmost
+128 that are mapped and not minimized. The rest count as covered until
+they rise into the top 128, so a desktop with more windows never locks the
+viewer out. A frame the host draws takes four of them (its pieces), so
+about 25 framed windows show at once; the cut falls on the lowest.
+
+The viewer also budgets canonical and expanded pixels together (192 MiB
+by default). When adding a window would exceed that budget, RMDE minimizes
+background windows from the bottom of the stack and displays a notice.
+The taskbar restores each window with a fresh epoch. Its app keeps running.
+The host protects the focused window and parents of open popups. If even
+these cannot fit, the cache limit still applies. An incoming viewer with
+insufficient space cannot displace a connected viewer. A detached desktop
+can use the same minimization policy on reattachment.
+
+**Window management:**
+
+- New toplevels cascade inside the work area. Dialogs stay above their
+  parent.
+- Click focuses and raises.
+- An xdg popup without an input grab leaves keyboard focus on the parent.
+  Context menus fit within the work area when space permits. A fullscreen
+  parent can use the whole output.
+- `move` and `resize` requests start pointer grabs.
+- Maximize fills the work area; fullscreen fills the output.
+- Minimize removes the window from SCENE.
+- Close sends `xdg_toplevel.close`.
+
+**Input.** Key commands take an evdev code and add 8 for xkb. The seat's
+keymap comes from the client (`keymap-v1`, US by default), and wheel input
+(`wheel-v1`) becomes axis events (see `WINDOW_PROTOCOL.md`, "Extensions"). Pointer
+commands are hit-tested against input regions in stacking order. Takeover
+and detach release held input, as today.
+
+**Clipboard.** The host maps UTF-8 text up to 64 KiB to `clipboard_set`
+and `clipboard_get`. It strips a single optional trailing NUL from a local
+selection and rejects embedded NULs. For
+[shared text](WINDOW_PROTOCOL.md#shared-text-clipboard), a viewer offer
+installs a lazy selection. A built-in paste or a Wayland or X11 request
+starts a single asynchronous read. The compositor holds up to four
+reader descriptors and four built-in or control waiters for up to three
+seconds. Remote copies notify the active viewer as soon as capture
+finishes. Viewer replies never generate another copy notification.
+
+**Files.** The host relays a remote path and request number for the
+active viewer under [files-v1](WINDOW_PROTOCOL.md#file-transfers).
+Only the initiating Files window can cancel its request. Closing the
+window, viewer loss and takeover clear it. The viewer opens SFTP
+independently, so the host handles no file contents for transfers.
+
+## Failure handling
+
+The desktop runs for months, so no app behaviour may take it down or make it
+grow. A protocol error or a misbehaving client disconnects that client only.
+The host never panics on client input.
+
+**Errors end the desktop only when the host can't work at all:** failing to
+create its runtime, sockets or event loop at start. An error while handling
+one event (accepting a Wayland client or an attachment, starting D-Bus,
+writing `session.json`, running out of fds or disk) is logged, and the host
+carries on; at worst that one client or attachment is dropped. The daemon
+raises its own soft `RLIMIT_NOFILE` to the hard limit at start (apps still
+get 1024). When `accept` fails with EMFILE, the host stops polling that
+listener for 100 ms instead of spinning, and logs it at most once a second.
+
+**Window memory is bounded host-wide, and running out loses no work.**
+Every app runs as the user, so this guards against bugs and the OOM killer
+on small hosts, not against attacks.
+
+- Captured pixels (1 B per pixel opaque, 2 with alpha, plus the flattened
+  copy of a multi-surface window) stay within a quarter of RAM, at least
+  64 MiB: 128 MiB on a 512 MB host.
+- A commit that would pass the budget isn't captured. A new window stays
+  out of SCENE; an existing one keeps its last pixels. The app is never
+  disconnected for it. The user gets a notice at most once a minute ("Not
+  enough memory to show more windows. Close some windows."), in the log
+  and as a toast. The next commit after memory frees is
+  captured as usual.
+- A surface tree whose root has no role is never captured.
+- When memory frees up, each window that was held back gets a configure,
+  so it repaints and appears without waiting for the app.
+- A client may hold at most 4096 `wl_buffer`s and 256 `wl_shm` pools, and
+  all clients together 4096 pools. Past that the client gets a protocol
+  error: no real app holds that many, and each pool costs an fd and a
+  mapping (`vm.max_map_count` is 65530 on many hosts).
+
+**Logs are bounded.** `apps.log` holds the apps' stdout and stderr and the
+host's notes. At 1 MiB it is renamed `apps.log.1` (replacing the old one)
+and a new one starts, so it never holds more than 2 MiB. The runtime is
+often on tmpfs, which is RAM.
+
+**An app crashes, is killed, or its connection drops:**
+
+- Smithay destroys the client's objects. Its windows leave the next SCENE,
+  and focus moves to the next window in the stack.
+- Any pointer grab, popup grab or move/resize grab it held is cancelled.
+- Its shm mappings are unmapped and its fds closed. The leak test kills
+  1000 clients with SIGKILL in mid-commit, and RSS, fds and mappings stay
+  flat.
+- The child subreaper collects the exit status of every descendant. If a
+  process that owned windows (matched through `SO_PEERCRED`) dies from a
+  signal or exits non-zero, the user gets a notice, for example "Kate quit
+  unexpectedly (signal 11)", plus a line in `apps.log`. Helpers without
+  windows are only logged. Nothing restarts on its own, so a crashing app
+  can't loop.
+- **Clipboard:** the host keeps its own copy of the current text selection
+  (up to 64 KiB, fetched when the selection changes). When the owner dies,
+  the host offers that copy instead, so text copied from an app that then
+  quit can still be pasted.
+
+**An app hangs:**
+
+- The host never blocks on a client. Writes are non-blocking, and each
+  client's unsent events are bounded (1 MiB). A client that stops reading
+  past that is disconnected, so one stuck app can't freeze the compositor
+  or grow its memory. Pointer motion to a slow client is coalesced first.
+- `xdg_wm_base.ping` goes to the focused window's client every 5 s while it
+  has input, and before any grab. With no pong in 5 s, the window is marked
+  "not responding" (on its taskbar button, and in `status`), and its grabs are broken.
+- Closing a not-responding window offers Force quit. That sends SIGTERM to
+  the client's process, then SIGKILL after 3 s.
+
+**Processes left behind:** daemons forked by apps are re-parented to the
+host, which is the subreaper, so `stop` still ends them. D-Bus-activated
+services are children of the session's `dbus-daemon`, which is the host's
+child.
+
+**Companions fail:** if Xwayland crashes, its X11 apps die (with a notice),
+and it starts again on the next X11 connection. If `dbus-daemon` dies, the
+host logs it, starts a new one for apps launched later, and sends a notice.
+It restarts the bus at most once every 10 s, and gives up after three
+failures in a row, so a bus that can't start doesn't loop.
+
+**The viewer goes away uncleanly** (client killed, ssh dropped, bridge
+killed): the attachment ends on EOF, held keys and buttons are released,
+grabs and clipboard transfers are cancelled, and the desktop runs on.
+
+**The host itself crashes** (a bug): the apps lose their compositor and
+exit. That can't be recovered, so it must be rare. The host records its
+last exit reason in `session.json`. The next attach starts a new desktop
+and shows a notice: "Your previous desktop ended unexpectedly at 14:02".
+
+**Tests,** with a small test-only Wayland client that misbehaves on purpose
+(H1). Each case must leave the host alive, other apps responsive, and
+memory flat:
+
+- killed with SIGKILL in mid-commit, 1000 times;
+- stops reading while the host floods it with pointer motion;
+- never answers ping, including while holding a popup grab;
+- truncates its shm pool (SIGBUS);
+- sends protocol errors (bad object ids, bad arguments);
+- forks a daemon and exits;
+- owns the clipboard and dies; then a paste from the remaining app gets
+  the text.
+
+## Streaming
+
+This began as a faithful port of the Python host's `windows.py` and the
+attachment logic in its `daemon.py`:
+
+- SCENE and WINDOW_TILE, RGB332, XOR bases, LZ4;
+- credit and APPLIED, the token buckets, visibility culling, priorities;
+- the per-tick encoding budget.
+
+There are no protocol changes in H1. Two host-only changes are allowed: the
+smaller of XOR and replace per cell, and storm frame-callback pacing. The R3
+end-to-end test, run against this host, is the conformance test: pixels must
+equal the Python reference client's replay. Codec v2 and transport v2 were
+deferred then; the codec is now job H5 (windows-v2).
+
+### Raster scrolls and palettes (H5s)
+
+For any window with `draw-v1`, the host samples up to 48 changed cells
+and looks for matching rows within 256 pixels vertically. A candidate
+needs three votes. Only byte-exact matches against known canonical rows
+can turn into COPY. Each 64-pixel column has independent runs, so a
+sidebar, caret or pinned header can stay in place. Downward movement
+copies bottom first. The 8 ms pass deadline also bounds the search.
+At most 1,024 changed cells (6 MiB of pixels) are staged at once.
+
+The host queues the copies when their cost is below the headers of
+the tiles they eliminate. Only successful admission changes the bases.
+Partial matches leave the rest dirty for normal tile encoding.
+Without `draw-v1` the host sends tiles for the entire update.
+
+A scroll sometimes arrives as a tiny cursor update followed by the
+moving text. After a COPY on the screen lane the host can keep the next
+small repaint there for two measured minimum round trips plus one media
+interval. This applies only when the screen lane has no bytes in flight.
+It avoids switching twice and waiting for an ACK between the two paints.
+Resetting the lane clears the hint.
+
+The tile encoder also tries up to 16 distinct
+pixel values for each replacement and XOR mask. It keeps the smaller
+representation, including palette headers. Neither optimization needs
+an application name, toolkit hook or input event.
+
+## Code layout and dependencies
+
+A spike on 2026-10-26 confirmed it: Smithay 0.7 with `wayland_frontend`,
+`desktop` and `xwayland`, and no default features, builds here in 19 s,
+and the binary links only libc and libgcc.
+
+
+- `proto/` (crate `rdproto`): framing, message types, the RGB332 and XOR
+  helpers, and LZ4 policy, shared by the client core and the host. It is
+  extracted from `rdcore` at the start of H1.
+- `server/rdehost/` (crate and binary `rdehost`).
+- `smithay` (`wayland_frontend`, `desktop`, later `xwayland`; no DRM,
+  libinput or winit backends), `calloop`, `lz4_flex`, `serde_json`,
+  `rustix`. libxkbcommon is linked statically, so there are no runtime
+  libraries. Flattening is our own code, not pixman.
+- The old experimental Rust port (`server/Cargo.toml`, `server/build.rs`,
+  `server/host/*.rs`) is deleted in H1. Nothing builds or runs it.
+
+## Tests
+
+- **Unit:** the cases in `server/tests/windows/unit.py`, ported.
+- **Apps:** `server/tests/apps.json` lists the curated apps. A probe like
+  `shim_probe.py`, with `--host rust`, runs each in a temporary runtime,
+  sends a click and a typed character, and checks that pixels changed.
+- **End to end:** R3's `make e2e` with bear's remote command pointing at the
+  Rust binary.
+- **Leaks:** 1000 window create/destroy cycles and 200 attach cycles; RSS,
+  fds and mappings stay flat.

@@ -1,0 +1,617 @@
+# Codec evaluation
+
+## Reusing repeated window pixels (2026-12-15)
+
+RMDE now looks for repeated shapes inside the pixels of any window.
+For example, two instances of the same shaded letter at different
+baselines can use the same definition. A definition can come from a
+rectangle already present on the viewer or from literal palette indices
+in the current packet. The viewer resolves all sources before applying
+any destinations, including when the update covers the source itself.
+
+The host keeps 1024 location hints per participating window (4 KiB).
+The hash only suggests coordinates. The host checks the complete
+rectangle against the current delivery bases, including alpha. A stale
+location, collision, missing base or lost screen lane cannot authorize
+an incorrect copy. Definitions expire at the end of the packet. See
+[WINDOW_TILE encoding 9](../server/docs/WINDOW_PROTOCOL.md#window_tile-13)
+for the placement bounds and decoder checks.
+
+### Why use shapes
+
+The Lead compared byte dictionaries with spatial reuse on the same
+captured, antialiased terminal pages. The earlier foreground masks
+needed a median 30,003 bytes per page in offline replay. Sorting the
+palette and keeping a rolling byte dictionary reduced this to 22,093
+with LZ4 or 17,062 with Zstandard level 1 in a Python experiment.
+The Rust pattern encoder reached 7,770 bytes and needs no persistent
+dictionary on the viewer. The dictionary experiment used the existing
+mask packet boundaries. A preliminary shape-finding experiment ended
+under high load (4.02). No timings from that experiment are used.
+
+### Exact replay
+
+The Lead replayed 31 terminal frames in each mode through the Linux
+release host library, using full damage and RGB565 with opaque A8.
+The source was the captured 1918×1006 window in the W3 workload. Two
+other sequences used 11 captured 800×600 window images each. They
+contain one initial frame and ten wheel steps per app. The independent
+Python decoder checked canonical bytes after each update. All 84
+frames matched. Each comparison uses the same input pixels, includes
+frame headers and excludes SSH. The terminal baseline uses the column
+masks at `57f7f30`. For Kate and Firefox the comparison uses the previous
+delivery code at `0081c57`, before pattern reuse.
+
+| Action | Samples | Median bytes before / after | p95 bytes before / after |
+| --- | ---: | ---: | ---: |
+| Terminal line, AA off | 20 | 1,017 / 1,017 | 1,886 / 1,886 |
+| Terminal page, AA off | 10 | 6,020 / 4,654 | 10,361 / 7,331 |
+| Terminal line, AA on | 20 | 2,405 / 2,011 | 3,285 / 2,632 |
+| Terminal page, AA on | 10 | 30,003 / 7,770 | 53,886 / 12,693 |
+| Kate wheel | 10 | 1,913 / 1,911 | 2,741 / 2,735 |
+| Firefox wheel | 10 | 2,977 / 2,916 | 3,247 / 3,247 |
+
+One-minute load started and ended at 2.73 for the final terminal replay
+and 2.67 for the app comparison. A first prototype preferred patterns
+for dense regions and increased Kate's p95 to 2,996 bytes. Comparing
+the actual compressed lengths before sending fixed that regression.
+The gains vary with the workload. Existing vertical copies already
+handle much of a wheel step. The host still uses ordinary cells for
+busy photographic regions and never relies on font identity in this
+path.
+
+In the ten antialiased pages, 13,169 of 15,638 placements used
+previously stored pixels. These counts come from the captured stream.
+The counting step ran under high load (5.13). It measures no timing.
+
+### Application and link checks
+
+The 1 MB/s and 128 KB/s runs use local SSH, medium and low respectively,
+300 ms RTT, 30 ms jitter in each direction, seed 1 and 0.5% and 1%
+segment loss. W3 uses a maximized Xfce terminal paging through the host
+source with `less`. The observer checks the whole desktop above the
+taskbar. It records both the application of the matched frame to client
+storage and the end of the PNG round trip. Neither measures scanout.
+Ten page samples make the nearest-rank p95 the slowest page.
+
+The final W1–W4 runs used the matching x86-64 release builds (SHA-256
+prefixes `7017e69508` for the static host and `46133c3a40` for the
+client). Both completed all 60 typing observations and 30 scrolling
+observations per link. Load went from 1.15 to 0.93 on medium and 0.85
+to 1.00 on low. Antialiasing was off.
+
+| Workload | 1 MB/s medium | 128 KB/s low |
+| --- | ---: | ---: |
+| W1 terminal / editor input p95, ms | 345 / 331 | 352 / 340 |
+| W2 typing during output p95, ms | 429 | 366 |
+| W3 line p95 bytes | 1,886 | 1,850 |
+| W3 page p95 bytes | 7,479 | 7,407 |
+| W3 line p95 delivery / PNG, ms | 355 / 393 | 354 / 391 |
+| W3 page p95 delivery / PNG, ms | 369 / 417 | 411 / 445 |
+| W4 attach after WELCOME, ms | 74 | 78 |
+
+On low, the slowest line took 982 ms through the PNG observer. W4 used
+mostly cleared windows. SSH and WELCOME took another 2.84 and 2.94 s.
+The single-line byte goal and both page latency goals passed in these
+runs. Medium line latency exceeded the 350 ms limit. Typing during
+output exceeded 350 ms on both links. A single seed cannot establish
+latency guarantees.
+
+With antialiasing on, W3 ran separately on medium. The 30 observations
+all matched. The table tracks successive builds under the same link
+settings, including the PNG observation time. Each also contained
+scheduling changes. The offline comparison above isolates the encoders.
+
+| Build | p95 bytes, line / page | Page p95 ms | Load at start / finish |
+| --- | ---: | ---: | ---: |
+| Four colours per patch (`be906626a4da`) | 6,689 / 252,403 | 3,043 | 2.80 / 1.91 |
+| Shaded masks (`efb74e42575b`) | 3,285 / 64,997 | 2,028 | 3.53 / 2.37 |
+| Pattern reuse (`7017e69508`) | 2,632 / 12,672 | 436 | 1.00 / 1.09 |
+
+The final shaded line took 357 ms to client storage and 393 ms through
+PNG at p95. Page delivery to storage took 384 ms. A previous run with
+antialiasing off split one page into 352 packets when recently busy
+cells lost their grouping. The host now groups those cells separately
+and charges the resulting packets against their existing allowance.
+
+Before the final adjustment to grouping frequently repainted cells,
+both links completed four window switches and all 40 W6 glyph matches
+during 60 seconds of continuous repainting. W6 terminal and editor p95
+were 539 and 358 ms on medium, 621 and 386 ms on low. Both missed the
+350 ms goal. The background window delivered 269,800 and 81,315 bytes/s.
+Client RSS stayed flat. Host RSS grew 636 and 288 KiB during these
+minutes. The 5 and 15 second blackouts preserved both sessions and their
+applications. Load went from 2.53 to 2.88 on medium and 2.97 to 1.64 on
+low. **High load** reached 5.13 during the low run.
+
+On private Linux desktops, AbiWord, Chromium, Firefox ESR, the GTK 4
+entry fixture, Kate, LibreOffice Writer, Thunar and VS Code returned the
+expected ASCII input, mixed Chinese and ASCII paste and Chinese text
+commits. All reattached to the same session. Chromium and VS Code used
+the launcher's defaults. The browser menus now stay open. VS Code drew
+its menu in the main window.
+
+The separate process audit rejected two additional runs when a root
+`mount` child of `fusermount3` registered a temporary portal at Firefox
+or Chromium startup. The audit rules remain unchanged. One Firefox
+refresh comparison also caught a change to the background tab's 16×16
+icon while the document pixels matched. After a longer browser startup
+wait all ten Firefox windows matched their forced refreshes. Waiting
+for a full second of inactivity timed out before sampling Kate.
+With the original 240 ms idle check, all ten Kate comparisons matched.
+
+## Raster scrolling in windows-v1 (2026-12-15)
+
+H5s uses the existing DRAW COPY on raster windows and adds palettes
+directly to WINDOW_TILE. The host has no application list and needs
+no glyph information from the app. Only exact matches of canonical rows
+are copied. The tile encoder compares the palette against the ordinary
+raw or LZ4 bytes for both replacement and XOR. Each message still
+participates in the window's lane ordering, pacing and recovery.
+
+### Measurement method
+
+The Lead used Linux x86-64 release builds and isolated Wayland desktops
+under the test account. The baseline was `8a49f90`. A headless desktop
+client connected through the local stdio bridge with both screen lanes.
+Each observation counts all received RDH1 bytes between a key or wheel
+event and the settled image. It includes intermediate repaints and any
+concurrent shell traffic. It excludes SSH and TCP overhead.
+
+- Xfce Terminal was maximized at 1920×1080 with `less` displaying the host's
+  `daemon.rs`. Each of 20 presses of j advanced one line.
+- Kate opened a private copy of the same file. Firefox ESR opened a
+  local HTML document containing numbered lines of that source. Each
+  received ten wheel notches (120 units) and used an 800×600 content area.
+- On the terminal, compare the window's content before and after each
+  step against the baseline. In the other apps the private path and UI
+  state vary across launches. Compare the result of each incremental
+  update against an explicit full refresh of the same window. Refresh
+  traffic is outside the measured interval.
+
+### Local results
+
+| Workload | Steps | Mean bytes before | Mean after | p95 before | p95 after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Xfce Terminal, medium | 20 | 85,589 | 1,279 | 89,923 | 2,408 |
+| Xfce Terminal, low | 20 | 76,360 | 1,230 | 79,746 | 2,364 |
+| Kate, medium | 10 | 31,621 | 2,320 | 37,793 | 3,318 |
+| Firefox, medium | 10 | 55,155 | 9,548 | 62,244 | 17,080 |
+
+The terminal matched all 42 baseline images, including the first frame
+on each profile. Kate and Firefox matched all 20 full refreshes.
+
+In separate checks with the same binaries, VS Code 1.150.0, Chromium
+and LibreOffice Writer returned the expected text after typing, pasting
+and committing Chinese text through the client's control channel. VS Code
+and Chromium used `--ozone-platform=wayland`. AbiWord still returned
+empty clipboard text, as it did before the change. All four reattached
+to their original sessions.
+
+These are short samples. The p95 is nearest rank, which is the maximum
+for ten steps. **High load** affected the baseline (one-minute load above
+four). The final local run started at 3.35 and ended at 2.82. These byte
+counts include concurrent activity, so small differences across runs are
+expected.
+
+### Weak-link W3
+
+The standard `clients/desktop/tests/experience.py` W3 workload ran over
+local SSH and the shared link simulator with one seed, antialiasing off
+and the release Linux binaries. Both links had 300 ms RTT and 30 ms
+jitter per direction. Simulated segment loss was 1% for slow-128 and
+0.5% for vps-300. Each step ends when the captured desktop above the
+taskbar matches its local reference. This includes snapshot overhead.
+All 60 steps matched. One-minute load was 2.82 to 2.78 for slow-128
+and 2.74 to 2.65 for vps-300.
+
+| Link and profile | Action | Steps | p95 bytes | Median ms | p95 ms | Target ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 128 KB/s, low | Line | 20 | 1,850 | 358 | 404 | 400 |
+| 1 MB/s, medium | Line | 20 | 1,886 | 371 | 430 | 350 |
+| 128 KB/s, low | Page | 10 | 45,918 | 959 | 1,615 | 1,300 |
+| 1 MB/s, medium | Page | 10 | 46,571 | 931 | 1,595 | 500 |
+
+The line byte goal passed. Both latency goals remain open on each link.
+The detector searches vertical shifts up to 256 pixels, so a full page
+typically requires fresh tiles. Each link has a different client profile
+and one short run. Use these as individual observations.
+
+The figures below the next heading are historical. The November lab's
+`v1` column models independent LZ4 cells before H5s. Its `v2` column still
+describes the Python prototype. The first round of 2026-10-26 led to RGB565
+and the idea of a copy for scrolls.
+
+## windows-v2 lab (2026-11-14)
+
+The user asked for a new codec, free of compatibility. This lab compares
+today's codec with candidates on what real apps draw, and its reference
+encoder is the design's.
+
+### Method
+
+- **Corpus** (`server/tools/codec_lab/capture.py`): real apps in a private
+  Xvfb at 1920x1080, with the host's fontconfig (VibeOffice Mono,
+  antialiasing off, full hinting), the RMDE theme and GTK settings, driven
+  by xdotool. Each scenario is one maximized window (under xfwm4, whose
+  24-pixel title bar is in the frames) and a list of **settled** frames:
+  the screen once it stops changing after each key or wheel notch. Frames
+  are rounded to RGB565 as the host's capture does. The `-aa` scenarios
+  have text smoothing on, as the high profile.
+- **Candidates** (`lab.py`): each sends the first frame whole, to a grey
+  window, and then every change. Bytes include a 16-byte RDH1 header per
+  message; SCENE, SSH and TCP are left out for all alike.
+  - **v1** is today's codec on RGB565: a message per changed 64x32 cell,
+    33 bytes of headers, LZ4, the smaller of XOR and replacement. (C
+    liblz4 here; the host's `lz4_flex` differs by a few bytes.)
+  - **cells, one zstd stream** is the least redesign: v1's cells, packed
+    through a palette, one message per update, one zstd stream, after
+    v2's scroll detection.
+  - **v2** is `codec2.py`, the reference encoder: real bytes, zstd level 3
+    with long-distance matching and an 8 MiB window, UPDATEs of at most
+    64 KiB before compression. **Every update is decoded again and
+    compared with the frame**, pixel for pixel; with photos on, every
+    pixel outside the PHOTO rectangles. A rectangle goes as a PHOTO only
+    if it has more than 96 colours and under a quarter of it is flat
+    ground, so the editor's scenarios have none; PHOTOs are at most 512
+    by 128 pixels.
+- **Not measured:** CPU time (the encoder is Python); windows with alpha;
+  what a live session sends between settled frames (animations, partial
+  repaints), which both codecs would pay for; built-in apps, whose
+  commands are already small. The apps ran on X11 here and run on Wayland
+  under the host.
+
+| Scenario | Steps | What happens |
+| --- | ---: | --- |
+| terminal | 123 | xfce4-terminal: typing two commands a key at a time, their output, 12 one-line scrolls, `less` (15 lines, 6 pages down, 3 back), `nano` (typing, 4 pages), `clear`, `seq 1 300`, `cat` |
+| flood | 31 | The terminal fed base64 of random bytes, a frame every 100 ms |
+| editor | 85 | Kate with two Rust files: 12 wheel notches, a new line, typing 50 characters, 6 pages, 8 caret moves, 6 tab switches, undo |
+| files | 10 | Thunar on icon folders: two folders opened and left, 12 wheel notches |
+| browser | 51 | Firefox: a long page of text with a photograph, and a dashboard with a table, a gradient and two photographs; 29 wheel notches, 5 pages, 7 tab switches, the find bar |
+| photo | 3 | Three photographs, each filling the window, then the first again |
+
+### Results
+
+Bytes for each whole scenario:
+
+| Scenario | v1 | cells, one zstd stream | v2 | v2, photos at quality 60 | v1 / v2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| terminal | 7,204,288 | 315,411 | 108,453 | | 66 |
+| terminal-aa | 9,898,423 | 970,664 | 115,264 | | 86 |
+| flood | 10,770,476 | 1,561,580 | 187,741 | | 57 |
+| editor | 2,526,118 | 255,170 | 147,024 | | 17 |
+| editor-aa | 3,257,908 | 448,272 | 246,736 | | 13 |
+| files | 1,465,860 | 57,051 | 38,533 | | 38 |
+| browser | 16,385,094 | 1,284,511 | 1,082,311 | 421,229 | 15, or 39 with photos |
+| browser-aa | 19,144,279 | 2,254,198 | 1,175,108 | 512,714 | 16, or 37 with photos |
+| photo | 4,842,731 | 1,821,761 | 1,396,274 | 612,806 | 3.5, or 8 with photos |
+
+Mean bytes for one step:
+
+| Step | v1 | v2 |
+| --- | ---: | ---: |
+| Terminal: a key's echo | 617 | 75 |
+| Terminal: scroll one line | 145,777 | 166 |
+| Terminal: a page of command output | 170,927 | 3,884 |
+| Terminal: a page down in `less` or `nano` | 138,479 | 6,470 |
+| Terminal: a page back in `less` (seen before) | 121,154 | 527 |
+| Terminal: leaving `less` or `nano` (the old screen returns) | 245,458 | 1,232 |
+| Terminal flooded: a frame | 345,361 | 5,998 |
+| Editor: a typed character | 1,381 | 134 |
+| Editor: one wheel notch (three lines) | 61,666 | 764 |
+| Editor: a page down | 92,644 | 6,589 |
+| Editor: switch tab | 130,056 | 4,956 |
+| Editor: first paint | 181,058 | 33,237 |
+| Files: open a folder | 93,574 | 6,938 |
+| Files: one wheel notch | 187,772 | 1,706 |
+| Browser: one wheel notch | 374,752 | 2,556 |
+| Browser: a page down | 219,788 | 5,485 |
+| Browser: switch tab (photographs) | 530,370 | 64,667; 22,991 with photos at quality 60 |
+| Browser: first paint (a photograph) | 878,492 | 531,000; 161,546 at quality 60; 114,087 at quality 50 and half size |
+
+The [target for a one-line scroll](guide.md#goal) is under 5 KB.
+
+### What each part is worth
+
+Totals again, with one part of v2 taken away or changed (`lab.py --all`):
+
+| Variant | terminal | terminal-aa | editor | editor-aa | browser |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v2 | 108,453 | 115,264 | 147,024 | 246,736 | 1,082,311 |
+| without shapes | 329,282 | 1,631,475 | 257,922 | 687,467 | 1,293,069 |
+| without shapes that have their own colours | 109,540 | 1,631,504 | 142,062 | 687,696 | 1,082,688 |
+| without the stream | 340,780 | 297,649 | 897,833 | 1,106,663 | 4,946,864 |
+| deflate (32 KiB window) for zstd | 116,489 | 123,474 | 254,483 | 362,162 | 2,672,529 |
+| zstd level 1 | 115,908 | 127,226 | 160,443 | 279,505 | 1,178,132 |
+| zstd level 1, 1 MiB window | 115,908 | 127,215 | 160,439 | 279,503 | 1,555,335 |
+
+Tried and dropped:
+
+- **A context model.** An adaptive arithmetic coder that predicts each
+  pixel from the equalities of twelve neighbours, estimated from exact
+  counts, needed 20,589 bytes for the page of terminal output that packed
+  cells in a zstd stream sent in 20,683 (an earlier capture of the same
+  scenario). No gain for far more CPU, and no memory of a page seen
+  before.
+- **Predicting photograph pixels** from their neighbours before zstd: 15
+  to 20% smaller on two photographs, 12% larger on the third.
+- **Long-distance matching** is kept: without it the photograph shown
+  again costs about 400 KB instead of almost nothing, because zstd's
+  ordinary tables have forgotten data 4 MB back.
+
+- **`ruzstd` in the viewer.** Version 0.8.3 releases decoded bytes only
+  beyond its window while a frame is open, and a lane's frame stays open.
+  libzstd through the `zstd` crate decoded the reference encoder's stream
+  piece by piece in a Rust check (`tmp/codec-lab/zstd-check/`), and
+  cross-built for Windows.
+
+Photographs, one 1920x1080 frame each (bytes, and PSNR against the RGB565
+frame):
+
+| | Exact, zstd | JPEG q60 4:4:4 | JPEG q60 4:2:0 | WebP q60 | JPEG q60 at half size |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Orchard | 539 K | 131 K, 37.3 dB | 101 K, 36.5 dB | 50 K, 37.7 dB | 30 K, 27.9 dB |
+| Tree | 762 K | 181 K, 34.8 dB | 142 K, 33.8 dB | 89 K, 35.4 dB | 43 K, 26.0 dB |
+| Wallpaper | 524 K | 90 K, 39.7 dB | 65 K, 39.0 dB | 20 K, 40.8 dB | 20 K, 28.9 dB |
+
+### Findings
+
+1. **A desktop is flat ground and small shapes that come back.** Shapes
+   are worth 3 times on plain text and 14 times on smoothed text, on top
+   of everything else. No font and no help from apps is needed: the same
+   code found Kate's glyphs (Qt), Firefox's and Thunar's icons.
+2. **Smoothed text stops being expensive.** In v1 it costs 37% more than
+   plain text (terminal); in v2, 6%. Smoothing is off below the high
+   profile only because of bytes, so that default can be revisited.
+3. **A scroll is a copy**: 166 bytes for a terminal line, 764 for three
+   lines in an editor with its exposed strip.
+4. **The stream is worth about 3 to 6 times,** and it must remember megabytes:
+   deflate's 32 KiB loses most of it on tab switches. With it, the bytes
+   of operations for a page seen before match as one long run, so going
+   back costs a few hundred bytes without any cache in the protocol.
+5. **Photographs need PHOTO.** Exact, they are half a megabyte a screen in
+   any lossless form tried. JPEG at quality 60 is a quarter of that, and
+   WebP half of JPEG.
+6. **RGB332 has no place left.** C16 measured v1's 16-bit colour at 7 to
+   10% more bytes than its 256 colours; v2's 16-bit sessions are 13 to 86
+   times smaller than v1's, photographs aside.
+7. **What v2 doesn't fix:** dense, many-coloured, non-repeating content.
+   Kate's minimap (tiny text in a hundred colours) costs 20 KB when a
+   line is inserted above it, and an exact photograph stays large.
+
+### Run it
+
+```sh
+make fonts                                   # once: the corpus uses build/fonts
+server/tools/codec_lab/capture.py            # all scenarios; add --aa for smoothed text
+server/tools/codec_lab/lab.py                # the four main candidates
+server/tools/codec_lab/lab.py --all terminal editor
+server/tools/codec_lab/codec2.py             # the reference codec's self-check
+```
+
+The corpus and the tables go to the ignored `tmp/codec-lab/`. The tools
+need numpy, OpenCV, Pillow and zstandard for Python, liblz4, and the apps
+named above.
+
+## Earlier measurements (2026-10-26)
+
+These were the first measurements; codec work then waited for the
+end-to-end baseline (R3, R4).
+
+## Method
+
+The Lead wrote the test content: pages rendered by headless Firefox at 1920x1080,
+plus a wallpaper photo.
+
+- **App**: a web-app UI with a gradient header, cards, code, a table, a
+  photo and a gradient bar.
+- **Terminal**: dark monospace text in a few colours.
+- **Document**: three columns of serif text.
+- **Photo**: `xfce-blue.jpg`, scaled.
+- **Deltas** of the app page: one character typed in a text field, and the
+  main area scrolled by 48 px.
+
+Each frame is split into the protocol's 64x32 cells, then compressed with
+the system liblz4 and libzstd. Whole-frame WebP shows what a mature codec
+reaches. The scratch lab is `tmp/codec-lab/` (ignored). The codec job will
+make it reproducible.
+
+## Full frame, bytes
+
+| Content | Today: RGB332, LZ4 per cell | RGB888, LZ4 per cell | RGB888, LZ4 stream | RGB888, zstd-3 stream | WebP lossless | WebP q80 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| App | 119 K | 527 K | 502 K | 301 K | 169 K | 76 K |
+| Terminal | 146 K | 339 K | 323 K | 85 K | 45 K | 148 K |
+| Document | 259 K | 668 K | 575 K | 150 K | 62 K | 242 K |
+| Photo | 172 K | 1,928 K | 1,866 K | 945 K | 464 K | 11 K |
+
+"Stream" keeps one compressor context across all cells of the frame.
+
+Quality, PSNR against the source:
+
+| Content | RGB332 | RGB565 | WebP q80 |
+| --- | ---: | ---: | ---: |
+| App | 26.0 dB | 38.9 dB | 40.1 dB |
+| Terminal | 21.0 dB | 39.7 dB | 34.8 dB |
+| Document | 31.4 dB | 50.0 dB | 43.0 dB |
+| Photo | 22.0 dB | 39.6 dB | 47.5 dB |
+
+Seen at 2x zoom, RGB332 turns the gradient bar into seven hard bands and the
+terminal's purple background into brown. RGB565 can't be told from the
+source at that zoom.
+
+## Deltas
+
+- **Typing one character:** one cell changes. XOR plus LZ4 sends 68 bytes
+  in RGB332 and 131 in RGB888. XOR works well here.
+- **48 px scroll:** 707 of 1,020 cells change. XOR plus LZ4 sends 181 KB;
+  plain replacement would send 104 KB. The server always uses XOR when a base
+  exists (`server/session/windows.py:133`). XOR between shifted content is
+  noise, so it is worse than no delta. A copy primitive would send only the
+  newly exposed strip.
+
+## Speed
+
+On this x86 machine, per cell: LZ4 2.7 GB/s, LZ4 stream 0.5–2 GB/s,
+zstd levels 1 and 3 about 0.5 GB/s. Clients only decode, which is cheaper
+still. A small ARM host would be about 20–40 times slower.
+
+## Lossy: how big a unit, and repaint storms
+
+Bytes for the same region, encoded per unit:
+
+| Region | Codec | 64x32 cells | 128x128 tiles | 256x256 tiles | Whole region |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Wallpaper, 1024x512 | WebP q60 | 21,986 | 5,044 | 3,114 | 2,542 |
+| Wallpaper, 1024x512 | JPEG q75 | 171,518 | 30,867 | 15,770 | 11,346 |
+| Photo in the app page, 520x324 | WebP q60 | 9,206 | 2,854 | 2,082 | 1,592 |
+| Random noise, 1280x720 | WebP q60 | 820,784 | 801,000 | 798,642 | 797,202 |
+
+Per-cell lossy costs 8–11 times as much as larger rectangles. Noise, the
+worst case for a window that repaints fully, costs about 800 KB per frame
+even with lossy encoding, so about one frame per second at 1 MB/s. At a
+quarter of the resolution (320x180, WebP q40) a frame costs 3.9 KB.
+
+## Text antialiasing off
+
+The same pages rendered with fontconfig set to antialiasing off and full
+hinting (DejaVu fonts):
+
+| Page | Antialiasing | RGB332, LZ4 per cell (today) | RGB332, zstd stream | RGB888, zstd stream |
+| --- | --- | ---: | ---: | ---: |
+| App | on / off | 118,724 / 102,236 | 55,755 / 39,457 | 300,856 / 236,507 |
+| Terminal | on / off | 146,149 / 116,587 | 38,581 / 31,871 | 84,558 / 61,079 |
+| Document | on / off | 258,772 / 221,667 | 94,906 / 68,641 | 149,880 / 122,121 |
+
+Turning antialiasing off saves 15–30%. Typing one character drops from 68 to
+45 bytes. The terminal page goes from 1,219 distinct colours to 6, and the
+document from 222 to 2. The text stays crisp and readable, like Windows
+without ClearType. It is a desktop setting, not a per-connection one,
+because apps read it when they start.
+
+## Scroll detection (prototype)
+
+The prototype finds copies without help from apps, from pixels alone:
+
+- For each 64 px column band, it hashes every row of the old and new
+  frames.
+- It votes for the vertical shift that matches the most non-uniform rows.
+- Runs of 8 or more matching rows become COPY rectangles, and adjacent
+  bands with the same run merge.
+- It applies the copies to the old frame, then sends only the cells that
+  still differ, as XOR or replacement, whichever is smaller.
+- A wrong guess costs bytes, never correctness, because the residual cells
+  repair it.
+
+| Case (RGB332) | Today: XOR + LZ4 + headers | With COPY, LZ4 | With COPY, zstd stream |
+| --- | ---: | ---: | ---: |
+| App, main area scrolled 48 px | 204,850 B (707 cells) | 1,626 B (3 copies, 5 cells) | 877 B |
+| Same, antialiasing off | 175,851 B | 653 B | 287 B |
+| Terminal scrolled one line (20 px lines) | 116,322 B (203 cells) | 3,977 B (10 copies, 12 cells) | 2,188 B |
+| Same, antialiasing off | 76,280 B | 3,392 B | 1,269 B |
+| Typing one character (no copy) | 101 B | 101 B | 57 B |
+
+With fractional line heights (19.5 px, a browser artifact) shifted glyphs
+don't match exactly, and the gain drops to 2–4 times. Real terminals and
+editors use whole-pixel lines.
+
+**Header overhead:** today each 64x32 cell carries 33 bytes of headers (16
+for the frame, 17 for the descriptor). A full 1920x1080 frame is 1,020
+cells, so 33,660 B of headers on top of 118,724 B of payload. Codec v2
+should batch cells into one message inside the zstd stream, where repeated
+descriptors compress to almost nothing.
+
+## Client decoders in pure Rust
+
+To stay a single binary with no C libraries, the client decodes with
+pure-Rust crates. Measured here on the app frame (release build, x86):
+
+| Decoder | Input | Time per 1920x1080 frame |
+| --- | --- | ---: |
+| `ruzstd` 0.8 | 55,755 B zstd-3 stream, RGB332 cells | 7.0 ms (297 MB/s out) |
+| C libzstd, for comparison | same | 0.31 ms |
+| `image-webp` 0.2, lossy | 9,164 B WebP q60 photo | 13.0 ms |
+
+`ruzstd` is about 20 times slower than C, but a 1 MB/s link delivers a full
+frame every 56 ms or so, so decoding stays far below the link. RGB888
+frames (three times the bytes) take about 21 ms. The host encodes with the
+C libraries, linked statically.
+
+## Findings
+
+1. **RGB332 bands gradients and shifts colours** (21–31 dB), but text stays
+   readable. The user accepts that (decision below), so RGB332 remains the
+   cheap mode. Full colour is used when the link allows.
+2. **The biggest waste is compression scope, not pixel depth.** Independent
+   2–6 KB cells can't reuse repeated glyphs. One zstd context per attachment
+   makes 24-bit colour cost:
+   - about what 8-bit costs today for text (terminal 85 K against 146 K;
+     document 150 K against 259 K);
+   - 2.5 times as much for the app page.
+
+   LZ4's 64 KB window is too small for this. The protocol already decodes
+   every message in order, so a stream context fits it. The context resets
+   on each attachment.
+3. **Photos need a lossy path.** WebP q80 gives 11 KB at 47 dB, against
+   172 KB at 22 dB for RGB332.
+4. **Scrolling needs a copy primitive.** At least, send the smaller of XOR
+   and replacement for each cell.
+5. **Credit caps throughput at credit / RTT.** The default credit of 32 KiB
+   allows 320 KB/s at 100 ms RTT, 107 KB/s at 300 ms and 53 KB/s at 600 ms,
+   whatever the link speed. Credit should scale with bandwidth times RTT.
+
+6. **Tiles are the right unit for bookkeeping, not for every encoding.**
+   Damage tracking, XOR bases, caches, priorities, bounded memory and
+   hide/reveal all work well on 64x32 cells. Compression should span cells
+   (finding 2). Lossy encoding should cover merged rectangles of 128x128 or
+   more. Scrolls need COPY, which a grid can't express.
+7. **A repaint storm must be classified, not just paced.** A window that
+   changes most of its cells at a high rate gets lossy, downscaled frames at
+   a capped rate and a bounded share of the link. The interactive windows
+   keep their latency. An exact refresh follows when it calms down.
+
+Whole-screen video codecs (as in Parsec or Moonlight) handle motion well. At
+1 MB/s they blur text, they add encoder latency, and a Pi Zero can't run
+them, so they are the wrong default for programmers. RDP's modern design is
+the same hybrid proposed here: exact text and UI, with lossy coding only
+where things move. An H.264 path for storm windows on VPS hosts is a
+possible later option.
+
+## Proposal: codec v2 (2026-10-26; superseded by windows-v2)
+
+- Selectable depth: RGB332 on slow links (the default), RGB565 or RGB888
+  when the link allows, each with an optional A8 channel and still with XOR
+  deltas.
+- One zstd stream per attachment and direction (levels 1–3), flushed per
+  message. The client decodes with a pure-Rust zstd decoder, so it stays
+  one binary.
+- For each cell, send the smaller of XOR and replacement.
+- Batch cells into one message per window update, inside the stream.
+- A window-local COPY for scrolls, detected from row hashes as above, and a lossy encoding for photo-like
+  regions (merged rectangles, not cells) that a lossless refresh replaces
+  when idle.
+- Storm windows: lossy, downscaled, a capped frame rate and a bounded share
+  of the link.
+- Credit sized from the measured RTT, up to about 1 MiB.
+
+**Targets (user decision, 2026-10-26).** The common host is an x86 VPS. A
+Pi Zero-class host must still work. So codec v2 is flexible:
+
+- The client decodes every encoding.
+- The host chooses per attachment, from its CPU budget and the measured link:
+  - a VPS uses zstd streams and lossy photo cells;
+  - a Pi Zero uses cheap modes such as LZ4 and no lossy encoding.
+- Negotiation carries the client's list of supported encodings; the host
+  picks.
+
+**Colour (user decision, 2026-10-26).** Colours need not be correct, but text
+must stay readable. RGB332 is therefore acceptable as the default on slow
+links. Blurring transforms (JPEG, WebP) never touch text, because they make
+it unreadable at low quality. With one zstd stream, RGB332 frames shrink 2–4
+times against today, with no change in quality: app 56 K, terminal 39 K,
+document 95 K and photo 72 K, against 119 K, 146 K, 259 K and 172 K.
+
+**Lossy (user decision, 2026-10-26).** Lossy encoding is acceptable. The
+host uses it where it saves most: photo-like cells, and any content on slow
+links. It then sends a lossless refresh once a cell is idle, so text and UI
+end up exact. A lossy cell is never an XOR base; the refresh replaces it.

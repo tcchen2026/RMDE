@@ -1,0 +1,17 @@
+/build/
+/tmp/
+/.venv/
+__pycache__/
+*.py[cod]
+**/results/
+target/
+.DS_Store
+# Library crates outside a workspace; the binaries' lock files are committed.
+/proto/Cargo.lock
+/draw/Cargo.lock
+/server/rdui/Cargo.lock
+/server/rdapps/Cargo.lock
+# Local signing material
+*.p12
+*.p8
+*.keychain-db

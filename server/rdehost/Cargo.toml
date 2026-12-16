@@ -1,0 +1,37 @@
+[package]
+name = "rdehost"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace]
+
+[dependencies]
+rdproto = { path = "../../proto" }
+rdui = { path = "../rdui" }
+rdapps = { path = "../rdapps" }
+rddraw = { path = "../../draw" }
+smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "xwayland"] }
+wayland-server = { version = "0.31", features = ["libwayland_1_23"] }
+calloop = "0.14"
+serde_json = "1"
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "net", "process", "pipe", "event", "rand", "stdio", "termios", "time"] }
+sha2 = "0.10"
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
+# Includes the error-reply header fixes missing from 0.19.3.
+rustbus = { git = "https://github.com/KillingSpark/rustbus", rev = "9e52486595408f8a28cdf86c57768e286e924d6e" }
+nix = { version = "0.28", default-features = false, features = ["socket"] }
+
+[build-dependencies]
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode"] }
+sha2 = "0.10"
+
+[patch.crates-io]
+# Selection-device cleanup plus host-owned, on-demand Xwayland startup.
+smithay = { path = "../vendor/smithay" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

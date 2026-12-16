@@ -1,0 +1,1 @@
+Build `CLibSSH2.xcframework` with `tools/build_xcframework.sh` on a Mac before opening Xcode or resolving the package. Device and Simulator slices remain separate. This handoff does not include Apple binaries.

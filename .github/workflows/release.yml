@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Build all packages or publish them together
+        type: choice
+        default: build
+        options: [build, prerelease, release]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rmde-release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: Linux amd64 and shared server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm lld ninja-build bison pkg-config python3-venv \
+            libfreetype6 libgtk-4-dev libwayland-dev libxkbcommon-dev xkb-data
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+          rustup default stable
+      - name: Build, test and verify the Debian package
+        run: |
+          make deb client-test kit-test
+          python3 -B clients/desktop/tests/check_package.py linux
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-inputs
+          path: |
+            build/payload/
+            build/fonts/vibeoffice-mono-14.rdf
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/deb/rmde-client_amd64.deb
+          archive: false
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-inputs
+          path: build
+      - name: Cross-build the Windows client and verify the ZIP
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+          rustup default stable
+          make RMDE_PREBUILT=1 client-windows
+          python3 -B clients/desktop/tests/check_package.py windows
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/windows/rmde-client-windows-x64.zip
+          archive: false
+          if-no-files-found: error
+
+  macos:
+    name: macOS universal DMG
+    needs: windows
+    runs-on: macos-26
+    timeout-minutes: 85
+    environment: release
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-inputs
+          path: build
+      - name: Build and verify both Mac architectures
+        run: |
+          xcodebuild -version
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
+          rustup default stable
+          make RMDE_PREBUILT=1 client-macos
+          python3 -B clients/desktop/tests/check_package.py macos
+      - name: Sign, notarize, staple and verify the DMG
+        env:
+          MACOS_DEVELOPER_ID_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
+          MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: bash clients/desktop/app/macos/release.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/macos/rmde-client-macos-universal.dmg
+          archive: false
+          if-no-files-found: error
+
+  publish:
+    name: Publish all three clients
+    needs: macos
+    if: inputs.mode == 'prerelease' || inputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rmde-client*
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+      - name: Verify release files and publish from a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+        run: bash server/deploy/publish.sh

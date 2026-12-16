@@ -1,0 +1,1 @@
+Provide separately verified upstream libssh2 and OpenSSL source trees. Do not vendor private keys or fonts. `tools/build_xcframework.sh` accepts LIBSSH2_SRC and OPENSSL_SRC and copies exact license notices from them. No source downloads run automatically.

@@ -1,0 +1,17 @@
+# Optional systemd USER service. Keep the default shared host /tmp namespace:
+# PrivateTmp=yes would break the per-UID socket discovery used by serve-stdio.
+[Unit]
+Description=RemoteDE persistent per-user virtual desktop
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rdehost daemon
+Restart=on-failure
+RestartSec=2
+UMask=0077
+KillMode=control-group
+TimeoutStopSec=10
+# Optional administrator-tuned budgets; not benchmarked for Pi Zero:
+# MemoryMax=384M
+# CPUQuota=60%
+[Install]
+WantedBy=default.target

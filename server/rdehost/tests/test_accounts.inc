@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: Apache-2.0
+RDEHOST_TEST_ACCOUNT(bear, 1001)
+RDEHOST_TEST_ACCOUNT(bear2, 1002)

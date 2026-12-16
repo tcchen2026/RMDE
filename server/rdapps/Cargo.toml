@@ -1,0 +1,15 @@
+[package]
+name = "rdapps"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "RemoteDE's built-in apps: terminal, notepad and file manager"
+
+[dependencies]
+alacritty_terminal = { version = "0.26.0", default-features = false }
+libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
+tempfile = { version = "3", default-features = false }
+rddraw = { path = "../../draw" }
+rdproto = { path = "../../proto" }
+rdui = { path = "../rdui" }

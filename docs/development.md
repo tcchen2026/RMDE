@@ -1,0 +1,143 @@
+# Developing RMDE
+
+Start from the repository root. This is a source tree for one Linux host
+and one Rust desktop client with three native interfaces. The host renders
+ordinary Wayland applications, X11 through Xwayland and built-in apps.
+The desktop, including its shell, survives a viewer disconnect.
+
+## First build
+
+Use a recent Debian or Ubuntu x86-64 build machine with stable Rust and
+rustup. The following packages cover the normal build and GTK fixtures.
+
+```sh
+sudo apt install git make build-essential pkg-config curl ca-certificates \
+  clang lld llvm ninja-build bison xz-utils gzip python3-venv libfreetype6 \
+  libgtk-4-dev libgtk-3-dev libwayland-dev libwayland-bin wayland-protocols \
+  libxkbcommon-dev xkb-data openssh-client liblz4-1 python3-pil python3-numpy
+rustup target add x86_64-unknown-linux-musl
+make build
+```
+
+The Wayland fixtures need the cursor-shape protocol XML. On distributions
+without it, use a newer build machine. Building a client with
+`make client-build` does not require those fixtures. The first build
+downloads pinned font sources, musl, libxkbcommon and Meson. Keep the
+generated font strike in `build/fonts/`. Both binaries embed it.
+
+`make build` creates the native test host, the Linux client with its
+static server payload, and the C test tools. It starts no desktop.
+`make deb` creates the installable client. For the Windows and universal
+Mac packages, see [Release](release.md).
+
+## Code map
+
+| Change | Start here |
+| --- | --- |
+| SSH login, first installation, upgrade | `clients/desktop/app/src/{login,connections,secrets}.rs`, `clients/desktop/core/src/{transport,install}.rs` and `install.sh` |
+| Session lifetime, viewer validation, logoff | `server/rdehost/src/{lifecycle,daemon}.rs`, `clients/desktop/core/src/session.rs` |
+| Wayland, X11, input, clipboard | `server/rdehost/src/compositor.rs`, `compositor/x11.rs`, `clients/desktop/core/src/clipboard.rs` |
+| Wire format, delivery, codec | `proto/src/`, `server/rdehost/src/{delivery,pacing}.rs`, `clients/desktop/core/src/model.rs` |
+| Shell, Files, Terminal, Notepad | `server/rdapps/src/`, `server/rdui/src/`, [Native UI](NATIVE.md), [Shell](DESKTOP.md) |
+| Native windows and settings | `clients/desktop/app/src/{gtk,win32,macos}/` and `connections.rs` |
+| File approval, SFTP | `proto/src/files.rs`, `server/rdehost/src/daemon/files.rs`, the client `file_transfer.rs` files and `core/src/{session/files,sftp}.rs` |
+
+Use [Host](../server/docs/HOST.md), [Wire protocol](../server/docs/WINDOW_PROTOCOL.md)
+and [Desktop client](../clients/desktop/docs/ARCHITECTURE.md) for cross-component
+changes. The active renderer negotiates `windows-v1`, `draw-v1` and optional
+extensions. SCENE entries are 21 bytes. The windows-v2 documents describe a
+separate experiment. The Rust macOS client lives beside GTK and Win32.
+`clients/apple/` contains an earlier Swift implementation and fixtures still
+used by the tests.
+
+## Tests
+
+| Command | Requirements and coverage |
+| --- | --- |
+| `make client-test kit-test` | Local core, fake SSH, control API, protocol, rendering and built-in app tests. No remote desktop. |
+| `make reference-test netsim-test` | Local reference decoder, composition and network simulator checks. |
+| `make client-wine-test windows-gui-test` | MinGW, Wine, Xvfb, X utilities and ImageMagick. Runs the Windows client on a private Wine desktop. |
+| `make client-macos-check` | Both Apple Rust targets. Type checking only. |
+| `make test` | Full host, client, kit and reference suites. Requires the test account below. |
+| `make gui-test`, `make e2e` | Live SSH acceptance on the test account. May start, take over and stop that account's desktop. |
+
+For the optional real terminal test, make Bash, Vim, less, htop, tmux and
+Midnight Commander available, then run
+
+```sh
+TMPDIR="$PWD/tmp" cargo test --manifest-path server/rdapps/Cargo.toml \
+  real_terminal_applications -- --ignored --nocapture
+```
+
+`N1_APP_ROOT` may point to extracted packages with `usr/bin/vim.basic`,
+`usr/bin/htop`, `usr/bin/mc` and `usr/share/mc`. The X11 menu fixture
+marked ignored runs as a child of its host integration tests.
+
+The Linux integration harness is for a dedicated test machine. Its default
+is `bear@localhost` (UID 1001). The alternate is `bear2@localhost` (UID
+1002), selected with `RDEHOST_E2E_DEST`. The allowlist is
+`server/rdehost/tests/test_accounts.inc`. The developer account is UID
+1000. Never loosen the guards or use a personal desktop as a test target.
+
+Use an existing local sshd, verified localhost host keys and a test login
+authorized to run the build tree. Set `RDEHOST_E2E_IDENTITY` to the
+identity path if it differs from `~/.ssh/id_ed25519`. The test account
+needs read and execute access to the checkout and access to CPUs 4–7. The harness supplies private runtime directories and homes for
+host tests. Live GUI tests use the test account's desktop and temporarily
+replace its test configuration. They require Xvfb, xauth, xdotool,
+x11-apps, x11-utils, ImageMagick, Xwayland and D-Bus. Use a disposable
+account with no personal sessions. The static ARM checks additionally
+require qemu-user.
+
+Reserve one account per run, across all worktrees. Use the same absolute
+lock directory as other checkouts. In the shared development workspace
+that directory is the original `RemoteDE/tmp` beside this repository.
+From a separate installation use the primary checkout's `tmp`. For example,
+after setting `RMDE_TEST_LOCK_ROOT` to that directory, run
+
+```sh
+(
+  set -eu
+  export RDEHOST_E2E_DEST=bear@localhost
+  lock="${RMDE_TEST_LOCK_ROOT:?}/bear.lock"
+  mkdir "$lock"
+  trap 'unlink "$lock/owner" && rmdir "$lock"' EXIT
+  printf '%s make test %s\n' "$(id -un)" "$(date -u)" > "$lock/owner"
+  CARGO_BUILD_JOBS=4 nice -n 19 taskset -c 4-7 make test
+)
+```
+
+If the lock exists, leave it alone. Use the same convention for any other
+command that uses a test account. Change both the account and the lock for
+`bear2`. Results go under `tmp/` and `server/results/`. For one host test,
+replace the make command inside the lock with
+
+```sh
+python3 -B server/rdehost/tests/bear_tests.py cargo \
+  --manifest-path server/rdehost/Cargo.toml --test lifecycle -- TEST_NAME
+```
+
+`make status` reads the current user's desktop state. **Do not use**
+`make start`, `make view`, `make snapshot` or `make stop` for tests.
+They operate on the current user's desktop. `make experience` is an
+hours-long benchmark that also requires the test account lock. Reserve it
+for changes to bandwidth or latency.
+
+## Behavioral checks
+
+- Verify host-key handling before authentication. Decline a first install,
+  then approve it. Test a running desktop, a disconnected one, takeover
+  cancellation and **Log Off**. A dismissed prompt must leave state intact.
+- Try the same input, damage and paste changes with native apps, a Wayland
+  client and an X11 client. Do not optimize only for bundled apps.
+- Copy text remotely without changing focus. A local copy should transfer
+  its contents only on demand. Check repeated pastes, a newer copy, and
+  disabled sharing. Terminal must preview multiline and large pastes.
+- Copy files with the local file manager. Cancel, then confirm a multi-file
+  upload in Files. Change the clipboard while confirming. Verify the
+  displayed selection, bytes, duplicate names, **Transfer to Client…**,
+  cancellation during transfer and disconnect. No local path may come
+  from the peer.
+- Performance and compatibility notes under `docs/` are historical unless
+  repeated on the current build. See the [release checklist](release.md#before-publication)
+  for platform-specific validation.

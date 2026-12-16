@@ -1,0 +1,3 @@
+# Python test tools; GTK, liblz4 and Wayland are system libraries.
+Pillow
+numpy

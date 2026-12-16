@@ -1,0 +1,6 @@
+[
+  {"name":"gtk-eight","argv":["{repo}/server/build/gtk-eight"],"input":"entry"},
+  {"name":"xfce4-terminal","argv":["/usr/bin/xfce4-terminal","--disable-server","--hide-menubar","--hide-toolbar","--title=H1 terminal","--command={terminal}"],"input":"terminal"},
+  {"name":"thunar","argv":["/usr/bin/thunar","{home}"],"input":null},
+  {"name":"eglgears_wayland","argv":["/usr/bin/eglgears_wayland"],"input":null}
+]

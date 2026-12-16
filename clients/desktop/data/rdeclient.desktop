@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RMDE
+GenericName=Remote Desktop
+Comment=Connect to a remote desktop over SSH
+Exec=rmde-client
+Icon=rmde-client
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=remote;desktop;ssh;rdp;
+StartupWMClass=rmde-client

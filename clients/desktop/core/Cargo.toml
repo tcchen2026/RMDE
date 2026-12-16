@@ -1,0 +1,23 @@
+[package]
+name = "rdcore"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+rddraw = { path = "../../../draw" }
+rdproto = { path = "../../../proto" }
+serde_json = "1"
+getrandom = "0.3"
+tempfile = { version = "3", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+rdui = { path = "../../../server/rdui" }
+
+[[bin]]
+name = "rdcore-fake-ssh"
+path = "tests/support/fake_ssh.rs"
+test = false

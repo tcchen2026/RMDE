@@ -1,0 +1,93 @@
+# Releasing RMDE
+
+Run [Release](../.github/workflows/release.yml) manually on the reviewed
+commit. **Build** is the default and stops at verified packages. Start
+with that mode for a new release environment. The other modes publish
+all three clients together after the macOS job succeeds.
+
+| Job | Runner | Output |
+| --- | --- | --- |
+| Linux | Ubuntu x86-64 | `rmde-client_amd64.deb` and the shared Linux build inputs |
+| Windows | Ubuntu x86-64 with MinGW | `rmde-client-windows-x64.zip` |
+| macOS | Apple silicon with Xcode | `rmde-client-macos-universal.dmg` for Intel and Apple silicon |
+| Publish | Ubuntu x86-64 | GitHub prerelease or release, only when selected |
+
+There is no separate server installer. All three packages embed the
+same Linux x86-64 server and notices. Only the publish job gets repository
+write access. The update button opens the [latest stable release](https://github.com/tcchen2026/RMDE/releases/latest).
+
+## Shared Linux build inputs
+
+On Linux, follow [First build](development.md#first-build) and run
+`make deb client-test kit-test`. To build Windows locally on Linux,
+install `gcc-mingw-w64-x86-64` and the Rust `x86_64-pc-windows-gnu` target.
+For a Mac, install Xcode and the `aarch64-apple-darwin` and
+`x86_64-apple-darwin` Rust targets.
+
+The workflow uploads `build/payload/` and
+`build/fonts/vibeoffice-mono-14.rdf` as the intermediate artifact
+`linux-inputs`. Restore it under `build/` in a checkout of **the same
+commit**. The expected files under `build/payload/` are `rmde-server.gz`,
+`NOTICE`, `cksum` and `version`. Then use the command for the destination.
+
+```sh
+make RMDE_PREBUILT=1 client-windows
+make RMDE_PREBUILT=1 client-macos
+```
+
+The prebuilt path checks the commit, build timestamp and decompressed
+server checksum. Run `python3 -B clients/desktop/tests/check_package.py`
+with `linux`, `windows` or `macos` as its argument to verify the bundled
+bytes, notices and revision. The development Mac ZIP is ad hoc signed.
+Only the release job produces the distribution DMG.
+
+## Apple credentials
+
+Configure a GitHub Actions environment named **release**. Restrict it to
+reviewed refs and keep the following secrets there. Even build-only runs
+sign and notarize the Mac package.
+
+| Secret | Value |
+| --- | --- |
+| `MACOS_DEVELOPER_ID_P12` | Base64-encoded PKCS#12 file containing one Developer ID Application identity and its private key |
+| `MACOS_DEVELOPER_ID_PASSWORD` | Export password for that PKCS#12 file |
+| `ASC_KEY_ID` | App Store Connect team API key ID |
+| `ASC_ISSUER_ID` | Issuer ID for that team key |
+| `ASC_KEY_P8` | Complete plain-text contents of the matching .p8 file, including its header and footer |
+
+Only the signing step receives these secrets. The [signing script](../clients/desktop/app/macos/release.sh)
+uses a temporary keychain. It signs the universal app with Hardened Runtime,
+signs the DMG, waits for Apple's acceptance, staples and verifies the
+ticket, and runs Gatekeeper assessment. It restores the keychain search
+list and removes temporary key material on exit. Never commit credentials
+or upload the temporary directory.
+
+For certificate import see [GitHub's signing guide](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications).
+For notarization and tickets see [Apple's workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow).
+
+## Before publication
+
+1. Run the [test matrix](development.md#tests) on the intended commit.
+   The hosted workflow does not have the dedicated SSH test accounts.
+2. Install the Debian package on a clean machine and launch the Windows
+   ZIP with the system OpenSSH Client. Check initial server installation
+   and the missing-SSH dialog on Windows.
+3. Download the signed DMG on a clean Mac. Check Gatekeeper, drag RMDE
+   to Applications, open it and connect. Verify AppKit input, Metal drawing,
+   resizing, clipboard and file dialogs on both architectures.
+4. Check that `rmde-client --version` and
+   `~/.rmde/rmde-server --version` show the same version, revision,
+   build time and protocol. Exercise a newer server, a declined takeover,
+   disconnect, reconnect and logoff. Verify a binary round trip over SFTP.
+
+Choose **prerelease** for testing or **release** to update Latest.
+The [publisher](../server/deploy/publish.sh) uses a tag such as
+`v2026.12.16-abcdef` based on the commit's UTC date and short ID.
+It creates a draft, checks the target commit and all three asset sizes,
+then makes the release public. It refuses to overwrite an existing tag or
+release. Inspect any partial draft before retrying. Promote an existing
+prerelease through GitHub if releasing the same commit.
+
+If notarization fails, inspect the Apple submission log in the signing
+step. If a payload check fails, rebuild from the Linux job at the same
+commit. Never replace a failed signed build with the developer ZIP.

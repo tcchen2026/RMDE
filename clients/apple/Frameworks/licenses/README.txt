@@ -1,0 +1,1 @@
+The XCFramework builder copies the exact libssh2 COPYRIGHT/COPYING and OpenSSL LICENSE.txt here. The Xcode project includes this directory as application resources. Do not remove upstream notices from a binary distribution. No third-party binary is included in this source handoff.

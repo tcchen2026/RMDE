@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title>RMDE</title>
+  <linearGradient id="blue" x1=".2" x2=".8" y1="0" y2="1">
+    <stop stop-color="#175bdf"/>
+    <stop offset="1" stop-color="#11215d"/>
+  </linearGradient>
+  <rect width="64" height="64" rx="14" fill="url(#blue)"/>
+  <g fill="#fff" fill-rule="evenodd">
+    <path d="M10 10H22A7 7 0 0 1 25.2 23.226L30.5 30H23.4L18.7 24H16V30H10Z M16 15V19H22A2 2 0 0 0 22 15Z"/>
+    <path d="M34 30V10H39.5L44 17L48.5 10H54V30H49V19.4L44 26.8L39 19.4V30Z"/>
+    <path d="M10 34H20A10 10 0 0 1 20 54H10ZM16 39V49H20A5 5 0 0 0 20 39Z"/>
+  </g>
+  <path fill="#69f1df" d="M34 34H54V39H40V42H51V46H40V49H54V54H34Z"/>
+</svg>

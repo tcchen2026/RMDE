@@ -1,0 +1,12 @@
+{
+  "generated_with": "test reference wire.py + scene_wire.py and system C liblz4",
+  "media_frames": 16,
+  "lz4_cases": 1024,
+  "window_ids": [
+    2,
+    1,
+    3
+  ],
+  "width": 320,
+  "height": 200
+}

@@ -1,0 +1,410 @@
+# RMDE guide
+
+[Connect](#connect-to-a-linux-machine) · [Sign in](#desktop-sign-in) · [Windows](#windows-client) · [macOS](#macos-client-experimental) · [Build](#build-from-source) · [Performance targets](#goal)
+
+## Connect to a Linux machine
+
+Install the client on your desktop. All three desktop clients include the
+same static Linux x86-64 server. Connect with an ordinary SSH account that
+can run shell commands and execute files in its home directory.
+
+After SSH signs you in, RMDE checks `~/.rmde/rmde-server` on the remote
+machine. If it is missing, choose **Install** to transfer the bundled copy
+over that SSH connection. Only your account's `~/.rmde/` directory is
+used for installation. You need no root access on the remote machine.
+RMDE leaves other users, system services and SSH settings alone.
+
+Subsequent connections reuse the file. If it differs from the bundled
+copy, RMDE asks before replacing it. **Cancel** leaves the server untouched.
+To use a new version for an existing desktop, save your work and **Log Off**
+before reconnecting. An active desktop that predates takeover confirmation
+will refuse the new connection until you log off. Compare the software,
+build and protocol with `rmde-client --version` and `~/.rmde/rmde-server --version`.
+
+If the installed server is newer, **Update** opens the
+[latest RMDE release](https://github.com/tcchen2026/RMDE/releases/latest).
+**Try Connecting** keeps the installed server. **Cancel** leaves it untouched.
+Newer software prompts even when both ends use the same protocol. Protocol 1
+changes only when a release breaks compatibility.
+
+The installer uses `sh`, `gzip` and standard Linux core utilities. The
+server provides its own Wayland compositor and needs no installed display
+server, GTK or desktop environment. Install your applications and their
+dependencies on the remote machine. X11 applications need Xwayland.
+Some applications use a session D-Bus. On Debian or Ubuntu, the optional
+packages are `xwayland`, `dbus` and `xkb-data` for additional keymaps.
+
+## Debian and Ubuntu client (amd64)
+
+On the Linux desktop, install the client and connect with an ordinary SSH
+account. You can also open **RMDE** in the applications menu.
+
+```sh
+sudo apt install ./rmde-client_amd64.deb
+rmde-client alice@example.org
+```
+
+| System | Server | Client with distribution libraries |
+| --- | --- | --- |
+| Debian 11, Ubuntu 20.04 and 20.10 | Yes | GTK 4 unavailable |
+| Debian 12, 13 and 14 (Forky testing) | Yes | Yes |
+| Ubuntu 21.04 through 26.10 | Yes | Yes |
+
+These are container checks on one Linux kernel. Archived releases were
+tested with archived packages. Choose a maintained release for a VPS.
+The same client binary links the system GTK 4 (4.0 or later) and glibc
+(2.33 or later). `rmde-client --help` prints the loaded GTK version.
+Before GTK 4.18, set `XKB_DEFAULT_LAYOUT` and optionally
+`XKB_DEFAULT_VARIANT` when the default US layout does not match.
+
+## Disconnecting and switching computers
+
+Choose **Start → Disconnect** to leave the desktop and its applications
+running in the background. Reconnect with the same Linux account to
+continue. **Start → Log Off** closes the applications and ends the desktop.
+Save your work before logging off.
+
+One Linux account has one desktop and one active viewer. If a desktop
+exists, choose **Connect** to resume it or **Take Over** to disconnect
+an active viewer and continue with its applications. **Cancel** leaves
+the desktop alone. **Log Off** asks for confirmation, closes applications
+and connects you to a new desktop. Unsaved changes will be lost.
+
+Over SSH, `~/.rmde/rmde-server --logout` ends your RMDE desktop without a
+confirmation prompt or a new login. Save work in every application first.
+To work simultaneously on the same server, create separate Linux accounts.
+
+Check the desktop over SSH with `~/.rmde/rmde-server status`. A headless
+client declines a takeover by default. Use `--headless --takeover` with
+the usual control file to allow a single takeover.
+
+## Shared text
+
+With **Clipboard and files** enabled, copying text on the remote desktop
+immediately updates your computer's clipboard. Copying locally advertises
+that text is available. A remote application receives the text on its first
+paste request. Later pastes reuse that copy. Switching windows alone does
+not send the text.
+
+**Use sharing only with a trusted host.** A remote application or server
+can request clipboard text without a visible paste gesture, and it can
+replace local text. Disable sharing in **Show Options** before connecting
+if your clipboard contains sensitive information. The limit is 64 KiB of
+UTF-8 text. File lists use the separate confirmation flow below.
+
+## Terminal clipboard
+
+Select text and right-click to copy it and clear the selection. Right-click
+again to paste. You can also use **Ctrl+Shift+C** and **Ctrl+Shift+V**.
+If a program captures mouse events, it receives right-clicks directly.
+
+Line breaks, including a trailing newline, and pastes over 4 KiB bring up a
+read-only preview. Use the wheel, arrow keys or Page Up and Page Down to
+review it. Choose **Paste** to send the displayed text. Enter defaults to
+**Cancel**. Escape also cancels.
+
+## Transferring files
+
+Use **Files** in the remote desktop with **Clipboard and files** enabled in
+the client. The SSH server must provide SFTP.
+
+- **Send to the remote desktop.** Copy up to 64 regular files in your
+  local file manager. Open the destination in RMDE Files and press
+  **Ctrl+V** or right-click and choose **Paste**. Review the local paths
+  and remote folder on your computer and choose **Send**. Name conflicts
+  get a number, such as `Report (2).pdf`.
+- **Save to your computer.** Right-click a file in RMDE Files and choose
+  **Transfer to Client…**. Choose a new name and location in your
+  computer's **Save As** dialog. An existing file is never overwritten.
+
+The client starts SFTP only after you approve. Press **Escape** in Files
+to cancel an active transfer. Completed files stay in place. Folders and
+symbolic links are unsupported. Copying a file never deletes the original.
+
+## Desktop sign-in
+
+Open RMDE without a destination on Linux, Windows or macOS. In **Computer**,
+enter a server name, an SSH alias or an address such as `alice@example.org:2222`.
+Use brackets for an IPv6 address with a port, as in `alice@[2001:db8::5]:2222`.
+Select **Connect**, or press Enter.
+
+The list starts with your last ten successful connections and their options,
+followed by named `Host` entries from your SSH configuration. Separate logins
+and ports on the same machine have separate entries. **Show Options** lets
+you choose an identity file, display settings and network profile.
+
+**Enable glass effects** is off by default. Find it under
+**Show Options → Display** on Linux and Windows or **Show Options** on
+macOS. RMDE remembers the choice for each successful connection. The
+client blurs the backdrop of rectangular RMDE title bars, the Notepad
+and Files toolbars, and the dark Terminal background. Text and controls
+remain sharp. Apps that draw their own header bars keep their own style.
+On a slow link, leave glass off to avoid receiving updates from windows
+behind the translucent areas.
+
+RMDE uses the user name in the address first. If you enter just a server,
+it looks for a matching SSH `User` setting and asks for a user name only
+when needed. Rules that depend on dynamic `Match` conditions can still lead
+to a prompt. Supplying a destination on the command line skips this window
+and leaves the default user name to OpenSSH.
+
+OpenSSH handles host verification and authentication. With the usual SSH
+settings it tries your keys first. If it requests a password, RMDE opens
+a masked prompt with a suggestion to set up a public key. Passwords and key
+passphrases stay out of connection history.
+
+## Windows client
+
+Extract `rmde-client-windows-x64.zip` on Windows 10 or 11 (x64) and run
+`rmde-client.exe`. Choose a server in [Desktop sign-in](#desktop-sign-in).
+The executable includes the Linux server. You can also start the client
+from PowerShell.
+
+```powershell
+.\rmde-client.exe alice@example.org
+```
+
+RMDE uses Windows' own `ssh.exe`. If it is missing, click **Settings** in
+the prompt, add **OpenSSH Client** in **Optional features**, and click
+**Retry** in RMDE. You can also search Start for **Optional features**.
+See [Microsoft's installation instructions](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse).
+
+**Show Options** has the same settings as on Linux. Run
+`rmde-client.exe --help` for command-line options.
+The window menu (click the icon in the title bar) has Full screen, Fit
+session to window, Refresh and Disconnect. Ctrl+Alt+Break toggles full
+screen.
+
+Build it on Linux with `make client-windows`, which needs Rust's
+`x86_64-pc-windows-gnu` target and mingw-w64. The standalone executable
+and the ZIP are in `build/windows/`. The client uses only Windows system
+DLLs. `make client-wine-test` and `make windows-gui-test` check it under
+Wine without a test account.
+
+**Passwords need OpenSSH 8.6 or later.** Keys and the SSH agent work
+with any version. Windows 10's OpenSSH 8.1 can't ask for a password or
+passphrase in a window. RMDE says so when a login fails. Use a key, or
+install a newer [Win32-OpenSSH](https://github.com/PowerShell/Win32-OpenSSH/releases)
+and choose its `ssh.exe` with `--ssh-program`.
+
+## macOS client (experimental)
+
+The universal build targets macOS 13 and later on Apple silicon and Intel.
+Open the release DMG and drag `RMDE.app` to Applications. Choose a
+server in [Desktop sign-in](#desktop-sign-in). The app uses
+`/usr/bin/ssh` and your SSH configuration. The app includes the Linux server.
+You can also connect from Terminal.
+
+```sh
+/Applications/RMDE.app/Contents/MacOS/rmde-client --window alice@example.org
+```
+
+The app uses the desktop Rust core, native AppKit controls and an
+event-driven Metal view. The [release workflow](release.md) signs the app
+and DMG with Developer ID and submits the DMG to Apple for notarization.
+A development ZIP uses an ad hoc signature. Verify launch, Metal, text
+input and SSH on real Macs before distribution.
+
+The universal build requires a macOS SDK, a linker for both Apple targets,
+`lipo` and a signing tool. Prepare the embedded Linux server on Linux.
+After copying the [Linux build inputs](release.md#shared-linux-build-inputs), run
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+make RMDE_PREBUILT=1 client-macos
+```
+
+The ZIP is in `build/macos/`. `make client-macos-check` type-checks both
+architectures without linking an app.
+
+## SSH sessions
+
+RMDE uses three SSH connections. One carries input and control, one
+carries the screen and a spare takes over if the screen connection
+stalls. The client can reuse a password or key passphrase in memory for
+the session. A one-time code is requested separately for each connection.
+
+The desktop lives in `/tmp/rdehost-<uid>/`. Optional settings go in
+`~/.config/rdehost/session.json`
+([example](../server/deploy/session.json.example)). The remoting defaults
+disable GPU acceleration and animations for supported applications.
+The high profile enables text smoothing.
+
+### VS Code
+
+The following settings reduce unnecessary updates on a slow link.
+
+```json
+{
+  "workbench.reduceMotion": "on",
+  "editor.cursorBlinking": "solid",
+  "editor.smoothScrolling": false,
+  "terminal.integrated.gpuAcceleration": "off"
+}
+```
+
+### Optional TCP tuning
+
+On Linux hosts that support BBR, the administrator can enable it to
+limit queueing while another window streams output. The client can hide
+the suggestion for 30 days. The commands below change system-wide settings
+and require administrator access. They are optional.
+
+```sh
+cp server/deploy/sysctl-bbr.conf /etc/sysctl.d/90-rmde-bbr.conf
+sysctl --system
+```
+
+## Build from source
+
+See [Development](development.md) for dependencies, safe test setup and
+the code map, and [Release](release.md) for packaging and signing.
+
+Building needs Rust (stable), a C compiler, make, `pkg-config`, and the
+development files for Wayland, libxkbcommon and GTK 4. The tests also use
+Python 3, GTK 3 and `xvfb-run`. Run these commands from the repository root.
+
+```sh
+make build
+make deb        # build/deb/rmde-client_amd64.deb
+make test
+make start      # start or reuse this user's desktop
+make view       # open it in an rdeclient window on this machine
+make status
+make stop       # Log off and end the desktop and its apps
+```
+
+The build tree uses the internal names `rdehost` and `rdeclient`.
+Desktop builds prepare the embedded Linux server with `make client-payload`,
+using Clang, LLVM, LLD, Ninja and gzip on Linux. Run this target before
+invoking Cargo directly. `make deb` also needs `dpkg-deb`, APT and Git.
+It downloads a pinned glibc package for linking only.
+
+For a manual installation, put `rdehost` on the remote machine, for example
+in `/usr/local/bin`. `make host-static` builds static binaries for x86_64 and
+32-bit ARM (Raspberry Pi Zero and later), in
+`server/rdehost/target/{x86_64-unknown-linux-musl,arm-unknown-linux-musleabihf}/release/`.
+The binary carries the theme and fonts, so no other RMDE files are needed.
+Xwayland and D-Bus are used when installed.
+Connect using the installed path.
+
+```sh
+rdeclient --remote-command "/usr/local/bin/rdehost serve-stdio" alice@example.org
+```
+
+The default remote command is `~/.rmde/rmde-server serve-stdio`.
+Custom commands and the SSH subsystem skip installation. Headless mode
+requires a matching server already installed or an explicit custom command.
+For a configured `rdehost` SSH subsystem, use `--remote-command ''` or
+clear the Remote command field under Advanced. The examples in
+`server/deploy/` use a manual installation for sshd, `authorized_keys` and a systemd
+user unit. Run `rdeclient --help` to see all options. The default profile
+is medium. Try `--profile low` on connections below about 300 KB/s.
+`--speed` sets a bandwidth ceiling and defaults to automatic. Use `--fit`
+to scale the desktop to the window.
+
+### Migrating from the retired Python host
+
+If an old Python desktop is running, save your work first.
+`make stop-python` ends that desktop and its apps. Use `make start`
+to start the Rust host.
+
+## Earlier Swift client (paused)
+
+The separate Swift package and Xcode project are in
+[`clients/apple/`](../clients/apple/README.md). Its decoder needs an update
+for the current wire format. The Rust Mac build has no dependency on it.
+On Linux with Swift and libssh2 development files, `make apple-test` and
+`make apple-build` validate the portable core and headless SSH client. Native
+macOS/iOS builds additionally require Xcode and a locally built crypto
+XCFramework. Follow the [Apple acceptance checklist](../clients/apple/docs/APPLE_ACCEPTANCE.md).
+
+## Layout and validation
+
+| Path | Contents |
+| --- | --- |
+| `server/rdehost/` | Host compositor, streaming and lifecycle ([design](../server/docs/HOST.md)) |
+| `proto/` | `rdproto`, the wire format shared by host and client ([protocol](../server/docs/WINDOW_PROTOCOL.md)) |
+| `clients/desktop/` | `rdeclient` and its core ([architecture](../clients/desktop/docs/ARCHITECTURE.md)) |
+| `clients/apple/` | The Swift/Metal client, paused |
+| `server/examples/`, `server/theme/` | GTK test apps and the GTK theme |
+| `server/tests/reference/` | A Python reference decoder, for tests only |
+| `docs/` | Desktop design, job log, codec and validation notes |
+
+`make test` runs the host, client, kit and reference tests in temporary
+runtimes, with real Wayland apps. It builds as you and runs the host's
+tests over the local sshd as the test account `bear`, as `make e2e` and
+`make gui-test` do. Results go to the ignored
+`server/results/` and `tmp/`.
+
+Audio is still pending. See the [project history](import-analysis.md)
+and [development guide](development.md).
+
+## Goal
+
+The [desktop](DESKTOP.md) runs ordinary Linux applications unchanged,
+including GTK and Qt apps, VS Code, Firefox, LibreOffice and X11 apps.
+The [host design](../server/docs/HOST.md) targets interactive use over SSH
+at 100–300 ms round-trip time (RTT) and 128 KB/s to 1 MB/s. The weak-network
+harness measures typing, scrolling, window switching and recovery against
+the following targets.
+
+| Action | At 1 MB/s | At 128 KB/s |
+| --- | --- | --- |
+| Key to glyph, p95, also while another window streams output | RTT + 50 ms | RTT + 50 ms |
+| One-line scroll in an editor or terminal | RTT + 50 ms, under 5 KB | RTT + 100 ms |
+| Full-screen page scroll | RTT + 200 ms | RTT + 1 s |
+| Attach, from WELCOME until every visible window is drawn | RTT + 1.5 s | RTT + 5 s |
+| A 5 s network blackout | the session survives | the session survives |
+| A window repainting fully at 60 fps (game, video) | Other windows keep their targets. The host limits the busy window’s update rate, CPU, memory and queues. | the same |
+
+Between the two columns, a target scales as a fixed part plus bytes over
+the link rate. For attach that is RTT + 1 s + 514 KB / rate, which gives
+both columns, and RTT + 3 s at 250 KB/s. Attach counts from the host's
+WELCOME. SSH connection and authentication can take another ten round
+trips (3 s at 300 ms RTT).
+
+Hosts range from a Raspberry Pi Zero to a 512 MB VPS without a GPU. The host
+needs no GPU and little memory. Heavy apps such as VS Code still need their own
+300–500 MB (see the [host design](../server/docs/HOST.md), "Small hosts").
+
+The protocol sends 16-bit colour (RGB565), or 256 colours (RGB332) on
+the low profile. RMDE detects vertical scrolling in ordinary Linux
+windows and reuses the matching pixels on the client. On a repaint,
+RMDE can send a repeated shape once and reuse it at many locations.
+It can also copy an exact match from the previous window contents.
+Use a host and desktop client from the same revision.
+
+In a 1920×1080 Xfce terminal running `less`, the medium profile received
+1.9 KB per line and 7.5 KB per page at p95 in one simulated 1 MB/s
+SSH run with 300 ms RTT. Page latency met the goal in that run.
+Single-line latency and typing beside continuous output still exceeded
+their targets. See the
+[measurements and limits](codec-eval.md). The separate windows-v2
+codec remains a lab prototype.
+
+Text must stay sharp and readable. Colours may be approximate on slow links.
+Blurring lossy codecs are only for photos and fast-moving content, and a
+sharp refresh follows once it is idle.
+
+## Status
+
+RMDE is in development. See the [network measurements](network-baseline.md)
+and [release checks](release.md#before-publication) for test conditions
+and outstanding validation.
+
+| Area | State |
+| --- | --- |
+| Linux host | Real Wayland apps, persistent sessions, viewer takeover and static builds tested over SSH. Xwayland starts on demand. |
+| Desktop clients | GTK 4 on Linux, Win32 tested under Wine, experimental AppKit and Metal build for macOS. |
+| Input and clipboard | The GTK client supports text clipboard, resizing and local input methods. Tests covered fcitx5 Pinyin and IBus Hangul with GTK 3 and 4 apps under Xvfb. |
+| Shell | Taskbar, Start menu, pinned apps, window snapping, Alt+Tab, Windows+arrows, Windows+D and +E, Alt+F4. |
+| Built-in apps | Notepad, Files and Terminal share the UI kit and use drawing commands. Ordinary apps can also use VibeOffice Mono with CJK coverage. |
+| Transport | Adaptive pacing and independent control and screen connections keep input responses separate from bulk updates. |
+| Typing under load | Earlier tests at 300 ms RTT measured p95 of 456 ms at 1 MB/s and 761 ms at 128 KB/s, against a 450 ms target. Each used two seeds. Quiet typing was within 20 ms of its target. |
+
+## License
+
+RMDE's original code is licensed under [Apache 2.0](../LICENSE).
+Preserve the [server notices](../server/NOTICE), [Smithay and XKB notices](../server/rdehost/THIRD_PARTY_NOTICES)
+and [Apple third-party notices](../clients/apple/THIRD_PARTY_NOTICES.md).

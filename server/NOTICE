@@ -1,0 +1,33 @@
+LMS native ABI shim proof of concept
+Original prototype files: Apache License, Version 2.0.
+
+The uploaded lemu source was inspected as design evidence. Its CPU emulator,
+guest-memory implementation, scheduler and Wayland HLE source were not copied.
+The supplied lemu Cargo.toml declares MIT OR Apache-2.0; this is not a complete
+license audit of that archive or its external application corpora.
+
+shim/core_protocol.c and core_protocol.h contain standard Wayland ABI metadata
+generated from the installed libwayland-client. Preserve licenses/WAYLAND.txt.
+The protocol metadata is under the upstream X11-style license, not relicensed.
+
+No system font files or GTK/GLib/libwayland shared libraries are redistributed.
+The compiled test executables in build/ are local x86-64 glibc artifacts, NOT
+portable musl or ARM releases. Rust source was not compiled in this environment.
+
+Multiwindow extension:
+compositor/compose.c, host/multiwindow.py, host/scene.rs, GTK3 FlatLMS theme,
+window/IPC extensions and new tests are original Apache-2.0 code.
+System GTK runtime and system fonts were used to produce screenshots but are
+not bundled as libraries or font files in this distribution.
+
+Session/SSH handoff additions (2026-09-18): original lifecycle, RDH1 protocol,
+viewer, selected-pixel helper, tests and deployment templates are Apache-2.0.
+System libssh is invoked ONLY by the SSH test harness and is not redistributed.
+System GTK, LZ4, libc, fonts and OpenSSH are not redistributed. Their availability
+is a runtime/test prerequisite. Historical archives retain their own notices.
+This is not a completed dependency-license or patent audit.
+
+2026-09-19 update: original experimental native X11 core, arena allocator,
+protocol addendum and tests are Apache-2.0. System font files and X11 client
+binaries are not distributed. Original historical results are distinguished
+from the tests in results/x11_arena.
