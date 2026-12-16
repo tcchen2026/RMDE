@@ -105,6 +105,16 @@ fn main() {
     if let Some(size) = &size {
         eprintln!("HELLO desktop_size {} {}", size["width"], size["height"]);
     }
+    let profile = if mode.ends_with("@profile-test") {
+        assert!(args.last().unwrap().contains("serve-stdio"));
+        if args.windows(2).any(|p| p == ["-p", "2222"]) {
+            "high"
+        } else {
+            "medium"
+        }
+    } else {
+        "medium"
+    };
     let max_bps = if mode == "custom-rate" {
         524_288
     } else {
@@ -112,7 +122,7 @@ fn main() {
     };
     assert_eq!(
         hello,
-        json!({"version":1,"action":"attach","max_bps":max_bps,"profile":"medium",
+        json!({"version":1,"action":"attach","max_bps":max_bps,"profile":profile,
         "credit_bytes":4194304,"render_mode":"windows-v1","window_cache_bytes":201326592,
         "extensions":["wheel-v1","keymap-v1","repeat-v1","resize-v1","pacing-v1","lanes-v1","draw-v1","ime-v1","cursor-v1","shadow-v1","profile-v1"],
         "draw_font":rddraw::STRIKE_SHA256,

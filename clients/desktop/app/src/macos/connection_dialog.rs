@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{alert, checkbox, entry};
-use crate::connections::{Connection, PROFILES};
+use crate::connections::{self, Connection, PROFILES};
 use crate::display::Display;
 use crate::login::{self, Logins};
 use crate::wake::Wake;
@@ -26,7 +26,6 @@ pub(super) struct Fields {
     wake: Arc<Wake>,
     computer: Retained<NSComboBox>,
     user: Retained<NSTextField>,
-    port: Retained<NSTextField>,
     identity: Retained<NSTextField>,
     command: Retained<NSTextField>,
     profile: Retained<NSPopUpButton>,
@@ -55,6 +54,15 @@ define_class!(
     }
 
     impl Center {
+        #[unsafe(method(rmdeProfile:))]
+        fn profile_changed(&self, sender: &NSPopUpButton) {
+            let fields = self.ivars();
+            fields.logins.select_profile(
+                &fields.computer.stringValue().to_string(),
+                sender.indexOfSelectedItem() as usize,
+            );
+        }
+
         #[unsafe(method(rmdeResolution:))]
         fn resolution_changed(&self, sender: &NSPopUpButton) {
             self.ivars().scale.setEnabled(sender.indexOfSelectedItem() == 0);
@@ -89,6 +97,8 @@ define_class!(
 
 impl Fields {
     fn set_user(&self, address: &str) {
+        self.profile
+            .selectItemAtIndex(self.logins.profile_index(address) as isize);
         let user = address.rsplit_once('@').map(|(user, _)| user);
         self.user.setEnabled(user.is_none());
         self.user
@@ -102,27 +112,14 @@ impl Fields {
         let address = entry.address();
         self.computer.setStringValue(&NSString::from_str(&address));
         self.set_user(&address);
-        let port = entry
-            .port
-            .filter(|_| address.is_empty())
-            .map(|p| p.to_string())
-            .unwrap_or_default();
-        self.port.setStringValue(&NSString::from_str(&port));
         let identity = entry
             .identity
             .as_deref()
             .map(|p| p.to_string_lossy())
             .unwrap_or_default();
         self.identity.setStringValue(&NSString::from_str(&identity));
-        self.command.setStringValue(&NSString::from_str(
-            entry.remote_command.as_deref().unwrap_or_default(),
-        ));
-        if let Some(i) = PROFILES
-            .iter()
-            .position(|(value, _)| *value == entry.profile)
-        {
-            self.profile.selectItemAtIndex(i as isize);
-        }
+        self.command
+            .setStringValue(&NSString::from_str(entry.command_field()));
         self.full.setState(isize::from(entry.fullscreen));
         let (resolution, scale) = entry.display.indices();
         self.resolution.selectItemAtIndex(resolution as isize);
@@ -133,10 +130,10 @@ impl Fields {
     }
 
     fn connection(&self) -> Result<Connection, &'static str> {
-        let (mut computer, port) = login::destination(
-            &self.computer.stringValue().to_string(),
-            &self.port.stringValue().to_string(),
-        )?;
+        let login = self
+            .logins
+            .destination(&self.computer.stringValue().to_string())?;
+        let mut computer = login.computer;
         let user = self.user.stringValue().to_string();
         if !computer.contains('@') && !user.trim().is_empty() {
             if !login::valid_user(user.trim()) {
@@ -154,10 +151,13 @@ impl Fields {
             .unwrap_or(&self.logins.initial);
         Ok(Connection {
             computer,
-            port,
+            port: login.port,
+            configured_port: login.configured_port,
             identity: text(&self.identity).map(Into::into),
-            remote_command: text(&self.command),
-            profile: PROFILES[self.profile.indexOfSelectedItem() as usize % PROFILES.len()].0,
+            remote_command: Some(connections::remote_command(
+                &self.command.stringValue().to_string(),
+            )),
+            profile: login.profile,
             fullscreen: self.full.state() == NSControlStateValueOn,
             display: Display::selected(
                 self.resolution.indexOfSelectedItem() as usize,
@@ -170,7 +170,7 @@ impl Fields {
     }
 
     fn panel(&self, mtm: MainThreadMarker, expanded: bool) -> Retained<NSView> {
-        let height = if expanded { 318.0 } else { 68.0 };
+        let height = if expanded { 286.0 } else { 68.0 };
         let panel = NSView::initWithFrame(
             NSView::alloc(mtm),
             NSRect::new(NSPoint::default(), NSSize::new(400.0, height)),
@@ -192,12 +192,11 @@ impl Fields {
         row(0, "Computer", &self.computer);
         row(1, "User name", &self.user);
         if expanded {
-            row(2, "Port", &self.port);
-            row(3, "Identity file", &self.identity);
-            row(4, "Remote command", &self.command);
-            row(5, "Network profile", &self.profile);
-            row(6, "Resolution", &self.resolution);
-            row(7, "DPI scaling", &self.scale);
+            row(2, "Identity file", &self.identity);
+            row(3, "Remote command", &self.command);
+            row(4, "Network profile", &self.profile);
+            row(5, "Resolution", &self.resolution);
+            row(6, "DPI scaling", &self.scale);
             self.full.setFrameOrigin(NSPoint::new(0.0, 30.0));
             panel.addSubview(&self.full);
             self.clipboard.setFrameSize(NSSize::new(194.0, 24.0));
@@ -264,9 +263,8 @@ impl Center {
             computer,
             profile,
             user: field(login::USER_HINT),
-            port: field("Auto"),
             identity: field("SSH keys and agent"),
-            command: field("rdehost SSH subsystem"),
+            command: field(connections::DEFAULT_COMMAND),
             full: checkbox(mtm, "Full screen", 0.0, true),
             resolution: popup(Display::resolution_names()),
             scale: popup(Display::scale_names()),
@@ -279,6 +277,8 @@ impl Center {
         fields.load(&fields.logins.initial);
         // The center owns the pop-up and implements the matching action.
         unsafe {
+            fields.profile.setTarget(Some(&delegate));
+            fields.profile.setAction(Some(sel!(rmdeProfile:)));
             fields.resolution.setTarget(Some(&delegate));
             fields.resolution.setAction(Some(sel!(rmdeResolution:)));
             fields
@@ -305,7 +305,7 @@ impl Center {
         let mtm = self.mtm();
         let f = self.ivars();
         f.expanded.set(expanded);
-        let height = if expanded { 428.0 } else { 178.0 };
+        let height = if expanded { 396.0 } else { 178.0 };
         let size = NSSize::new(444.0, height);
         let content =
             NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::default(), size));

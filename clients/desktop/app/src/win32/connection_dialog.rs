@@ -3,7 +3,7 @@
 //! with the computer and the user name it implies, and Show Options with
 //! five tabs. Positions are 96-DPI pixels; the dialog is 500 wide.
 use super::ui::{self, Brushes, Fonts, IDCANCEL, IDOK};
-use crate::connections::{Connection, Keys, PROFILES};
+use crate::connections::{self, Connection, Keys, PROFILES};
 use crate::display::Display;
 use crate::login::{self, Logins};
 use std::cell::{Cell, RefCell};
@@ -49,7 +49,6 @@ const GLASS: i32 = 124;
 const KEYS: i32 = 130;
 const CLIPBOARD: i32 = 131;
 const PROFILE: i32 = 140;
-const PORT: i32 = 150;
 const REMOTE_COMMAND: i32 = 151;
 /// Grey notes; labels and groups have no id of their own.
 const NOTE: i32 = 200;
@@ -113,12 +112,14 @@ impl State {
             let keys = Keys::ALL.iter().position(|k| k.0 == c.keys).unwrap_or(0);
             ui::send(self.item(KEYS), CB_SETCURSEL, keys, 0);
             ui::set_checked(self.item(CLIPBOARD), c.clipboard);
-            let profile = PROFILES.iter().position(|p| p.0 == c.profile).unwrap_or(0);
-            ui::send(self.item(PROFILE), CB_SETCURSEL, profile, 0);
-            let port = c.port.filter(|_| c.computer.is_empty());
-            ui::set_text(self.item(PORT), &port.map_or(String::new(), |p| p.to_string()));
-            ui::set_text(self.item(REMOTE_COMMAND), c.remote_command.as_deref().unwrap_or(""));
+            self.update_profile(&address);
+            ui::set_text(self.item(REMOTE_COMMAND), c.command_field());
         });
+    }
+
+    fn update_profile(&self, address: &str) {
+        let index = self.logins.profile_index(address);
+        ui::send(self.item(PROFILE), CB_SETCURSEL, index, 0);
     }
 
     fn update_scale(&self) {
@@ -128,21 +129,19 @@ impl State {
 
     /// The same validation as the GTK dialog.
     fn connection(&self) -> Result<Connection, String> {
-        let (computer, port) = login::destination(&self.text(COMPUTER[0]), &self.text(PORT))?;
+        let login = self.logins.destination(&self.text(COMPUTER[0]))?;
         let text = |id| Some(self.text(id).trim().to_owned()).filter(|t| !t.is_empty());
         let selected = |id| ui::send(self.item(id), CB_GETCURSEL, 0, 0).0.max(0) as usize;
         Ok(Connection {
-            computer,
             identity: text(IDENTITY).map(PathBuf::from),
-            port,
-            remote_command: text(REMOTE_COMMAND),
-            profile: PROFILES[selected(PROFILE) % PROFILES.len()].0,
+            remote_command: Some(connections::remote_command(&self.text(REMOTE_COMMAND))),
             fullscreen: ui::checked(self.item(FULL_SCREEN)),
             display: Display::selected(selected(RESOLUTION), selected(SCALE)),
             glass: ui::checked(self.item(GLASS)),
             connection_bar: ui::checked(self.item(BAR)),
             keys: Keys::ALL[selected(KEYS) % Keys::ALL.len()].0,
             clipboard: ui::checked(self.item(CLIPBOARD)),
+            ..login
         })
     }
 
@@ -162,6 +161,7 @@ impl State {
             ui::set_text(self.item(USER), user);
         });
         self.show_user(&computer);
+        self.update_profile(&computer);
     }
 
     /// The user name changed on the General tab: rewrite the computer.
@@ -287,6 +287,11 @@ impl State {
                 if !self.syncing.get() {
                     self.computer_changed(id);
                 }
+                Some(1)
+            }
+            (PROFILE, CBN_SELCHANGE) if !self.syncing.get() => {
+                let index = ui::send(self.item(PROFILE), CB_GETCURSEL, 0, 0).0 as usize;
+                self.logins.select_profile(&self.text(COMPUTER[0]), index);
                 Some(1)
             }
             (RESOLUTION, CBN_SELCHANGE) => {
@@ -543,12 +548,13 @@ impl State {
             note("A setting is a ceiling; RMDE always adapts below it.", (44, 172, 412, 20));
         });
         let advanced = page(&|| {
-            group("Connection", (28, 110, 444, 124));
-            label("&Port:", (44, 138, 120, 20));
-            edit(PORT, "Auto", (168, 134, 80, 24));
-            label("&Remote command:", (44, 170, 120, 20));
-            edit(REMOTE_COMMAND, "rdehost (SSH subsystem)", (168, 166, 288, 24));
-            note("Leave it empty to start the rdehost SSH subsystem.", (168, 198, 288, 20));
+            group("Connection", (28, 110, 444, 68));
+            label("&Remote command:", (44, 138, 120, 20));
+            edit(
+                REMOTE_COMMAND,
+                connections::DEFAULT_COMMAND,
+                (168, 134, 288, 24),
+            );
         });
         *self.pages.borrow_mut() = vec![general, display, resources, experience, advanced];
 

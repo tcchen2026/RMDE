@@ -77,7 +77,9 @@ For notarization and tickets see [Apple's workflow](https://developer.apple.com/
    The hosted workflow does not have the dedicated SSH test accounts.
 2. Install the Debian package on a clean machine and launch the Windows
    ZIP with the system OpenSSH Client. Check initial server installation
-   and the missing-SSH dialog on Windows.
+   and the missing-SSH dialog on Windows. Exercise Experience with a
+   blank address and two users on the same port. Check a different port
+   and a blank Remote command.
 3. Download the signed DMG on a clean Mac. Check Gatekeeper, drag RMDE
    to Applications, open it and connect. Verify AppKit input, Metal drawing,
    resizing, clipboard and file dialogs on both architectures. Check Auto

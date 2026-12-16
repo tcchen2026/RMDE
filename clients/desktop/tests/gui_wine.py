@@ -23,7 +23,7 @@ import time
 import traceback
 
 from control_client import Control
-from gui_common import (cancel_save_as, capture as window_capture, find_window, login_config, region,
+from gui_common import (cancel_save_as, capture as window_capture, experience_profiles, find_window, login_config, region,
                         save_screenshot as window_screenshot, wait_for, xdotool)
 
 # Wine can resize its child drawable between xwd's size query and GetImage.
@@ -315,7 +315,7 @@ def check_dialog(wine):
     saved = json.loads((wine.directory / 'appdata/rdeclient/connections.json').read_text())['recent']
     expected = dict(computer='fixture', identity=None, port=None,
                     remote_command='~/.rmde/rmde-server serve-stdio',
-                    profile='medium', fullscreen=False, resolution='auto', scale='auto', glass=False, connection_bar=True,
+                    fullscreen=False, resolution='auto', scale='auto', glass=False, connection_bar=True,
                     keys='fullscreen', clipboard=True)
     assert saved == [expected], saved
     client = Client(wine)
@@ -803,6 +803,17 @@ def check_takeover(wine):
     return dict(reconnected=True)
 
 
+def check_experience(wine):
+    def choose_high(dialog):
+        press(dialog, 'alt+o')
+        click_in(dialog, 251, 112)
+        press(dialog, 'alt+s', 'Home', 'Down', 'Down')
+        shot(dialog, 'experience-before-address')
+
+    return experience_profiles(lambda: Client(wine), press, choose_high,
+                               wine.directory / 'appdata/rdeclient/connections.json')
+
+
 def check_display(wine):
     """The display tab saves both choices. A preset ignores the saved DPI."""
     for first in (True, False):
@@ -839,7 +850,8 @@ def gui_tests(directory):
                                 ('system_ssh', check_system_ssh),
                                 ('session', check_session), ('fullscreen_bar', check_fullscreen_bar),
                                 ('fullscreen_dialog', check_fullscreen_dialog), ('takeover', check_takeover),
-                                ('display', check_display), ('letterbox', check_letterbox)):
+                                ('display', check_display), ('letterbox', check_letterbox),
+                                ('experience', check_experience)):
                 checks[name] = check(wine)
                 print(f'PASS {name}', flush=True)
                 (directory / 'checks.json').write_text(json.dumps(checks, indent=2) + '\n')

@@ -1,7 +1,7 @@
 # Working on RMDE
 
 - Use **RMDE** in product text. Write code, comments, documentation and commits in English. Use the user's language in conversation.
-- Start with [Development](docs/development.md). See [Guide](docs/guide.md) for user behavior and [Release](docs/release.md) for packaging.
+- Start with [Development](docs/development.md#continuing-work) and read `tmp/HANDOFF.md` if present for local paths and checks. See [Guide](docs/guide.md) and [Release](docs/release.md).
 - Before a cross-component change, read [Host](server/docs/HOST.md), [Wire protocol](server/docs/WINDOW_PROTOCOL.md) and [Desktop client](clients/desktop/docs/ARCHITECTURE.md).
 - The active clients are Rust in `clients/desktop/`, including AppKit and Metal. The macOS app hosts independent sessions in one process. The earlier Swift client is paused. Python is for tests and build tools. Keep one client/server generation. Increase protocol 1 only for incompatible changes.
 

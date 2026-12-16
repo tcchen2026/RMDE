@@ -5,6 +5,21 @@ and one Rust desktop client with three native interfaces. The host renders
 ordinary Wayland applications, X11 through Xwayland and built-in apps.
 The desktop, including its shell, survives a viewer disconnect.
 
+## Continuing work
+
+Start in this checkout and inspect `git status --short --branch` and
+`git log -3 --oneline`. The source, release workflow and test fixtures
+are self-contained. The original development history is unnecessary.
+Use the [guide](guide.md) for the current behavior and the
+[release checklist](release.md#before-publication) for outstanding native
+checks. A local `build/verification.md`, when present, applies only to
+the revision printed in that report.
+
+Keep one client and bundled Linux server generation. Check their version
+strings after packaging. Protocol 1 changes only for incompatible wire
+changes. The active desktop uses the Rust `windows-v1` renderer. The
+`windows-v2` documents describe a separate experiment.
+
 ## First build
 
 Use a recent Debian or Ubuntu x86-64 build machine with stable Rust and
@@ -38,6 +53,7 @@ Mac packages, see [Release](release.md).
 | Change | Start here |
 | --- | --- |
 | SSH login, first installation, upgrade | `clients/desktop/app/src/{login,connections,secrets}.rs`, `clients/desktop/core/src/{transport,install}.rs` and `install.sh` |
+| Experience, history and SSH config | `clients/desktop/app/src/login.rs` resolves addresses, users and ports. `connections.rs` saves successful logins. Each native `connection_dialog.rs` binds those rules. |
 | Session lifetime, viewer validation, logoff | `server/rdehost/src/{lifecycle,daemon}.rs`, `clients/desktop/core/src/session.rs` |
 | Wayland, X11, input, clipboard | `server/rdehost/src/compositor.rs`, `compositor/x11.rs`, `clients/desktop/core/src/clipboard.rs` |
 | Wire format, delivery, codec | `proto/src/`, `server/rdehost/src/{delivery,pacing}.rs`, `clients/desktop/core/src/model.rs` |
@@ -49,9 +65,8 @@ Mac packages, see [Release](release.md).
 
 Use [Host](../server/docs/HOST.md), [Wire protocol](../server/docs/WINDOW_PROTOCOL.md)
 and [Desktop client](../clients/desktop/docs/ARCHITECTURE.md) for cross-component
-changes. The active renderer negotiates `windows-v1`, `draw-v1` and optional
-extensions. SCENE entries are 21 bytes. The windows-v2 documents describe a
-separate experiment. The Rust macOS client lives beside GTK and Win32.
+changes. The renderer negotiates `draw-v1` and optional extensions. SCENE
+entries are 21 bytes. The Rust macOS client lives beside GTK and Win32.
 `clients/apple/` contains an earlier Swift implementation and fixtures still
 used by the tests.
 
@@ -151,6 +166,10 @@ Apple signing service still need the [release checks](release.md#before-publicat
   cancellation and **Log Off**. A dismissed prompt must leave state intact.
 - Try the same input, damage and paste changes with native apps, a Wayland
   client and an X11 client. Do not optimize only for bundled apps.
+- In the connection dialog, set Experience before typing a server. Test
+  another user on that server and a second port. Check typed and selected
+  addresses and an SSH alias with a configured port. Cancelling must leave
+  history intact. Blank Remote command must still offer installation.
 - Start an unconfigured desktop and check that it opens without applications.
   At 3840×2160 and 200%, Auto must negotiate 1920×1080. Check the window
   at 1:1, scroll to the lower right and toggle full screen. Its virtual

@@ -31,7 +31,7 @@ from pathlib import Path
 
 from control_client import Control
 from e2e_ssh import ROOT, stop_process
-from gui_common import cancel_save_as, login_config
+from gui_common import cancel_save_as, experience_profiles, login_config
 from gui_xvfb import (CLIENT, FAKE, GOLDEN_RGB, capture, find_window, geometry, keys, region,
                       screenshot, wait_for, xdotool)
 
@@ -131,7 +131,7 @@ def check_dialog(directory):
     assert path.stat().st_mode & 0o777 == 0o600 and path.parent.stat().st_mode & 0o777 == 0o700
     saved = json.loads(path.read_text())['recent']
     expected = dict(computer='fixture', identity=None, port=None,
-                    remote_command='~/.rmde/rmde-server serve-stdio', profile='medium',
+                    remote_command='~/.rmde/rmde-server serve-stdio',
                     fullscreen=False, resolution='auto', scale='auto', glass=False, connection_bar=True, keys='fullscreen', clipboard=True)
     assert saved == [expected], saved
     # The next start offers the last connection; Enter connects to it.
@@ -482,6 +482,23 @@ def check_bbr(directory):
     return dict(days=round(days, 3))
 
 
+def check_experience(directory):
+    def choose_high(dialog):
+        press(dialog, 'alt+o')
+        wait_for(lambda: geometry(dialog)[3] > 400, 'no options')
+        time.sleep(.3)
+        press(dialog, 'alt+e')
+        click_in(dialog, 225, 175)
+        time.sleep(.25)
+        for key in ('Home', 'Down', 'Down', 'Return'):
+            xdotool('key', key)
+        time.sleep(.3)
+        screenshot(dialog, 'experience-before-address')
+
+    return experience_profiles(lambda: Client(directory, env=environment(directory)),
+                               press, choose_high, directory / 'config/rdeclient/connections.json')
+
+
 def check_display(directory):
     """Select fractional DPI and a fixed resolution, then reconnect from history."""
     for first in (True, False):
@@ -524,7 +541,8 @@ def main():
         for name, check in (('dialog', check_dialog), ('progress_error', check_progress_and_error), ('login', check_login),
                             ('install', check_install), ('files', check_file_dialog), ('glass', check_glass),
                             ('fullscreen', check_fullscreen),
-                            ('hidpi', check_hidpi), ('bbr', check_bbr), ('display', check_display)):
+                            ('hidpi', check_hidpi), ('bbr', check_bbr), ('display', check_display),
+                            ('experience', check_experience)):
             results.append(dict(name=name, **check(directory)))
             print('PASS', name, flush=True)
         passed = True

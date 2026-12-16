@@ -11,7 +11,7 @@ pub const HELP: &str = "[options] [destination]
   The GUI offers to install the bundled Linux x86-64 server in ~/.rmde/.
   Default remote command is ~/.rmde/rmde-server serve-stdio.
   --version                show the build version
-  Use --remote-command '' for the rdehost SSH subsystem.
+  --subsystem              use the rdehost SSH subsystem (requires a destination)
   --speed auto|lan|128K|1M|... (bytes/s, K=1024, M=1048576; default auto)
   --profile low|medium|high|huge-latency (default medium)
   --fullscreen | --window  full screen (the default) or a window
@@ -28,6 +28,7 @@ pub struct Options {
     pub ssh: Target,
     pub control_file: Option<PathBuf>,
     pub headless: bool,
+    pub explicit_profile: bool,
 }
 
 fn utf8(value: OsString) -> Result<String, String> {
@@ -69,6 +70,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
     }
     let mut control_file = None;
     let mut headless = false;
+    let mut explicit_profile = false;
     let mut view = false;
     let mut positional = false;
     while let Some(arg) = args.next() {
@@ -83,6 +85,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
             }
             if flag == "--headless" {
                 headless = true;
+                continue;
+            }
+            if flag == "--subsystem" {
+                connection.remote_command = None;
                 continue;
             }
             if flag == "--takeover" {
@@ -118,7 +124,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
                     "-F" => ssh.ssh_config = Some(value.into()),
                     "--remote-command" => {
                         let command = utf8(value)?;
-                        connection.remote_command = (!command.is_empty()).then_some(command);
+                        connection.remote_command =
+                            Some(crate::connections::remote_command(&command));
                     }
                     "--ssh-program" => ssh.ssh_program = value.into(),
                     "--speed" => {
@@ -134,6 +141,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
                         connection.display.set_scale(&utf8(value)?)?;
                     }
                     "--profile" => {
+                        explicit_profile = true;
                         connection.profile = Profile::parse(&utf8(value)?)
                             .ok_or("profile must be low, medium, high or huge-latency")?;
                     }
@@ -150,6 +158,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
         if connection.computer.is_empty() || connection.computer.starts_with('-') {
             return Err("a valid SSH destination is required".into());
         }
+    }
+    if connection.remote_command.is_none() && connection.computer.is_empty() {
+        return Err("--subsystem requires a destination".into());
     }
     if headless && view {
         return Err("--headless has no window options".into());
@@ -176,6 +187,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
         ssh,
         control_file,
         headless,
+        explicit_profile,
     }))
 }
 
@@ -247,7 +259,19 @@ mod tests {
             gui.connection.remote_command.as_deref(),
             Some("~/.rmde/rmde-server serve-stdio")
         );
-        let subsystem = parse(["--remote-command", "", "bear@localhost"].map(OsString::from))
+        for empty in ["", "   "] {
+            let login = parse(["--remote-command", empty, "bear@localhost"].map(OsString::from))
+                .unwrap()
+                .unwrap();
+            assert!(login.connection.command_field().is_empty());
+            assert!(login
+                .connection
+                .target(&login.ssh)
+                .unwrap()
+                .bundled_server
+                .is_some());
+        }
+        let subsystem = parse(["--subsystem", "bear@localhost"].map(OsString::from))
             .unwrap()
             .unwrap();
         assert_eq!(subsystem.connection.remote_command, None);
@@ -283,6 +307,7 @@ mod tests {
             vec!["--headless", "--control-file", "c", "--", "-bad"],
             vec!["--", ""],
             vec!["--unknown"],
+            vec!["--subsystem"],
             vec!["-p", "0"],
             vec!["--speed", "fast"],
             vec!["--profile"],

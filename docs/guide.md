@@ -152,12 +152,30 @@ symbolic links are unsupported. Copying a file never deletes the original.
 Open RMDE without a destination on Linux, Windows or macOS. In **Computer**,
 enter a server name, an SSH alias or an address such as `alice@example.org:2222`.
 Use brackets for an IPv6 address with a port, as in `alice@[2001:db8::5]:2222`.
-Select **Connect**, or press Enter.
+Specify the port in **Computer**. If you omit it, SSH uses the configured
+port or 22. Select **Connect**, or press Enter.
 
 The list starts with your last ten successful connections and their options,
 followed by named `Host` entries from your SSH configuration. Separate logins
 and ports on the same machine have separate entries. **Show Options** lets
 you choose an identity file, display settings and network profile.
+
+**Experience** on Linux and Windows, or **Network profile** on macOS,
+sets the network profile for a server address and port. For example,
+`alice@work:2222` and `bob@work:2222` share one profile. `work:22`
+can use a different one. Use the same SSH alias each time.
+
+Type an address or select it from the list to restore its profile. A new
+server starts at **Medium**. You can also choose a profile with **Computer**
+empty, then type or select the next server. That choice takes priority
+for this connection. Only a successful login updates the saved settings.
+A custom profile survives removal from the ten most recent logins. To
+clear it, select **Medium** and connect. RMDE adapts its sending rate
+within the selected limit.
+
+**Remote command** is optional. Leave it empty to use
+`~/.rmde/rmde-server serve-stdio` and the normal installation prompt.
+A custom command bypasses bundled server installation.
 
 **Enable glass effects** is off by default. Find it under
 **Show Options → Display** on Linux and Windows or **Show Options** on
@@ -331,11 +349,15 @@ rdeclient --remote-command "/usr/local/bin/rdehost serve-stdio" alice@example.or
 The default remote command is `~/.rmde/rmde-server serve-stdio`.
 Custom commands and the SSH subsystem skip installation. Headless mode
 requires a matching server already installed or an explicit custom command.
-For a configured `rdehost` SSH subsystem, use `--remote-command ''` or
-clear the Remote command field under Advanced. The examples in
+An empty `--remote-command` also uses the default server path.
+Use `--subsystem` with a destination only if an administrator has
+configured the `rdehost` SSH subsystem. The examples in
 `server/deploy/` use a manual installation for sshd, `authorized_keys` and a systemd
 user unit. Run `rdeclient --help` to see all options. The default profile
-is medium. Try `--profile low` on connections below about 300 KB/s.
+is medium. A graphical launch with a destination restores the network
+profile for that address and port. An explicit `--profile` takes priority.
+Headless launches do not consult GUI history. Try `--profile low` on
+connections below about 300 KB/s.
 `--speed` sets a bandwidth ceiling and defaults to automatic.
 For [display settings](#resolution-and-scaling), use `--resolution 1920x1080`
 for a preset or `--resolution auto --scale 150%` for a DPI override.

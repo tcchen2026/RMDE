@@ -59,7 +59,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("rmde-client {}", rdcore::version());
         return Ok(());
     }
-    let Some(options) = cli::parse(std::env::args_os().skip(1))? else {
+    let Some(mut options) = cli::parse(std::env::args_os().skip(1))? else {
         #[cfg(windows)]
         windows_platform::attach_console();
         println!("{} {}", program_name(), cli::HELP);
@@ -82,6 +82,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         headless(options)
     } else {
+        if !options.connection.computer.is_empty() {
+            let logins = login::Logins::load(
+                connections::path().as_deref(),
+                options.ssh.ssh_config.as_deref(),
+                connections::Connection::default(),
+            );
+            logins.apply_profile(&mut options.connection, options.explicit_profile);
+        }
         #[cfg(target_os = "macos")]
         return macos::run(options);
         #[cfg(all(unix, not(target_os = "macos")))]

@@ -4,7 +4,7 @@
 // ComboBoxText is deprecated in GTK 4.10 but is still the only editable
 // combo box, which is what mstsc's Computer field is.
 #![allow(deprecated)]
-use crate::connections::{Connection, Keys, PROFILES};
+use crate::connections::{self, Connection, Keys, PROFILES};
 use crate::display::Display;
 use crate::login::{self, Logins};
 use gtk::{gio, glib, prelude::*};
@@ -29,7 +29,6 @@ struct Fields {
     keys: gtk::DropDown,
     clipboard: gtk::CheckButton,
     speed: gtk::DropDown,
-    port: gtk::Entry,
     remote_command: gtk::Entry,
     /// Set while the fields are filled in, so the user name and the
     /// computer don't rewrite each other.
@@ -55,36 +54,37 @@ impl Fields {
         let keys = Keys::ALL.iter().position(|k| k.0 == c.keys).unwrap_or(0);
         self.keys.set_selected(keys as u32);
         self.clipboard.set_active(c.clipboard);
-        let speed = PROFILES.iter().position(|s| s.0 == c.profile).unwrap();
-        self.speed.set_selected(speed as u32);
-        let port = c.port.filter(|_| c.computer.is_empty());
-        self.port
-            .set_text(&port.map_or(String::new(), |p| p.to_string()));
-        self.remote_command
-            .set_text(c.remote_command.as_deref().unwrap_or(""));
+        self.update_profile();
+        self.remote_command.set_text(c.command_field());
+    }
+
+    fn update_profile(&self) {
+        let syncing = self.syncing.replace(true);
+        self.speed
+            .set_selected(self.logins.profile_index(&self.computer.text()) as u32);
+        self.syncing.set(syncing);
     }
 
     fn connection(&self) -> Result<Connection, String> {
-        let (computer, port) = login::destination(&self.computer.text(), &self.port.text())?;
+        let login = self.logins.destination(&self.computer.text())?;
         let text =
             |entry: &gtk::Entry| Some(entry.text().trim().to_owned()).filter(|t| !t.is_empty());
         Ok(Connection {
-            computer,
             identity: text(&self.identity).map(PathBuf::from),
-            port,
-            remote_command: text(&self.remote_command),
-            profile: PROFILES[self.speed.selected() as usize % PROFILES.len()].0,
+            remote_command: Some(connections::remote_command(&self.remote_command.text())),
             fullscreen: self.full_screen.is_active(),
             display: Display::selected(self.resolution.selected() as usize, self.scale.selected() as usize),
             glass: self.glass.is_active(),
             connection_bar: self.bar.is_active(),
             keys: Keys::ALL[self.keys.selected() as usize % Keys::ALL.len()].0,
             clipboard: self.clipboard.is_active(),
+            ..login
         })
     }
 
     /// The computer changed: show the user name it implies.
     fn computer_changed(&self) {
+        self.update_profile();
         let computer = self.computer.text();
         self.user_label
             .set_text(self.logins.user(&computer).unwrap_or(login::USER_HINT));
@@ -242,13 +242,8 @@ pub fn show(
         keys: gtk::DropDown::from_strings(&key_names),
         clipboard: gtk::CheckButton::with_mnemonic("C_lipboard and files"),
         speed: gtk::DropDown::from_strings(&speed_names),
-        port: gtk::Entry::builder()
-            .placeholder_text("Auto")
-            .max_width_chars(6)
-            .hexpand(true)
-            .build(),
         remote_command: gtk::Entry::builder()
-            .placeholder_text("rdehost (SSH subsystem)")
+            .placeholder_text(connections::DEFAULT_COMMAND)
             .hexpand(true)
             .build(),
         syncing: Cell::new(false),
@@ -265,6 +260,13 @@ pub fn show(
         .connect_notify_local(Some("text"), move |_, _| f.computer_changed());
     let f = fields.clone();
     fields.user.connect_changed(move |_| f.user_changed());
+    let f = fields.clone();
+    fields.speed.connect_selected_notify(move |speed| {
+        if !f.syncing.get() {
+            f.logins
+                .select_profile(&f.computer.text(), speed.selected() as usize);
+        }
+    });
     for combo in &fields.combos {
         let f = fields.clone();
         combo.connect_changed(move |combo| {
@@ -350,17 +352,8 @@ pub fn show(
         1,
     );
     let advanced = grid();
-    advanced.attach(&label("Port:"), 0, 0, 1, 1);
-    advanced.attach(&fields.port, 1, 0, 1, 1);
-    advanced.attach(&label("Remote command:"), 0, 1, 1, 1);
-    advanced.attach(&fields.remote_command, 1, 1, 1, 1);
-    advanced.attach(
-        &note("Leave it empty to start the rdehost SSH subsystem."),
-        1,
-        2,
-        1,
-        1,
-    );
+    advanced.attach(&label("Remote command:"), 0, 0, 1, 1);
+    advanced.attach(&fields.remote_command, 1, 0, 1, 1);
     let tabs = gtk::Notebook::builder()
         .margin_top(10)
         .margin_start(16)

@@ -2,7 +2,9 @@
 //! Address parsing and server suggestions shared by the native login windows.
 use crate::connections::{self, Connection};
 use glob::Pattern;
-use std::collections::HashSet;
+use rdcore::Profile;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 
@@ -112,6 +114,7 @@ impl Hosts {
 struct Config {
     hosts: Vec<String>,
     users: Vec<(Vec<Hosts>, String)>,
+    ports: Vec<(Vec<Hosts>, u16)>,
     files: usize,
 }
 
@@ -165,12 +168,16 @@ impl Config {
                         Hosts::default()
                     };
                 }
-                "user" if !scope.0.is_empty() => {
-                    if let Some(user) = shlex::split(rest).and_then(|v| v.into_iter().next()) {
-                        if !user.is_empty() {
-                            let mut conditions = parents.to_vec();
-                            conditions.push(scope.clone());
-                            self.users.push((conditions, user));
+                "user" | "port" if !scope.0.is_empty() => {
+                    if let Some(value) = shlex::split(rest).and_then(|v| v.into_iter().next()) {
+                        let mut conditions = parents.to_vec();
+                        conditions.push(scope.clone());
+                        if keyword.eq_ignore_ascii_case("port") {
+                            if let Ok(number) = port(&value) {
+                                self.ports.push((conditions, number));
+                            }
+                        } else if !value.is_empty() {
+                            self.users.push((conditions, value));
                         }
                     }
                 }
@@ -200,14 +207,18 @@ impl Config {
         }
     }
 
-    fn user(&self, host: &str) -> Option<&str> {
+    fn first<'a, T>(rules: &'a [(Vec<Hosts>, T)], host: &str) -> Option<&'a T> {
         let host = host.to_ascii_lowercase();
-        self.users.iter().find_map(|(conditions, user)| {
+        rules.iter().find_map(|(conditions, value)| {
             conditions
                 .iter()
                 .all(|scope| scope.matches(&host))
-                .then_some(user.as_str())
+                .then_some(value)
         })
+    }
+
+    fn user(&self, host: &str) -> Option<&str> {
+        Self::first(&self.users, host).map(String::as_str)
     }
 }
 
@@ -219,6 +230,11 @@ pub struct Logins {
     pub initial: Connection,
     pub entries: Vec<Connection>,
     config: Config,
+    default_port: Option<u16>,
+    default_profile: Profile,
+    profiles: RefCell<HashMap<String, Profile>>,
+    // A choice made before typing a host survives partial addresses and list selection.
+    pending: Cell<Option<Profile>>,
 }
 
 impl Logins {
@@ -241,8 +257,9 @@ impl Logins {
                 config.read(&dir.join("ssh_config"), &dir, &[]);
             }
         }
-        let mut entries = recent.map(connections::load).unwrap_or_default();
-        let initial = entries.first().cloned().unwrap_or_else(|| defaults.clone());
+        let settings = recent.map(connections::load).unwrap_or_default();
+        let mut entries = settings.recent;
+        let recent_count = entries.len();
         let mut seen: HashSet<_> = entries
             .iter()
             .map(|c| c.address().to_ascii_lowercase())
@@ -255,10 +272,72 @@ impl Logins {
                 });
             }
         }
-        Self {
-            entries,
-            initial,
+        let mut logins = Self {
+            default_port: defaults.port,
+            default_profile: defaults.profile,
+            initial: defaults,
+            entries: Vec::new(),
             config,
+            profiles: RefCell::new(settings.profiles),
+            pending: Cell::new(None),
+        };
+        for entry in &mut entries[..recent_count] {
+            logins.apply_profile(entry, false);
+        }
+        // Suggestions alone must leave the address field empty.
+        if recent_count > 0 {
+            logins.initial = entries[0].clone();
+        }
+        logins.entries = entries;
+        logins
+    }
+
+    pub fn apply_profile(&self, login: &mut Connection, explicit: bool) {
+        if login.port.is_none() {
+            login.configured_port = Config::first(&self.config.ports, login.host()).copied();
+        }
+        if !explicit {
+            login.profile = self
+                .pending
+                .get()
+                .or_else(|| self.profiles.borrow().get(&login.server_key()).copied())
+                .unwrap_or(self.default_profile);
+        }
+    }
+
+    pub fn destination(&self, address: &str) -> Result<Connection, &'static str> {
+        let (computer, port) = destination(address, "")?;
+        let mut login = Connection {
+            computer,
+            port: port.or(self.default_port),
+            ..Connection::default()
+        };
+        self.apply_profile(&mut login, false);
+        Ok(login)
+    }
+
+    pub fn profile_index(&self, address: &str) -> usize {
+        let profile = self
+            .destination(address)
+            .map(|c| c.profile)
+            .unwrap_or_else(|_| self.pending.get().unwrap_or(self.default_profile));
+        connections::PROFILES
+            .iter()
+            .position(|&(p, _)| p == profile)
+            .unwrap()
+    }
+
+    pub fn select_profile(&self, address: &str, index: usize) {
+        let Some(&(profile, _)) = connections::PROFILES.get(index) else {
+            return;
+        };
+        if let Ok(login) = self.destination(address) {
+            self.profiles
+                .borrow_mut()
+                .insert(login.server_key(), profile);
+            self.pending.set(None);
+        } else {
+            self.pending.set(Some(profile));
         }
     }
 
@@ -329,6 +408,141 @@ mod tests {
         ] {
             assert!(destination(name, "").is_err(), "{name}");
         }
+    }
+
+    fn index(profile: Profile) -> usize {
+        connections::PROFILES
+            .iter()
+            .position(|p| p.0 == profile)
+            .unwrap()
+    }
+
+    #[test]
+    fn experience_follows_the_address_and_port_even_when_the_user_changes() {
+        let tmp = std::env::temp_dir().join(format!("rmde-experience-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let config = tmp.join("config");
+        let history = tmp.join("settings").join("connections.json");
+        std::fs::write(
+            &config,
+            "Host work\n Port 2222\nHost * !other\n Port 2200\n",
+        )
+        .unwrap();
+        let open = || Logins::load(Some(&history), Some(&config), Connection::default());
+        let login = open();
+        login.select_profile("alice@work", index(Profile::Low));
+        let mut alice = login.destination("alice@work").unwrap();
+        assert_eq!(alice.profile, Profile::Low);
+        assert_eq!(alice.configured_port, Some(2222));
+        assert_eq!(alice.target(&rdcore::Target::new("")).unwrap().port, None);
+        alice.identity = Some("alice.key".into());
+        alice.glass = true;
+        assert!(!history.exists());
+        connections::remember(&history, &alice).unwrap();
+
+        let login = open();
+        assert_eq!(login.profile_index("bob@WORK:2222"), index(Profile::Low));
+        assert_eq!(login.profile_index("work:22"), index(Profile::Medium));
+        assert_eq!(
+            login.profile_index("different:2222"),
+            index(Profile::Medium)
+        );
+        let mut bob = login.destination("bob@WORK:2222").unwrap();
+        assert!(bob.identity.is_none() && !bob.glass);
+        bob.profile = Profile::High;
+        login.apply_profile(&mut bob, true);
+        assert_eq!(bob.profile, Profile::High);
+        connections::remember(&history, &bob).unwrap();
+
+        let login = open();
+        assert_eq!(
+            login
+                .entries
+                .iter()
+                .map(Connection::address)
+                .collect::<Vec<_>>(),
+            ["bob@WORK:2222", "alice@work", "work"]
+        );
+        assert_eq!(login.profile_index("work"), index(Profile::High));
+        assert_eq!(login.entries[1].identity, alice.identity);
+        assert!(login.entries[1].glass);
+        assert_eq!(login.profile_index("alice@work"), index(Profile::High));
+        assert_eq!(login.profile_index("other"), index(Profile::Medium));
+        login.select_profile("other:22", index(Profile::HugeLatency));
+        assert_eq!(
+            login.profile_index("user@other"),
+            index(Profile::HugeLatency)
+        );
+        login.select_profile("alice@[2001:db8::7]:2222", index(Profile::Low));
+        assert_eq!(
+            login.profile_index("bob@[2001:db8:0::7]:2222"),
+            index(Profile::Low)
+        );
+        assert_eq!(
+            login.profile_index("bob@[2001:db8::7]:2223"),
+            index(Profile::Medium)
+        );
+
+        std::fs::write(&config, "Host work\n Port 2200\n").unwrap();
+        let changed = open();
+        assert_eq!(changed.profile_index("work"), index(Profile::Medium));
+        assert_eq!(changed.profile_index("work:2222"), index(Profile::High));
+        for i in 0..11 {
+            let new_host = changed.destination(&format!("host{i}")).unwrap();
+            connections::remember(&history, &new_host).unwrap();
+        }
+        assert_eq!(open().profile_index("work:2222"), index(Profile::High));
+        std::fs::write(&config, "Host work\n Port 2222\n").unwrap();
+        assert_eq!(open().profile_index("work"), index(Profile::High));
+        let reset = open().destination("work").unwrap();
+        connections::remember(
+            &history,
+            &Connection {
+                profile: Profile::Medium,
+                ..reset
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            open().profile_index("alice@work:2222"),
+            index(Profile::Medium)
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn choosing_experience_before_an_address_only_changes_the_next_success() {
+        let tmp = std::env::temp_dir().join(format!("rmde-pending-{}", std::process::id()));
+        let path = tmp.join("connections.json");
+        let open = || Logins::load(Some(&path), Some(Path::new("none")), Connection::default());
+        let first = open();
+        first.select_profile("one", index(Profile::Low));
+        connections::remember(&path, &first.destination("one").unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let next = open();
+        next.select_profile("", index(Profile::High));
+        for field in [
+            "",
+            "a",
+            "alice@",
+            "alice@one:",
+            "alice@one:22",
+            "other",
+            "one",
+        ] {
+            assert_eq!(next.profile_index(field), index(Profile::High));
+        }
+        let _failed = next.destination("other").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(open().profile_index("one"), index(Profile::Low));
+        let chosen = next.destination("bob@one:22").unwrap();
+        assert_eq!(chosen.profile, Profile::High);
+        connections::remember(&path, &chosen).unwrap();
+        let saved = open();
+        assert_eq!(saved.profile_index("one"), index(Profile::High));
+        assert_eq!(saved.profile_index("one:2222"), index(Profile::Medium));
+        assert_eq!(saved.profile_index("other"), index(Profile::Medium));
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

@@ -5,12 +5,13 @@
 use crate::display::Display;
 use rdcore::{Profile, Target};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const RECENT: usize = 10;
-const DEFAULT_COMMAND: &str = "~/.rmde/rmde-server serve-stdio";
+pub const DEFAULT_COMMAND: &str = "~/.rmde/rmde-server serve-stdio";
 static SERVER: rdcore::BundledServer = rdcore::BundledServer {
     gzip: include_bytes!("../../../../build/payload/rmde-server.gz"),
     cksum: include_str!("../../../../build/payload/cksum"),
@@ -163,7 +164,9 @@ pub struct Connection {
     pub computer: String,
     pub identity: Option<PathBuf>,
     pub port: Option<u16>,
-    /// None starts the `rdehost` ssh subsystem.
+    /// Use the current SSH config for profile selection without forcing -p.
+    pub configured_port: Option<u16>,
+    /// Only an explicit subsystem request bypasses remote command selection.
     pub remote_command: Option<String>,
     pub profile: Profile,
     pub fullscreen: bool,
@@ -180,6 +183,7 @@ impl Default for Connection {
             computer: String::new(),
             identity: None,
             port: None,
+            configured_port: None,
             remote_command: Some(DEFAULT_COMMAND.into()),
             profile: Profile::Medium,
             fullscreen: true,
@@ -192,7 +196,36 @@ impl Default for Connection {
     }
 }
 
+/// An empty field uses the same installer and bridge as a fresh login.
+pub fn remote_command(value: &str) -> String {
+    let command = value.trim();
+    if command.is_empty() {
+        DEFAULT_COMMAND
+    } else {
+        command
+    }
+    .to_owned()
+}
+
 impl Connection {
+    pub fn command_field(&self) -> &str {
+        self.remote_command
+            .as_deref()
+            .filter(|s| *s != DEFAULT_COMMAND)
+            .unwrap_or("")
+    }
+
+    pub fn server_key(&self) -> String {
+        let host = self.host();
+        let port = self.port.or(self.configured_port).unwrap_or(22);
+        let (name, zone) = host.split_at(host.find('%').unwrap_or(host.len()));
+        if let Ok(ip) = name.parse::<std::net::Ipv6Addr>() {
+            format!("[{ip}{zone}]:{port}")
+        } else {
+            format!("{}:{port}", host.to_ascii_lowercase())
+        }
+    }
+
     /// Keep the SSH port separate internally, but visible in the recent list.
     pub fn address(&self) -> String {
         match self.port {
@@ -234,7 +267,6 @@ impl Connection {
             "identity": self.identity.as_ref().map(|p| p.to_string_lossy()),
             "port": self.port,
             "remote_command": self.remote_command,
-            "profile": self.profile.name(),
             "fullscreen": self.fullscreen,
             "resolution": self.display.resolution(),
             "scale": self.display.scale(),
@@ -258,12 +290,7 @@ impl Connection {
             .as_u64()
             .and_then(|p| u16::try_from(p).ok())
             .filter(|p| *p != 0);
-        if value.get("remote_command").is_some() {
-            c.remote_command = text("remote_command").map(Into::into);
-        }
-        c.profile = text("profile")
-            .and_then(Profile::parse)
-            .unwrap_or(c.profile);
+        c.remote_command = Some(remote_command(text("remote_command").unwrap_or_default()));
         c.fullscreen = flag("fullscreen", c.fullscreen);
         if let Some(resolution) = text("resolution") {
             let _ = c.display.set_resolution(resolution);
@@ -292,32 +319,58 @@ pub fn path() -> Option<PathBuf> {
     Some(config.join("rdeclient/connections.json"))
 }
 
-/// The recent list, newest first; an unreadable file gives an empty list.
-pub fn load(path: &Path) -> Vec<Connection> {
+/// Server preferences survive eviction from the ten most recent logins.
+#[derive(Default)]
+pub struct Settings {
+    pub recent: Vec<Connection>,
+    pub profiles: HashMap<String, Profile>,
+}
+
+pub fn load(path: &Path) -> Settings {
     let value: Value = fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    value["recent"]
+    let recent = value["recent"]
         .as_array()
-        .map(|list| {
-            list.iter()
-                .filter_map(Connection::parse)
-                .take(RECENT)
-                .collect()
-        })
-        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter_map(Connection::parse)
+        .take(RECENT)
+        .collect();
+    let profiles = value["profiles"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, name)| Some((key.clone(), Profile::parse(name.as_str()?)?)))
+        .collect();
+    Settings { recent, profiles }
 }
 
-/// Moves `connection` to the front of the list, replacing an older entry
-/// for the same login and port.
+/// Commit the login and its server preference together after WELCOME.
 pub fn remember(path: &Path, connection: &Connection) -> io::Result<()> {
-    let mut recent = load(path);
+    let Settings {
+        mut recent,
+        mut profiles,
+    } = load(path);
     recent.retain(|c| c.computer != connection.computer || c.port != connection.port);
     recent.insert(0, connection.clone());
     recent.truncate(RECENT);
     let list: Vec<_> = recent.iter().map(Connection::json).collect();
-    write(path, &json!({"version": 1, "recent": list}))
+    let key = connection.server_key();
+    if connection.profile == Profile::Medium {
+        profiles.remove(&key);
+    } else {
+        profiles.insert(key, connection.profile);
+    }
+    let profiles: Value = profiles
+        .into_iter()
+        .map(|(key, p)| (key, json!(p.name())))
+        .collect();
+    write(
+        path,
+        &json!({"version": 1, "recent": list, "profiles": profiles}),
+    )
 }
 
 /// Replaces the settings file at `path` (mode 0600, in a 0700 directory)
@@ -409,16 +462,36 @@ mod tests {
     }
 
     #[test]
+    fn blank_commands_restore_the_bundled_server_and_custom_commands_are_preserved() {
+        for field in [Value::Null, json!(""), json!("   "), json!(DEFAULT_COMMAND)] {
+            let c = Connection::parse(&json!({"computer":"host", "remote_command":field})).unwrap();
+            assert!(c.command_field().is_empty());
+            let target = c.target(&Target::new("")).unwrap();
+            assert_eq!(target.remote_command.as_deref(), Some(DEFAULT_COMMAND));
+            assert!(target.bundled_server.is_some());
+        }
+        let cmd = "/opt/rmde/rmde-server serve-stdio";
+        let c = Connection::parse(&json!({"computer":"host", "remote_command":cmd})).unwrap();
+        assert_eq!(c.command_field(), cmd);
+        assert!(c.target(&Target::new("")).unwrap().bundled_server.is_none());
+    }
+
+    #[test]
     fn recent_list_round_trip_dedupe_and_mode() {
         let directory =
             std::env::temp_dir().join(format!("rdeclient-recent-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         let path = directory.join("rdeclient/connections.json");
-        assert!(load(&path).is_empty());
+        let read_recent = || {
+            crate::login::Logins::load(Some(&path), Some(Path::new("none")), Connection::default())
+                .entries
+        };
+        assert!(read_recent().is_empty());
         let first = Connection {
             computer: "alice@vps.example.org".into(),
             identity: Some("/home/alice/.ssh/id_ed25519".into()),
             port: Some(2222),
+            configured_port: None,
             remote_command: Some("rdehost serve-stdio".into()),
             profile: Profile::HugeLatency,
             fullscreen: false,
@@ -429,20 +502,23 @@ mod tests {
             glass: true,
         };
         remember(&path, &first).unwrap();
-        assert_eq!(load(&path), vec![first.clone()]);
+        assert_eq!(read_recent(), vec![first.clone()]);
         let alternate = Connection {
             port: Some(2200),
             ..first.clone()
         };
         remember(&path, &alternate).unwrap();
-        assert_eq!(load(&path), vec![alternate.clone(), first.clone()]);
+        assert_eq!(read_recent(), vec![alternate.clone(), first.clone()]);
         let second = Connection {
             computer: "bear@localhost".into(),
             ..Connection::default()
         };
         remember(&path, &second).unwrap();
         remember(&path, &first).unwrap();
-        assert_eq!(load(&path), vec![first.clone(), second.clone(), alternate]);
+        assert_eq!(
+            read_recent(),
+            vec![first.clone(), second.clone(), alternate]
+        );
         for i in 0..12 {
             remember(
                 &path,
@@ -453,8 +529,20 @@ mod tests {
             )
             .unwrap();
         }
-        let recent = load(&path);
+        let recent = read_recent();
         assert_eq!((recent.len(), recent[0].computer.as_str()), (10, "h11"));
+        let settings = load(&path);
+        assert_eq!(settings.profiles.len(), 2);
+        assert_eq!(settings.profiles[&first.server_key()], Profile::HugeLatency);
+        remember(
+            &path,
+            &Connection {
+                profile: Profile::Medium,
+                ..first.clone()
+            },
+        )
+        .unwrap();
+        assert!(!load(&path).profiles.contains_key(&first.server_key()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -465,18 +553,18 @@ mod tests {
         // Bad entries are skipped and bad fields keep their defaults.
         fs::write(
             &path,
-            r#"{"recent":[{"computer":""},{"computer":"a","port":0,"profile":"fast","keys":"x"},7]}"#,
+            r#"{"profiles":{"a:22":"fast"},"recent":[{"computer":""},{"computer":"a","port":0,"keys":"x"},7]}"#,
         )
         .unwrap();
         assert_eq!(
-            load(&path),
+            read_recent(),
             vec![Connection {
                 computer: "a".into(),
                 ..Connection::default()
             }]
         );
         fs::write(&path, "not json").unwrap();
-        assert!(load(&path).is_empty());
+        assert!(read_recent().is_empty());
         fs::remove_dir_all(&directory).unwrap();
     }
 

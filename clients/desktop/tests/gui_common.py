@@ -120,6 +120,42 @@ def cancel_save_as(client, press, screenshot):
     return dict(cancelled=True)
 
 
+def experience_profiles(start, press, choose_high, history):
+    """The fake peer checks the actual HELLO profile, SSH port and default command."""
+    import json
+    for address, expected in [('alice@profile-test:2222', 'high'),
+                              ('bob@profile-test', 'medium'),
+                              ('bob@profile-test:2222', 'high')]:
+        client = start()
+        try:
+            dialog = find_window('^RMDE Connection$')
+            press(dialog, 'alt+m', 'ctrl+a', 'BackSpace')
+            if address.startswith('alice@'):
+                before = history.read_bytes() if history.exists() else None
+                choose_high(dialog)
+                press(dialog, 'alt+o', 'alt+m')
+                xdotool('type', '--delay', 12, 'cancelled-host')
+                press(dialog, 'alt+c')
+                press(find_window('^RMDE$'), 'Escape')
+                assert (history.read_bytes() if history.exists() else None) == before
+                press(dialog, 'alt+m', 'ctrl+a')
+            xdotool('type', '--delay', 12, address)
+            press(dialog, 'alt+c')
+            find_window('^' + address.split(':')[0] + ' - RMDE$')
+            client.connect().request('wait', media_frames=16)
+            settings = json.loads(history.read_text())
+            saved = settings['recent'][0]
+            assert saved['computer'] == address.split(':')[0]
+            assert saved['port'] == (2222 if ':' in address else None)
+            server = 'profile-test:' + str(saved['port'] or 22)
+            assert settings['profiles'].get(server, 'medium') == expected, settings
+            assert 'profile' not in saved and all('@' not in k for k in settings['profiles'])
+            assert saved['remote_command'] == '~/.rmde/rmde-server serve-stdio'
+        finally:
+            client.close()
+    return dict(before_address=True, cancelled=True, separate_ports=True, shared_users=True)
+
+
 def login_config(directory):
     """Avoid the real user's SSH configuration in login window tests."""
     config = directory / 'ssh-config'

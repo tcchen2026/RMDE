@@ -375,7 +375,7 @@ preselect a destination. Selecting a saved entry restores its options.
 - For hints, read `~/.ssh/config` and `/etc/ssh/ssh_config` on Unix or
   `%USERPROFILE%\.ssh\config` and `%ProgramData%\ssh\ssh_config` on Windows.
   An explicit `-F` replaces both paths. The reader handles `Host` patterns,
-  exclusions, `User`, `Include` and `Match all`. It skips dynamic `Match`
+  exclusions, `User`, `Port`, `Include` and `Match all`. It skips dynamic `Match`
   blocks, so those accounts may still get a user name prompt. Opening the
   list runs no commands. SSH evaluates the original configuration on login.
 - Successful GUI connections, including ones started from the command
@@ -383,6 +383,21 @@ preselect a destination. Selecting a saved entry restores its options.
   (default `~/.config`) or `%APPDATA%`. Keep ten entries in most recent
   order, keyed by destination and port. Write atomically with private
   permissions. Store settings and identity file paths only, never secrets.
+- The network profile uses the host or SSH alias and effective port.
+  Ignore the SSH user, fold host case and normalize numeric IP addresses.
+  Prefer an explicit port, then the first matching static `Port`, then 22.
+  Keep a port learned from config distinct from an explicit `-p`. A config
+  change can therefore select a different profile without changing SSH
+  arguments. Different aliases remain distinct.
+- `login::Logins` resolves the profile on text edits and list selection.
+  A profile chosen before an address is pending in that dialog until
+  connection. After WELCOME, atomically save the login and the server's
+  profile in the same file. The `profiles` map holds non-default choices
+  by address and port, so a profile survives eviction from the recent
+  list. Returning to Medium removes that key. Identities and display
+  options stay with each login. A cancelled or failed login never updates
+  the file. GUI launches with a destination respect `--profile`.
+  Headless calls bypass history.
 
 **Linux and Windows**
 
@@ -397,8 +412,10 @@ preselect a destination. Selecting a saved entry restores its options.
     (default) and *Clipboard and files* (on).
   - **Experience**: Connection speed, the four profiles (default
     Medium). A Reconnection option joins it when stall reconnect exists.
-  - **Advanced** offers Port and Remote command. Clearing the command
-    selects the `rdehost` subsystem, as does `--remote-command ''`.
+  - **Advanced** contains only Remote command. Display the default
+    `~/.rmde/rmde-server serve-stdio` as a placeholder. A blank command
+    selects the bundled installer. The SSH port belongs in Computer.
+    Only the explicit `--subsystem` option selects the SSH subsystem.
 - Connect shows a progress dialog with Cancel. Failure shows a message with
   a Details section holding the ssh stderr tail. A successful attach saves
   the entry to the recent list.
@@ -478,7 +495,7 @@ control request can still renegotiate the live desktop via `resize-v1`.
 The macOS 13+ app shares `rdcore`, connection settings, askpass broker,
 control server and Unix wake socket with the desktop client. It defaults
 to `/usr/bin/ssh`. The AppKit panel uses an editable `NSComboBox` and a
-user name field. **Show Options** reveals the port, identity file, remote
+user name field. **Show Options** reveals the identity file, remote
 command, profile, resolution, DPI, full screen, glass and clipboard settings.
 Cancel is the default when SSH asks to trust an unknown host.
 
@@ -592,6 +609,7 @@ given, and works in headless and windowed mode.
 ```text
 rdeclient [options] [destination]
   -p PORT  -i IDENTITY  -F SSH_CONFIG  --remote-command CMD  --ssh-program PATH
+  --subsystem              use an explicitly configured rdehost SSH subsystem
   --profile low|medium|high|huge-latency   (default medium)
   --speed auto|128K|1M|... a lower ceiling than the profile's (default auto)
   --fullscreen | --window   --resolution auto|WxH   --scale auto|PERCENT
