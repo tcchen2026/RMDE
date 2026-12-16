@@ -7,7 +7,7 @@ all three clients together after the macOS job succeeds.
 
 | Job | Runner | Output |
 | --- | --- | --- |
-| Linux | Ubuntu x86-64 | `rmde-client_amd64.deb` and the shared Linux build inputs |
+| Linux | Ubuntu x86-64 | `rmde-client-linux-x86_64.AppImage` and the shared Linux build inputs |
 | Windows | Ubuntu x86-64 with MinGW | `rmde-client-windows-x64.zip` |
 | macOS | Apple silicon with Xcode | `rmde-client-macos-universal.dmg` for Intel and Apple silicon |
 | Publish | Ubuntu x86-64 | GitHub prerelease or release, only when selected |
@@ -19,8 +19,27 @@ write access. The update button opens the [latest stable release](https://github
 ## Shared Linux build inputs
 
 On Linux, follow [First build](development.md#first-build) and run
-`make deb client-test kit-test`. To build Windows locally on Linux,
-install `gcc-mingw-w64-x86-64` and the Rust `x86_64-pc-windows-gnu` target.
+the following commands with `curl`, `squashfs-tools`, `openssh-client`,
+`xvfb`, `xauth` and `xdotool` installed.
+
+```sh
+make appimage client-test kit-test
+python3 -B clients/desktop/tests/check_package.py linux
+xvfb-run -a python3 -B clients/desktop/tests/appimage_smoke.py
+```
+
+The AppImage carries the client, the shared payload, the desktop entry,
+the icon and the [runtime notices](../clients/desktop/app/linux/appimage-runtime.txt).
+The build verifies the pinned upstream runtime before use. The Linux job
+launches the image without FUSE and passes its digest to the publish job.
+The publisher checks the downloaded bytes before creating a draft.
+
+Only the AppImage goes into Linux releases. For local APT installation,
+`make deb` uses the same executable. Verify it with
+`python3 -B clients/desktop/tests/check_package.py deb`.
+Running `make appimage deb` builds that executable once.
+
+To build Windows locally on Linux, install `gcc-mingw-w64-x86-64` and the Rust `x86_64-pc-windows-gnu` target.
 For a Mac, install Xcode and the `aarch64-apple-darwin` and
 `x86_64-apple-darwin` Rust targets.
 
@@ -75,8 +94,9 @@ For notarization and tickets see [Apple's workflow](https://developer.apple.com/
 
 1. Run the [test matrix](development.md#tests) on the intended commit.
    The hosted workflow does not have the dedicated SSH test accounts.
-2. Install the Debian package on a clean machine and launch the Windows
-   ZIP with the system OpenSSH Client. Check initial server installation
+2. Open the AppImage on a clean Linux desktop. Check normal FUSE startup,
+   `--appimage-extract-and-run` and the hints for missing libraries and SSH.
+   Launch the Windows ZIP with the system OpenSSH Client. Check initial server installation
    and the missing-SSH dialog on Windows. Exercise Experience with a
    blank address and two users on the same port. Check a different port
    and a blank Remote command.

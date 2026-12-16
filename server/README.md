@@ -9,7 +9,7 @@ user's apps and sends their windows to `rdeclient` over SSH. Its design is
 | --- | --- |
 | `rdehost/` | The host crate and its tests |
 | `docs/` | Host design, window protocol, base transport and codec v2 draft |
-| `deploy/` | Client payload, Debian package and release scripts, optional SSH and service examples |
+| `deploy/` | Client payload, AppImage, optional Debian package and release scripts, optional SSH and service examples |
 | `examples/` | GTK and Wayland test apps, including the storm window |
 | `theme/` | The RMDE GTK theme |
 | `tests/` | App list for probes, and the Python reference decoder (tests only) |

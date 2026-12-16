@@ -18,7 +18,9 @@ concurrency:
 
 jobs:
   linux:
-    name: Linux amd64 and shared server
+    name: Linux x86-64 AppImage and shared server
+    outputs:
+      appimage_sha256: ${{ steps.appimage.outputs.sha256 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -30,13 +32,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang llvm lld ninja-build bison pkg-config python3-venv \
-            libfreetype6 libgtk-4-dev libwayland-dev libxkbcommon-dev xkb-data
+            libfreetype6 libgtk-4-dev libwayland-dev libxkbcommon-dev xkb-data \
+            curl squashfs-tools openssh-client xvfb xauth xdotool
           rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
           rustup default stable
-      - name: Build, test and verify the Debian package
+      - name: Build, test and launch the AppImage
+        id: appimage
         run: |
-          make deb client-test kit-test
+          make appimage client-test kit-test
           python3 -B clients/desktop/tests/check_package.py linux
+          xvfb-run -a python3 -B clients/desktop/tests/appimage_smoke.py
+          digest=$(sha256sum build/linux/rmde-client-linux-x86_64.AppImage)
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
           name: linux-inputs
@@ -47,7 +54,7 @@ jobs:
           retention-days: 7
       - uses: actions/upload-artifact@v7
         with:
-          path: build/deb/rmde-client_amd64.deb
+          path: build/linux/rmde-client-linux-x86_64.AppImage
           archive: false
           if-no-files-found: error
 
@@ -117,7 +124,7 @@ jobs:
 
   publish:
     name: Publish all three clients
-    needs: macos
+    needs: [linux, macos]
     if: inputs.mode == 'prerelease' || inputs.mode == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -137,5 +144,6 @@ jobs:
       - name: Verify release files and publish from a draft
         env:
           GH_TOKEN: ${{ github.token }}
+          APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
           MODE: ${{ inputs.mode }}
         run: bash server/deploy/publish.sh

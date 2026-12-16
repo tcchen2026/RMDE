@@ -1,10 +1,10 @@
 # RMDE guide
 
-[Connect](#connect-to-a-linux-machine) · [Sign in](#desktop-sign-in) · [Windows](#windows-client) · [macOS](#macos-client-experimental) · [Build](#build-from-source) · [Performance targets](#goal)
+[Connect](#connect-to-a-linux-machine) · [Sign in](#desktop-sign-in) · [Linux](#linux-client-x86-64) · [Windows](#windows-client) · [macOS](#macos-client-experimental) · [Build](#build-from-source) · [Performance targets](#goal)
 
 ## Connect to a Linux machine
 
-Install the client on your desktop. All three desktop clients include the
+Download the client for your desktop. All three desktop clients include the
 same static Linux x86-64 server. Connect with an ordinary SSH account that
 can run shell commands and execute files in its home directory.
 
@@ -34,26 +34,40 @@ dependencies on the remote machine. X11 applications need Xwayland.
 Some applications use a session D-Bus. On Debian or Ubuntu, the optional
 packages are `xwayland`, `dbus` and `xkb-data` for additional keymaps.
 
-## Debian and Ubuntu client (amd64)
+## Linux client (x86-64)
 
-On the Linux desktop, install the client and connect with an ordinary SSH
-account. You can also open **RMDE** in the applications menu.
+Download the [Linux AppImage](https://github.com/tcchen2026/RMDE/releases/latest/download/rmde-client-linux-x86_64.AppImage).
+Allow execution in the file's properties and open it. From a terminal
+in the download directory, run
 
 ```sh
-sudo apt install ./rmde-client_amd64.deb
-rmde-client alice@example.org
+chmod +x rmde-client-linux-x86_64.AppImage
+./rmde-client-linux-x86_64.AppImage
 ```
+
+You can pass an SSH destination such as `alice@example.org:2222`.
+If FUSE is unavailable, run
+`./rmde-client-linux-x86_64.AppImage --appimage-extract-and-run`.
+This extracts the app temporarily. Neither method installs RMDE system-wide.
+
+The AppImage uses your system's GTK 4, OpenSSH client and XKB keyboard
+data. On Debian or Ubuntu, install missing dependencies with
+`sudo apt install libgtk-4-1 openssh-client xkb-data`. The launcher
+shows a hint when required libraries or SSH are missing. It never runs
+the installation command. If you opened the file from a file manager and
+saw no message, run it in a terminal to see the diagnostic.
 
 | System | Server | Client with distribution libraries |
 | --- | --- | --- |
-| Debian 11, Ubuntu 20.04 and 20.10 | Yes | GTK 4 unavailable |
+| Debian 11, Ubuntu 20.04 and 20.10 | Yes | Older glibc and no GTK 4 in the distribution |
 | Debian 12, 13 and 14 (Forky testing) | Yes | Yes |
 | Ubuntu 21.04 through 26.10 | Yes | Yes |
 
 These are container checks on one Linux kernel. Archived releases were
 tested with archived packages. Choose a maintained release for a VPS.
 The same client binary links the system GTK 4 (4.0 or later) and glibc
-(2.33 or later). `rmde-client --help` prints the loaded GTK version.
+(2.33 or later). `./rmde-client-linux-x86_64.AppImage --help` prints the
+loaded GTK version.
 Before GTK 4.18, set `XKB_DEFAULT_LAYOUT` and optionally
 `XKB_DEFAULT_VARIANT` when the default US layout does not match.
 
@@ -320,7 +334,8 @@ Python 3, GTK 3 and `xvfb-run`. Run these commands from the repository root.
 
 ```sh
 make build
-make deb        # build/deb/rmde-client_amd64.deb
+make appimage   # build/linux/rmde-client-linux-x86_64.AppImage
+make deb        # optional local package in build/deb/
 make test
 make start      # start or reuse this user's desktop
 make view       # open it in an rdeclient window on this machine
@@ -331,8 +346,13 @@ make stop       # Log off and end the desktop and its apps
 The build tree uses the internal names `rdehost` and `rdeclient`.
 Desktop builds prepare the embedded Linux server with `make client-payload`,
 using Clang, LLVM, LLD, Ninja and gzip on Linux. Run this target before
-invoking Cargo directly. `make deb` also needs `dpkg-deb`, APT and Git.
-It downloads a pinned glibc package for linking only.
+invoking Cargo directly. The two Linux packages use one executable built
+with `dpkg-deb`, APT, Git and a pinned glibc package for linking.
+The AppImage also needs `curl` and `squashfs-tools`.
+
+For a local Debian or Ubuntu installation with a menu entry, run
+`make deb` and then `sudo apt install ./build/deb/rmde-client_amd64.deb`.
+The Linux download on GitHub is the AppImage.
 
 For a manual installation, put `rdehost` on the remote machine, for example
 in `/usr/local/bin`. `make host-static` builds static binaries for x86_64 and
@@ -467,3 +487,4 @@ and outstanding validation.
 RMDE's original code is licensed under [Apache 2.0](../LICENSE).
 Preserve the [server notices](../server/NOTICE), [Smithay and XKB notices](../server/rdehost/THIRD_PARTY_NOTICES)
 and [Apple third-party notices](../clients/apple/THIRD_PARTY_NOTICES.md).
+The Linux AppImage includes the [runtime and library notices](../clients/desktop/app/linux/appimage-runtime.txt).

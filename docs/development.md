@@ -45,14 +45,17 @@ Different Python Unicode databases can change the width ranges. See
 
 `make build` creates the native test host, the Linux client with its
 static server payload, and the C test tools. It starts no desktop.
-`make deb` creates the installable client. For the Windows and universal
-Mac packages, see [Release](release.md).
+For the Linux release install `curl` and `squashfs-tools` and run
+`make appimage`. The optional `make deb` builds a local package from
+the same executable. For packaging and release checks on all three
+platforms, see [Release](release.md).
 
 ## Code map
 
 | Change | Start here |
 | --- | --- |
 | SSH login, first installation, upgrade | `clients/desktop/app/src/{login,connections,secrets}.rs`, `clients/desktop/core/src/{transport,install}.rs` and `install.sh` |
+| AppImage and local Debian package | `server/deploy/build-linux.sh` links the common client. `build-appimage.sh` and `build-deb.sh` package it. The launcher is `clients/desktop/app/linux/AppRun`. |
 | Experience, history and SSH config | `clients/desktop/app/src/login.rs` resolves addresses, users and ports. `connections.rs` saves successful logins. Each native `connection_dialog.rs` binds those rules. |
 | Session lifetime, viewer validation, logoff | `server/rdehost/src/{lifecycle,daemon}.rs`, `clients/desktop/core/src/session.rs` |
 | Wayland, X11, input, clipboard | `server/rdehost/src/compositor.rs`, `compositor/x11.rs`, `clients/desktop/core/src/clipboard.rs` |
@@ -76,6 +79,7 @@ used by the tests.
 | --- | --- |
 | `make client-test kit-test` | Local core, fake SSH, control API, protocol, rendering and built-in app tests. No remote desktop. |
 | `make reference-test netsim-test` | Local reference decoder, composition and network simulator checks. |
+| `xvfb-run -a python3 -B clients/desktop/tests/appimage_smoke.py` | Run after `make appimage`. Uses Xvfb, xauth and xdotool to check startup, askpass and missing SSH without FUSE. |
 | `make client-wine-test windows-gui-test` | MinGW, Wine, Xvfb, X utilities and ImageMagick. Runs the Windows client on a private Wine desktop. |
 | `make client-ime-test` | Real Fcitx5 Pinyin and IBus Hangul with the GTK input modules, a private Xvfb and D-Bus session, and fake SSH. |
 | `make client-macos-check` | Both Apple Rust targets. Type checking only. |

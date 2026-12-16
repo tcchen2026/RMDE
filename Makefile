@@ -2,19 +2,21 @@
 PYTHON ?= /usr/bin/python3
 RDEHOST := $(CURDIR)/server/rdehost/target/release/rdehost
 RDECLIENT := $(CURDIR)/clients/desktop/target/release/rdeclient
+LINUX_CLIENT := clients/desktop/target/x86_64-unknown-linux-gnu/release/rdeclient
 FONTS_VENV := $(CURDIR)/tmp/fonts-build/venv
 STRIKE := $(CURDIR)/build/fonts/vibeoffice-mono-14.rdf
 export RMDE_BUILD := $(shell git log -1 --format=%ct 2>/dev/null || echo 0)
 export RMDE_REVISION := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo dev)
 
 .DEFAULT_GOAL := help
-.PHONY: client-ime-test deb client-macos client-macos-check client-payload
+.PHONY: client-ime-test appimage deb linux-client client-macos client-macos-check client-payload
 .PHONY: help build fonts doctor test test-tools reference-test check-python start status stop stop-python snapshot view apple-test apple-build apple-check client-build client-test client-windows client-wine-test windows-gui-test kit-test host-build host-static host-static-test host-test e2e gui-test netsim-test experience
 
 help:
 	@printf '%s\n' \
 	  'make build          Build rdehost, rdeclient and test tools' \
-	  'make deb            Build the amd64 client with its bundled server in build/deb' \
+	  'make appimage       Build the x86-64 Linux release in build/linux' \
+	  'make deb            Build an optional local amd64 Debian package in build/deb' \
 	  'make fonts          Build VibeOffice Mono into build/fonts (downloads pinned sources)' \
 	  'make doctor         Show Rust and native library versions' \
 	  'make test           Run host, client and reference tests' \
@@ -60,10 +62,13 @@ client-payload: $(STRIKE)
 	TMPDIR="$(CURDIR)/tmp" sh server/deploy/client-payload.sh
 endif
 
-client-build client-test client-ime-test client-windows client-macos client-macos-check deb: client-payload
+client-build client-test client-ime-test client-windows client-macos client-macos-check linux-client: client-payload
 
-deb:
-	TMPDIR="$(CURDIR)/tmp" sh server/deploy/build-deb.sh
+linux-client:
+	TMPDIR="$(CURDIR)/tmp" sh server/deploy/build-linux.sh "$(LINUX_CLIENT)"
+
+appimage deb: linux-client
+	TMPDIR="$(CURDIR)/tmp" sh server/deploy/build-$@.sh "$(LINUX_CLIENT)"
 
 fonts: $(STRIKE)
 

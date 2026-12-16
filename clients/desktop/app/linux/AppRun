@@ -1,0 +1,68 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Fail visibly when the system loader or OpenSSH cannot start the client.
+set -eu
+app="$(dirname "$(readlink -f "$0")")/usr/bin/rmde-client"
+
+gui=yes
+system_ssh=yes
+for arg do
+    case "$arg" in
+        --headless) gui=no ;;
+        --version|--help|-h) gui=no; system_ssh=no ;;
+        --ssh-program) system_ssh=no ;;
+        --) break ;;
+    esac
+done
+
+fail() {
+    printf '%s\n' "$1" >&2
+    if [ "$gui" = yes ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        if command -v zenity >/dev/null 2>&1; then
+            zenity --error --title=RMDE --no-markup --text="$1" || :
+        elif command -v kdialog >/dev/null 2>&1; then
+            kdialog --title RMDE --error "$1" || :
+        elif command -v xmessage >/dev/null 2>&1; then
+            xmessage -center "$1" || :
+        fi
+    fi
+    exit 1
+}
+
+# Ask the loader about this binary, including transitive dependencies.
+# The version argument also makes the probe harmless on non-glibc loaders.
+libs=$(LC_ALL=C LD_TRACE_LOADED_OBJECTS=1 RDECLIENT_ASKPASS=0 "$app" --version 2>&1) || :
+case "$libs" in
+    *"not found"*|*"No such file"*|*"cannot open shared object"*)
+        libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || :)
+        case "$libc" in
+            "glibc 2."[0-9]|"glibc 2."[12][0-9]|"glibc 2.3"[0-2])
+                fail "RMDE needs glibc 2.33 or later and GTK 4. This system has $libc.
+Use a newer Linux desktop. The SSH server can run on an older system." ;;
+        esac
+        reason="RMDE needs GTK 4 and glibc 2.33 or later."
+        printf '%s\n' "$libs" | grep -F 'not found' >&2 || :
+        ;;
+    *)
+        if [ "$system_ssh" = no ] || [ "${RDECLIENT_ASKPASS:-}" = 1 ] || command -v ssh >/dev/null 2>&1; then
+            exec "$app" "$@"
+        fi
+        reason="RMDE needs the OpenSSH client."
+        ;;
+esac
+
+# Only display a command. Package installation is always a user action.
+if [ -r /etc/os-release ]; then
+    . /etc/os-release
+fi
+case " ${ID:-} ${ID_LIKE:-} " in
+    *" debian "*|*" ubuntu "*) hint="sudo apt install libgtk-4-1 openssh-client xkb-data" ;;
+    *" fedora "*|*" rhel "*) hint="sudo dnf install gtk4 openssh-clients xkeyboard-config" ;;
+    *" arch "*) hint="sudo pacman -S gtk4 openssh xkeyboard-config" ;;
+    *) hint="Use your package manager to install GTK 4, OpenSSH Client and XKB keyboard data." ;;
+esac
+fail "$reason
+
+$hint
+
+Open RMDE again after installation."

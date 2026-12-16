@@ -14,7 +14,7 @@ network port and exposes no new service before SSH sign-in.
 
 | Client | Install |
 | --- | --- |
-| Debian or Ubuntu with GTK 4 (amd64) | `sudo apt install ./rmde-client_amd64.deb` |
+| [Linux x86-64](docs/guide.md#linux-client-x86-64) | Make `rmde-client-linux-x86_64.AppImage` executable and open it. Requires GTK 4 and OpenSSH. |
 | Windows 10 or 11 (x64) | Extract the ZIP and run `rmde-client.exe`. Enable OpenSSH Client in Optional Features if prompted. |
 | macOS 13+ (Apple silicon or Intel) | Open the DMG and drag **RMDE** to **Applications**. |
 
