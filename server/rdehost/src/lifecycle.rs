@@ -318,23 +318,38 @@ pub fn ensure(options: &Options, user: &Identity) -> Result<(Value, bool)> {
     }
     directory(&options.runtime, user.uid, true)?;
     let deadline = Instant::now() + Duration::from_secs(8);
-    let _lock = loop {
-        match lock(&options.runtime, "startup.lock") {
-            Ok(lock) => break lock,
+    let try_lock = |name| -> Result<Option<File>> {
+        match lock(&options.runtime, name) {
+            Ok(guard) => Ok(Some(guard)),
             Err(e)
                 if e.downcast_ref::<rustix::io::Errno>()
-                    == Some(&rustix::io::Errno::WOULDBLOCK)
-                    && Instant::now() < deadline =>
+                    == Some(&rustix::io::Errno::WOULDBLOCK) =>
             {
-                std::thread::sleep(Duration::from_millis(40))
+                if Instant::now() >= deadline {
+                    return Err(format!("desktop startup timed out waiting for {name}").into());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+                Ok(None)
             }
-            Err(e) => return Err(e),
+            Err(e) => Err(e),
         }
     };
-    match query(options, "status") {
-        Ok(v) => return Ok((rust_host(v)?, false)),
-        Err(e) if absent(e.as_ref()) => {}
-        Err(e) => return Err(e),
+    let _startup = loop {
+        if let Some(guard) = try_lock("startup.lock")? {
+            break guard;
+        }
+    };
+    loop {
+        match query(options, "status") {
+            Ok(v) => return Ok((rust_host(v)?, false)),
+            Err(e) if absent(e.as_ref()) => {}
+            Err(e) => return Err(e),
+        }
+        // Log Off unlinks the socket before the compositor finishes dropping.
+        // Probe the owner's lock under startup.lock, then let the child take it.
+        if try_lock("daemon.lock")?.is_some() {
+            break;
+        }
     }
     let log = private_file(&options.runtime.join("daemon.log"), true)?;
     let mut command = Command::new(std::env::current_exe()?);

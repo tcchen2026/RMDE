@@ -453,6 +453,59 @@ fn logout_ends_only_the_selected_desktop_and_never_starts_one() {
 }
 
 #[test]
+fn startup_waits_for_the_previous_daemon_to_release_its_runtime() {
+    let path = support::scratch().join("logout-handoff");
+    fs::create_dir(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = path.join("config.json");
+    fs::write(&config, br#"{"demo":false,"app_argv":["builtin:notepad"]}"#).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // The old daemon has unlinked attach.sock but still owns the compositor.
+    let owner = rdehost::lifecycle::lock(&path, "daemon.lock").unwrap();
+    let mut start = Command::new(host_binary())
+        .args(["start", "--runtime"])
+        .arg(&path)
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !path.join("startup.lock").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    let waiting = path.join("startup.lock").exists()
+        && start.try_wait().unwrap().is_none()
+        && !path.join("daemon.log").exists();
+    drop(owner);
+    let started = start.wait_with_output().unwrap();
+    let logout = Command::new(host_binary())
+        .args(["--logout", "--runtime"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        waiting,
+        "attempted to start while the previous daemon held the lock"
+    );
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert!(
+        logout.status.success(),
+        "{}",
+        String::from_utf8_lossy(&logout.stderr)
+    );
+    assert_eq!(logout.stdout, b"Logged out of RMDE.\n");
+    assert!(!path.join("attach.sock").exists());
+}
+
+#[test]
 fn review_stop_refuses_a_python_host_standin() {
     use std::os::unix::net::UnixListener;
     let path = support::scratch().join("python-host-standin");

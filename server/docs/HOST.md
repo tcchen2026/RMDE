@@ -113,6 +113,13 @@ has: titles in the reply are capped at 256 UTF-8 bytes, as on the taskbar, and
 the reply isn't held to an attachment's 16 KiB control queue. `stop` takes
 effect before the reply is sent.
 
+Startup is serialized by `startup.lock`. The daemon holds `daemon.lock`
+until all compositor resources are gone. Log Off removes `attach.sock`
+before returning from the daemon, so a missing socket alone is not a
+signal to start a new process. Under the startup lock, the bridge checks
+for a live desktop and waits for the previous owner to release the runtime
+before spawning a replacement. The child still takes its own exclusive lock.
+
 - The runtime is `/tmp/rdehost-<uid>/` (mode 0700): `attach.sock`,
   `session.json`, `apps.log`, and `xdg/wayland-0` for apps. Every command
   takes `--runtime DIR` for tests. (The retired Python host used
