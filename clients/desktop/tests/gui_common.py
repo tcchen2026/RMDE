@@ -108,6 +108,18 @@ def keys(window, *names):
         xdotool('key', '--clearmodifiers', name)
 
 
+def cancel_save_as(client, press, screenshot):
+    """The fake peer requests a download immediately after WELCOME."""
+    picker = find_window('^Save from file-prompt')
+    screenshot(picker, 'files-save-as')
+    press(picker, 'Escape')
+    client.connect().request('wait', media_frames=16)
+    done = lambda: [c for c in client.commands() if c['op'] == 'file_done']
+    wait_for(done, 'cancelling Save As did not close the file request')
+    assert done() == [dict(op='file_done', generation=7, id=1)]
+    return dict(cancelled=True)
+
+
 def login_config(directory):
     """Avoid the real user's SSH configuration in login window tests."""
     config = directory / 'ssh-config'

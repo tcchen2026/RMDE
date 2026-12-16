@@ -23,7 +23,7 @@ import time
 import traceback
 
 from control_client import Control
-from gui_common import (capture as window_capture, find_window, login_config, region,
+from gui_common import (cancel_save_as, capture as window_capture, find_window, login_config, region,
                         save_screenshot as window_screenshot, wait_for, xdotool)
 
 # Wine can resize its child drawable between xwd's size query and GetImage.
@@ -492,6 +492,14 @@ def check_install(wine):
     return dict(install=True, update=True, default_cancel=True, takeover=True, disconnect=True)
 
 
+def check_file_dialog(wine):
+    client = Client(wine, '--window', 'file-prompt')
+    try:
+        return cancel_save_as(client, press, shot)
+    finally:
+        client.close()
+
+
 def check_system_ssh(wine):
     """Wine has no Windows OpenSSH feature. Simulate its arrival after the prompt."""
     folder = wine.prefix / 'drive_c/windows/system32/OpenSSH'
@@ -758,7 +766,8 @@ def gui_tests(directory):
         try:
             checks = {}
             for name, check in (('connection', check_dialog), ('progress_error', check_progress_and_error),
-                                ('login', check_login), ('install', check_install), ('glass', check_glass),
+                                ('login', check_login), ('install', check_install), ('files', check_file_dialog),
+                                ('glass', check_glass),
                                 ('system_ssh', check_system_ssh),
                                 ('session', check_session), ('fullscreen_bar', check_fullscreen_bar),
                                 ('fullscreen_dialog', check_fullscreen_dialog), ('takeover', check_takeover)):

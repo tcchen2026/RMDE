@@ -44,7 +44,10 @@ if [[ ! $identity =~ ^[[:xdigit:]]{40}$ ]]; then
     exit 1
 fi
 
+# Keep credentials private and the contents of the mounted volume readable.
+umask 022
 stage="$temp/volume"
+mkdir -m 755 "$stage"
 app="$stage/RMDE.app"
 dmg="$temp/$name.dmg"
 ditto -x -k "$out/$name.zip" "$stage"

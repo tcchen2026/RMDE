@@ -12,6 +12,9 @@ from zipfile import ZipFile
 def check(platform):
     bundle = Path('build/payload')
     server = (bundle / 'rmde-server.gz').read_bytes()
+    raw = gzip.decompress(server)
+    strike = Path('build/fonts/vibeoffice-mono-14.rdf').read_bytes()
+    assert strike.startswith(b'RDF1') and raw.count(strike) == 1, 'font strike differs from the server'
     notice = (bundle / 'NOTICE').read_bytes()
     revision, epoch = (bundle / 'version').read_text().split()
     assert revision == subprocess.check_output(['git', 'rev-parse', '--short=12', 'HEAD'], text=True).strip()
@@ -20,7 +23,7 @@ def check(platform):
 
     if platform == 'linux':
         host = Path('server/rdehost/target/x86_64-unknown-linux-musl/release/rdehost')
-        assert gzip.decompress(server) == host.read_bytes()
+        assert raw == host.read_bytes()
         version = subprocess.check_output([host, '--version'])
         assert stamp in version
         with tempfile.TemporaryDirectory(dir='tmp') as temp:
@@ -40,9 +43,11 @@ def check(platform):
             assert archive.testzip() is None
             assert archive.read('RMDE.app/Contents/Resources/NOTICE') == notice
             code = archive.read('RMDE.app/Contents/MacOS/rmde-client')
-    assert code.count(server) == (2 if platform == 'macos' else 1), 'wrong bundled server'
+    copies = 2 if platform == 'macos' else 1
+    assert code.count(server) == copies, 'wrong bundled server'
+    assert code.count(strike) == copies, 'wrong client font strike'
     assert revision.encode() in code, 'wrong client revision'
-    print(f'{platform} package includes the Linux server and notices for {revision}')
+    print(f'{platform} package verified for {revision} including the server, font and notices')
 
 
 if __name__ == '__main__':

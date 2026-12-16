@@ -34,7 +34,7 @@ from pathlib import Path
 
 from control_client import Control
 from e2e_ssh import ROOT, stop_process
-from gui_common import login_config
+from gui_common import cancel_save_as, login_config
 from gui_xvfb import (CLIENT, FAKE, GOLDEN_RGB, capture, find_window, geometry, keys, region,
                       screenshot, wait_for, xdotool)
 
@@ -208,6 +208,20 @@ def check_login(directory):
     finally:
         client.close()
     return dict(username=True, inline_port=2222, alias='home-lab')
+
+
+def check_file_dialog(directory):
+    # Keep the native chooser on this Xvfb display and out of the user's portal.
+    home = directory / 'file-dialog'
+    home.mkdir(mode=0o700)
+    env = environment(home, HOME=str(home), XDG_RUNTIME_DIR=str(home),
+                      DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(home / 'no-bus'),
+                      GSETTINGS_BACKEND='memory', GIO_USE_VFS='local')
+    client = Client(home, '--window', 'file-prompt', env=env)
+    try:
+        return cancel_save_as(client, press, screenshot)
+    finally:
+        client.close()
 
 
 def check_glass(directory):
@@ -490,7 +504,8 @@ def main():
     passed = False
     try:
         for name, check in (('dialog', check_dialog), ('progress_error', check_progress_and_error), ('login', check_login),
-                            ('install', check_install), ('glass', check_glass), ('fullscreen', check_fullscreen),
+                            ('install', check_install), ('files', check_file_dialog), ('glass', check_glass),
+                            ('fullscreen', check_fullscreen),
                             ('hidpi', check_hidpi), ('bbr', check_bbr)):
             results.append(dict(name=name, **check(directory)))
             print('PASS', name, flush=True)

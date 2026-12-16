@@ -38,8 +38,14 @@ make RMDE_PREBUILT=1 client-macos
 The prebuilt path checks the commit, build timestamp and decompressed
 server checksum. Run `python3 -B clients/desktop/tests/check_package.py`
 with `linux`, `windows` or `macos` as its argument to verify the bundled
-bytes, notices and revision. The development Mac ZIP is ad hoc signed.
-Only the release job produces the distribution DMG.
+server, font strike, notices and revision. The development Mac ZIP is ad
+hoc signed. Only the release job produces the distribution DMG.
+
+The strike contains Unicode width ranges as well as glyph pixels. Python
+versions can generate different ranges from identical font sources.
+Reuse the Linux job's strike for every platform. When testing a package
+against `rdcore-fake-ssh`, build the fixture from the same checkout and
+strike. A mismatched HELLO font can fail before the first frame.
 
 ## Apple credentials
 

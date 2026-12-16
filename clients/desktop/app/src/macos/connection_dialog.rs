@@ -164,7 +164,7 @@ impl Fields {
             panel.addSubview(&self.fit);
             self.clipboard.setFrameSize(NSSize::new(194.0, 24.0));
             panel.addSubview(&self.clipboard);
-            self.glass.setFrameSize(NSSize::new(232.0, 24.0));
+            self.glass.setFrameSize(NSSize::new(196.0, 24.0));
             panel.addSubview(&self.glass);
         }
         panel

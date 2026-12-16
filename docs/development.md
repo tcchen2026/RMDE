@@ -23,7 +23,10 @@ The Wayland fixtures need the cursor-shape protocol XML. On distributions
 without it, use a newer build machine. Building a client with
 `make client-build` does not require those fixtures. The first build
 downloads pinned font sources, musl, libxkbcommon and Meson. Keep the
-generated font strike in `build/fonts/`. Both binaries embed it.
+generated font strike in `build/fonts/`. Both binaries and the fake SSH
+fixture must use the same strike.
+Different Python Unicode databases can change the width ranges. See
+[shared Linux build inputs](release.md#shared-linux-build-inputs).
 
 `make build` creates the native test host, the Linux client with its
 static server payload, and the C test tools. It starts no desktop.
@@ -57,6 +60,7 @@ used by the tests.
 | `make client-test kit-test` | Local core, fake SSH, control API, protocol, rendering and built-in app tests. No remote desktop. |
 | `make reference-test netsim-test` | Local reference decoder, composition and network simulator checks. |
 | `make client-wine-test windows-gui-test` | MinGW, Wine, Xvfb, X utilities and ImageMagick. Runs the Windows client on a private Wine desktop. |
+| `make client-ime-test` | Real Fcitx5 Pinyin and IBus Hangul with the GTK input modules, a private Xvfb and D-Bus session, and fake SSH. |
 | `make client-macos-check` | Both Apple Rust targets. Type checking only. |
 | `make test` | Full host, client, kit and reference suites. Requires the test account below. |
 | `make gui-test`, `make e2e` | Live SSH acceptance on the test account. May start, take over and stop that account's desktop. |
@@ -73,6 +77,10 @@ TMPDIR="$PWD/tmp" cargo test --manifest-path server/rdapps/Cargo.toml \
 `usr/bin/htop`, `usr/bin/mc` and `usr/share/mc`. The X11 menu fixture
 marked ignored runs as a child of its host integration tests.
 
+The GTK and Win32 GUI suites also use a fake peer that sends a download
+request immediately on connection. Both check the native Save As window
+and verify that cancellation returns only the request ID and generation.
+
 The Linux integration harness is for a dedicated test machine. Its default
 is `bear@localhost` (UID 1001). The alternate is `bear2@localhost` (UID
 1002), selected with `RDEHOST_E2E_DEST`. The allowlist is
@@ -85,8 +93,9 @@ identity path if it differs from `~/.ssh/id_ed25519`. The test account
 needs read and execute access to the checkout and access to CPUs 4–7. The harness supplies private runtime directories and homes for
 host tests. Live GUI tests use the test account's desktop and temporarily
 replace its test configuration. They require Xvfb, xauth, xdotool,
-x11-apps, x11-utils, ImageMagick, Xwayland and D-Bus. Use a disposable
-account with no personal sessions. The static ARM checks additionally
+x11-apps, x11-utils, xfwm4, ImageMagick, Xwayland, D-Bus, xterm,
+xfce4-terminal, GSettings and `notify-send` from `libnotify-bin`. Use a
+disposable account with no personal sessions. The static ARM checks additionally
 require qemu-user.
 
 Reserve one account per run, across all worktrees. Use the same absolute
@@ -122,6 +131,16 @@ python3 -B server/rdehost/tests/bear_tests.py cargo \
 They operate on the current user's desktop. `make experience` is an
 hours-long benchmark that also requires the test account lock. Reserve it
 for changes to bandwidth or latency.
+
+## Validation scope
+
+The December 2026 release preparation covered Linux over real SSH,
+including GTK applications on Wayland and X11. Package checks included
+Ubuntu 21.04 with GTK 4.0.3 and Debian Forky with GTK 4.24.1 in Podman.
+The Windows tests ran under Wine. The file transfer smoke test used a
+test bridge to Linux OpenSSH. The Mac bundle was cross-linked and checked
+for both architectures. Native Windows OpenSSH, Mac interaction and the
+Apple signing service still need the [release checks](release.md#before-publication).
 
 ## Behavioral checks
 
