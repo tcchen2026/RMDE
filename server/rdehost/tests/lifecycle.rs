@@ -2856,8 +2856,7 @@ fn fifty_resizes_with_a_maximized_terminal_keep_host_memory_flat() {
     )
     .unwrap();
     eprintln!("resize RSS: {samples:?}");
-    // glibc's adaptive mmap threshold keeps freed 4K buffers in its heap from
-    // the second cycle on, so lows count from there; musl returns them.
+    // The first downsize must release the large surface just like later ones.
     let phase = |width| -> Vec<u64> {
         samples
             .iter()
@@ -2872,7 +2871,7 @@ fn fifty_resizes_with_a_maximized_terminal_keep_host_memory_flat() {
         "{samples:?}"
     );
     assert!(
-        lows[2..].iter().all(|&rss| rss <= lows[1] + limit),
+        lows[1..].iter().all(|&rss| rss <= lows[0] + limit),
         "{samples:?}"
     );
 }

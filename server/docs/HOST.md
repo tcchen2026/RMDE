@@ -498,7 +498,12 @@ listener for 100 ms instead of spinning, and logs it at most once a second.
 Every app runs as the user, so this guards against bugs and the OOM killer
 on small hosts, not against attacks.
 
-- Captured pixels (1 B per pixel opaque, 2 with alpha, plus the flattened
+- Native glibc daemon builds set a 2 MiB
+  [mmap threshold](https://sourceware.org/glibc/manual/latest/html_node/Memory-Allocation-Tunables.html)
+  before starting threads. Large surface allocations can then be returned
+  on resize instead of accumulating in the heap. This costs extra mappings
+  when large buffers change size. The bundled musl server is unaffected.
+- Captured pixels (2 bytes per opaque pixel, 3 with alpha, plus the flattened
   copy of a multi-surface window) stay within a quarter of RAM, at least
   64 MiB: 128 MiB on a 512 MB host.
 - A commit that would pass the budget isn't captured. A new window stays

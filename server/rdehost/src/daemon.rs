@@ -218,6 +218,12 @@ struct Host {
 pub fn run(options: Options, user: Identity) -> Result<()> {
     lifecycle::directory(&options.runtime, user.uid, true)?;
     let _lock = lifecycle::lock(&options.runtime, "daemon.lock")?;
+    // Keep large surface allocations out of glibc's growing heap during
+    // resize. Configure the daemon once, before any threads are running.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 2 * 1024 * 1024);
+    }
     // Apps lower only their own soft limit before exec.
     unsafe {
         let mut limit = std::mem::zeroed::<libc::rlimit>();
