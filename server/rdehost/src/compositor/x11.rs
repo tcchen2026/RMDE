@@ -5,7 +5,7 @@ use smithay::{
     utils::{IsAlive, Rectangle},
     wayland::xwayland_shell::XWaylandShellHandler,
     xwayland::{
-        xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId},
+        xwm::{Reorder, ResizeEdge, WmWindowProperty, WmWindowType, XwmId},
         XwmHandler,
     },
 };
@@ -88,7 +88,23 @@ pub enum Selection {
     X11,
 }
 
+/// X11 manages the keyboard grab for these menus. Giving one a new
+/// input focus can make the application dismiss it as soon as it opens.
+pub(super) fn is_menu(window: &X11Surface) -> bool {
+    window.is_override_redirect() && matches!(window.window_type(),
+        Some(WmWindowType::Menu | WmWindowType::PopupMenu | WmWindowType::DropdownMenu))
+}
+
 impl Compositor {
+    pub(super) fn x11_menu(&self, owner: u64) -> Option<u64> {
+        let Role::X11(_) = &self.managed.get(&owner)?.role else { return None };
+        let pid = self.windows.iter().find(|w| w.key == owner)?.pid?;
+        self.windows.iter().rev().find(|w| {
+            w.mapped && !w.minimized && w.parent == Some(owner) && w.pid == Some(pid)
+                && matches!(self.managed.get(&w.key).map(|m| &m.role), Some(Role::X11(x)) if is_menu(x))
+        }).map(|w| w.key)
+    }
+
     pub fn x11_running(&self) -> bool {
         self.xwm.is_some()
     }
@@ -105,13 +121,12 @@ impl Compositor {
         handle: calloop::LoopHandle<'static, Self>,
         socket: UnixStream,
         client: Client,
-    ) -> Result<(), String> {
+    ) -> crate::lifecycle::Result<()> {
         self.x11_client = Some(client.clone());
         self.xwm = Some(
-            X11Wm::start_wm(handle, &self.dh, socket, client.clone()).map_err(|error| {
+            X11Wm::start_wm(handle, &self.dh, socket, client.clone()).inspect_err(|_| {
                 // Smithay may already have registered this client's XWM id.
                 self.close_x11_client(client);
-                error.to_string()
             })?,
         );
         self.x11_disconnected = None;
@@ -131,8 +146,24 @@ impl Compositor {
     pub(super) fn x11_metadata(&mut self, key: u64, window: &X11Surface) {
         let parent = window.is_transient_for().and_then(|id| {
             self.managed.iter().find_map(|(&key, m)| {
-                matches!(&m.role, Role::X11(w) if w.window_id() == id).then_some(key)
+                matches!(&m.role, Role::X11(w) if w.window_id() == id && !w.is_override_redirect()).then_some(key)
             })
+        });
+        // Menus and overlays can name a hidden group leader or no window.
+        // Keep them with their X11 owner even when it covers the taskbar.
+        let parent = parent.or_else(|| {
+            if !window.is_override_redirect() { return None; }
+            let overlay = self.windows.iter().find(|w| w.key == key)?;
+            if overlay.parent.is_some() { return overlay.parent; }
+            let pid = overlay.pid?;
+            self.windows.iter().find(|w| w.focused && w.pid == Some(pid)
+                && matches!(self.managed.get(&w.key).map(|m| &m.role),
+                    Some(Role::X11(x)) if !x.is_override_redirect())).map(|w| w.key)
+        });
+        // WM_TRANSIENT_FOR comes from the client and can form a cycle.
+        let parent = parent.filter(|&p| {
+            self.windows.iter().any(|w| w.key == key && w.parent == Some(p))
+                || !self.family(key).contains(&p)
         });
         if let Some(w) = self.window(key) {
             w.title = window.title();
@@ -147,21 +178,8 @@ impl Compositor {
     }
 
     fn unmap_x11(&mut self, window: &X11Surface) {
-        let Some(key) = self.x11_key(window) else {
-            return;
-        };
-        let focused = self.windows.iter().any(|w| w.key == key && w.focused);
-        if focused || self.grab.as_ref().is_some_and(|g| g.key == key) {
-            self.release_inputs();
-        }
-        if let Some(managed) = self.managed.remove(&key) {
-            self.output.leave(&managed.root);
-        }
-        self.windows.retain(|w| w.key != key);
-        self.snapped.remove(&key);
-        self.decorations.wanted.remove(&key);
-        if focused {
-            self.focus_next();
+        if let Some(key) = self.x11_key(window) {
+            self.remove_managed(key);
         }
     }
 
@@ -169,31 +187,15 @@ impl Compositor {
         let Some(key) = self.x11_key(window) else {
             return;
         };
-        let old = self.windows.iter().find(|w| w.key == key).unwrap().bounds();
-        let area = if fullscreen {
-            self.viewport
-        } else {
-            self.content_area(key, self.work_area())
-        };
-        let m = self.managed.get_mut(&key).unwrap();
-        let rect = if enabled {
-            m.restore.get_or_insert(old);
-            area
-        } else {
-            m.restore.take().unwrap_or(old)
-        };
+        let rect = self.size_rect(key, fullscreen, enabled);
+        // A terminal may round the old maximized size to its text grid
+        // as soon as it sees the state clear. Send the restore size first.
+        self.place(key, rect);
         if fullscreen {
             let _ = window.set_fullscreen(enabled);
         } else {
             let _ = window.set_maximized(enabled);
         }
-        let w = self.window(key).unwrap();
-        if fullscreen {
-            w.fullscreen = enabled;
-        } else {
-            w.maximized = enabled;
-        }
-        self.place(key, rect);
         self.stack_shell();
     }
 

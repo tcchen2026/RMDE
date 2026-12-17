@@ -9,7 +9,7 @@ export RMDE_BUILD := $(shell git log -1 --format=%ct 2>/dev/null || echo 0)
 export RMDE_REVISION := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo dev)
 
 .DEFAULT_GOAL := help
-.PHONY: client-ime-test appimage deb linux-client client-macos client-macos-check client-payload
+.PHONY: client-ime-test appimage deb linux-client client-macos client-macos-check client-payload vp8-test
 .PHONY: help build fonts doctor test test-tools reference-test check-python start status stop stop-python snapshot view apple-test apple-build apple-check client-build client-test client-windows client-wine-test windows-gui-test kit-test host-build host-static host-static-test host-test e2e gui-test netsim-test experience
 
 help:
@@ -20,6 +20,7 @@ help:
 	  'make fonts          Build RMDE Mono into build/fonts (downloads pinned sources)' \
 	  'make doctor         Show Rust and native library versions' \
 	  'make test           Run host, client and reference tests' \
+	  'make vp8-test       Compare reassembled VP8 with the FFmpeg decoder' \
 	  'make start          Start or reuse the current UID Rust desktop' \
 	  'make status         Inspect the current UID Rust desktop' \
 	  'make snapshot       Use rdeclient to save build/desktop.png' \
@@ -38,7 +39,7 @@ help:
 	  'make client-ime-test Run real Pinyin and Hangul under private Xvfb/D-Bus (no account)' \
 	  'make host-test      Run host and native Wayland tests' \
 	  'make host-build     Build the Rust host' \
-	  'make host-static    Build the static x86_64 and ARMv6 Rust hosts' \
+	  'make host-static    Build the static x64, ARMv6 and ARM64 hosts' \
 	  'make host-static-test Run static unit tests and the QEMU session' \
 	  'make e2e            Run real SSH acceptance against bear' \
 	  'make netsim-test    Check the local network simulator' \
@@ -49,17 +50,14 @@ help:
 
 build: host-build client-build test-tools
 
-# Cross-platform release jobs reuse the exact Linux payload from this commit.
+# Cross-platform release jobs reuse all three Linux servers from this commit.
 ifeq ($(RMDE_PREBUILT),1)
 client-payload:
-	@test -s "$(STRIKE)" && test -s build/payload/NOTICE
-	@test "$$(cat build/payload/version)" = "$(RMDE_REVISION) $(RMDE_BUILD)"
-	@gzip -t build/payload/rmde-server.gz
-	@test "$$(gzip -dc build/payload/rmde-server.gz | cksum)" = "$$(cat build/payload/cksum)"
+	$(PYTHON) -B clients/desktop/tests/check_package.py payload
 else
-client-payload: $(STRIKE)
-	server/rdehost/build-static.sh amd64
+client-payload: host-static
 	TMPDIR="$(CURDIR)/tmp" sh server/deploy/client-payload.sh
+	$(PYTHON) -B clients/desktop/tests/check_package.py payload
 endif
 
 client-build client-test client-ime-test client-windows client-macos client-macos-check linux-client: client-payload
@@ -142,7 +140,7 @@ client-macos client-macos-check: export TMPDIR=$(CURDIR)/tmp
 
 client-macos-check:
 	mkdir -p tmp
-	cargo check --locked --manifest-path clients/desktop/Cargo.toml --workspace --all-targets $(MAC_TARGETS)
+	RMDE_CHECK_ONLY=1 cargo check --locked --manifest-path clients/desktop/Cargo.toml --workspace --all-targets $(MAC_TARGETS)
 
 client-macos:
 	mkdir -p tmp
@@ -166,11 +164,15 @@ client-wine-test: client-windows
 windows-gui-test: client-windows
 	TMPDIR="$(CURDIR)/tmp" xvfb-run -a -s "-screen 0 1920x1200x24" $(PYTHON) -B clients/desktop/tests/gui_wine.py
 
-# The wire format, the drawing library, the UI kit and the built-in apps:
+vp8-test:
+	mkdir -p tmp
+	TMPDIR="$(CURDIR)/tmp" cargo test --manifest-path vp8/Cargo.toml --test codec -- --include-ignored
+
+# The wire format, VP8, the drawing library, the UI kit and the built-in apps:
 # host-test runs only rdehost's own tests.
 kit-test: $(STRIKE)
 	mkdir -p tmp
-	for crate in proto draw server/rdui server/rdapps; do \
+	for crate in proto vp8 draw server/rdui server/rdapps; do \
 		TMPDIR="$(CURDIR)/tmp" cargo test --manifest-path $$crate/Cargo.toml || exit 1; \
 	done
 

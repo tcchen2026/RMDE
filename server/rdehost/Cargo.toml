@@ -8,6 +8,7 @@ license = "Apache-2.0"
 
 [dependencies]
 rdproto = { path = "../../proto" }
+rdvp8 = { path = "../../vp8", default-features = false, features = ["encoder"] }
 rdui = { path = "../rdui" }
 rdapps = { path = "../rdapps" }
 rddraw = { path = "../../draw" }
@@ -22,6 +23,10 @@ lz4_flex = { version = "0.11", default-features = false, features = ["std", "saf
 # Includes the error-reply header fixes missing from 0.19.3.
 rustbus = { git = "https://github.com/KillingSpark/rustbus", rev = "9e52486595408f8a28cdf86c57768e286e924d6e" }
 nix = { version = "0.28", default-features = false, features = ["socket"] }
+
+[dev-dependencies]
+# The delivery tests replay actual packets through the desktop decoder.
+rdvp8 = { path = "../../vp8", default-features = false, features = ["decoder"] }
 
 [build-dependencies]
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode"] }

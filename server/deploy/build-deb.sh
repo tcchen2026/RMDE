@@ -28,7 +28,7 @@ Maintainer: RMDE contributors <packages@rmde.invalid>
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
 Depends: openssh-client, xkb-data, libc6 (>= 2.33), libgcc-s1, libgtk-4-1 (>= 4.0), libglib2.0-0 | libglib2.0-0t64, libgraphene-1.0-0, libpango-1.0-0
 Description: RMDE desktop client for GTK 4
- Includes the Linux amd64 server for per-user installation over SSH.
+ Includes x64, ARMv6 and ARM64 Linux servers for per-user installation over SSH.
 EOF
 dpkg-deb --root-owner-group -Zxz --build "$root" "$work/${name}_amd64.deb"
 mv "$work/${name}_amd64.deb" build/deb/

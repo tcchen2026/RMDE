@@ -571,7 +571,9 @@ impl Host {
                     for (&key, r) in &stream.records {
                         self.compositor.delivered(
                             key,
-                            r.dirty.is_disjoint(&r.visible) && WindowStream::written(r, &c.flow),
+                            stream.probe_motion(r, now)
+                                || r.dirty.is_disjoint(&r.visible) && WindowStream::written(r, &c.flow),
+                            stream.video_interval(key),
                         );
                     }
                 }
@@ -752,6 +754,12 @@ impl Host {
                     }
                 }
                 if let Some(stream) = &c.stream {
+                    if let Some(fd) = stream.video_fd() {
+                        wanted.push((fd, Interest::READ));
+                    }
+                    if let Some(at) = stream.video_deadline().filter(|&at| at > now) {
+                        sooner(at);
+                    }
                     let work = !c.clipboard.is_empty()
                         || stream.has_work(&self.compositor.windows, self.compositor.viewport);
                     if !work || c.flow.has_room() {
@@ -844,7 +852,7 @@ impl Host {
                             self.poller.remove(fd);
                             if let Some((socket, client)) = xwayland.take_wm() {
                                 if let Err(error) = self.compositor.start_x11(self.poller.handle(), socket, client) {
-                                    xwayland.fail(&mut self.apps, &error);
+                                    xwayland.wm_failed(&mut self.apps, error.as_ref());
                                 } else {
                                     xwayland.started();
                                     self.apps.note("Xwayland ready");
@@ -1426,6 +1434,7 @@ impl Host {
                     rdproto::scene::EXTENSION,
                     rdproto::scene::GLASS_EXTENSION,
                     rdproto::files::EXTENSION,
+                    rdproto::video::EXTENSION,
                     wire::CLIPBOARD_EXTENSION,
                     wire::PROFILE_EXTENSION,
                 ]
@@ -1537,6 +1546,9 @@ impl Host {
         stream.pixel_format = profile.pixel_format();
         stream.draw = extensions.contains(&rdproto::draw::EXTENSION);
         stream.shadow = extensions.contains(&rdproto::scene::EXTENSION);
+        if extensions.contains(&rdproto::video::EXTENSION) {
+            stream.enable_video();
+        }
         c.stream = Some(stream);
         c.wheel = extensions.contains(&"wheel-v1");
         c.files = extensions.contains(&rdproto::files::EXTENSION);
@@ -1708,7 +1720,7 @@ impl Host {
                     }
                 }
                 ShellAction::ForceQuit(key) => {
-                    let window = self.compositor.windows.iter().find(|w| w.key == key && self.compositor.shell_toplevel(w));
+                    let window = self.compositor.windows.iter().find(|w| w.key == key && self.compositor.taskbar_window(w));
                     let result = if let Some(window) = window {
                         if window.responding { Err("The window is responding".to_owned()) }
                         else if let Some(pid) = window.pid {
@@ -1746,6 +1758,7 @@ impl Host {
         let c = self.connections.get_mut(&id).unwrap();
         c.flow.refill(now);
         let stream = c.stream.as_mut().unwrap();
+        stream.poll_video(now);
         // Before the damage, so a batch starts only from cells in sync.
         for (&key, b) in &mut self.compositor.builtins {
             if !b.ops.is_empty() || b.unrecorded {
@@ -1758,7 +1771,7 @@ impl Host {
                 stream.pixels_changed(w, rect, tick);
                 // Background output must not set the cadence for a key echo.
                 if w.focused && !self.compositor.storm(key) {
-                    interval = Duration::from_millis(16);
+                    interval = stream.foreground_interval(&c.flow, now);
                 }
             }
         }

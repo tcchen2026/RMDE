@@ -11,12 +11,14 @@ pub struct Target {
     pub identity: Option<PathBuf>,
     pub ssh_config: Option<PathBuf>,
     pub remote_command: Option<String>,
-    /// Only the initial control connection may offer to install this binary.
+    /// Only the initial control connection may offer a matching Linux server.
     pub bundled_server: Option<&'static crate::BundledServer<'static>>,
     pub ssh_program: PathBuf,
     pub max_bps: u32,
     pub profile: crate::Profile,
     pub glass: bool,
+    /// Allow software VP8 for sustained motion in this session.
+    pub vp8: bool,
     /// Share text and allow confirmed Files transfers in interactive sessions.
     pub clipboard: bool,
     /// Explicit approval for one takeover by a headless caller.
@@ -44,6 +46,7 @@ impl Target {
             max_bps: 10_000_000,
             profile: crate::Profile::Medium,
             glass: false,
+            vp8: true,
             clipboard: false,
             takeover: false,
             keyboard: crate::Keyboard::default(),

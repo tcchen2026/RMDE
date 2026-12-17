@@ -6,6 +6,13 @@ fn press(bridge: &mut Bridge, key: u16) {
     bridge.barrier();
 }
 
+fn chord(bridge: &mut Bridge, modifier: u16, key: u16) {
+    bridge.command(json!({"op":"key","key":modifier,"state":1}));
+    press(bridge, key);
+    bridge.command(json!({"op":"key","key":modifier,"state":0}));
+    bridge.barrier();
+}
+
 fn wait(bridge: &mut Bridge, desktop: &Desktop, condition: impl Fn(&Value) -> bool) -> Value {
     let until = Instant::now() + Duration::from_secs(8);
     loop {
@@ -54,6 +61,32 @@ fn menu(bridge: &mut Bridge, desktop: &Desktop, steps: usize) {
 }
 
 #[test]
+fn h6_drag_ending_over_the_taskbar_releases_the_original_client() {
+    let desktop = Desktop::new(None);
+    let mut bridge = cursor_attach(&desktop);
+    let mut app = WaylandApp::new(&desktop, "drag", 1);
+    app.wait_line("ready");
+    let window = rect(&desktop.status(), "drag");
+    let x = window[0].as_i64().unwrap() as i32 + 25;
+    let y = window[1].as_i64().unwrap() as i32 + 25;
+    click(&mut bridge, x, y, true);
+    app.wait_line("button 272 1");
+    let dock = first_window_button();
+    bridge.command(json!({"op":"pointer","kind":"move","x":dock,"y":1070}));
+    click(&mut bridge, dock, 1070, false);
+    let released = desktop.status();
+    assert_eq!(released["input_buttons"], json!([]));
+    assert_eq!(released["input_grab"], false);
+    app.wait_line("button 272 0");
+    // Only a fresh click on the task button may minimize the window.
+    assert_eq!(desktop.app_status()["scene"]["windows"][0]["focused"], true);
+    click(&mut bridge, dock, 1070, true);
+    click(&mut bridge, dock, 1070, false);
+    assert_eq!(desktop.app_status()["scene"]["windows"][0]["minimized"], true);
+    bridge.close();
+}
+
+#[test]
 fn h6_taskbar_minimizes_restores_maximizes_and_closes_an_app() {
     let desktop = Desktop::new(Some(vec!["builtin:notepad".into()]));
     let mut bridge = cursor_attach(&desktop);
@@ -73,6 +106,323 @@ fn h6_taskbar_minimizes_restores_maximizes_and_closes_an_app() {
         .any(|w| w["app_id"] == "builtin:notepad" && w["rect"] == json!([0,0,1920,1080-rdapps::shell::Taskbar::height()])));
     menu(&mut bridge, &desktop, 4); // Close, after Pin to taskbar; separators are skipped.
     wait(&mut bridge, &desktop, |s| !has(s, "builtin:notepad"));
+}
+
+fn with_dialog(backend: &str) -> (Desktop, Bridge, Value, Value) {
+    let desktop = Desktop::new(Some(vec![
+        support::fixture("gtk-churn").to_string_lossy().into_owned(),
+        "dialog".into(), backend.into(),
+    ]));
+    let mut bridge = desktop.bridge();
+    attach_with(&mut bridge, resize_hello(None));
+    let status = wait(&mut bridge, &desktop, |s| s["scene"]["windows"].as_array().unwrap()
+        .iter().any(|w| w["title"] == "Startup wizard" && w["focused"] == true
+            && w["parent"].is_number() && w["rect"][1].as_i64().unwrap()
+                >= i64::from(rdui::widgets::title_height() + rdui::widgets::BORDER)));
+    let windows = status["scene"]["windows"].as_array().unwrap();
+    let dialog = windows.iter().find(|w| w["title"] == "Startup wizard").unwrap();
+    let parent = windows.iter().find(|w| w["id"] == dialog["parent"]).unwrap();
+    assert_eq!(parent["title"], "Main window");
+    assert_eq!(dialog["decoration"], "server-side", "{backend}: {dialog}");
+    (desktop, bridge, parent.clone(), dialog.clone())
+}
+
+fn caption(bridge: &mut Bridge, window: &Value, from_right: i32) {
+    let [left, top, width, _]: [i32; 4] = serde_json::from_value(window["rect"].clone()).unwrap();
+    let x = left + width - (2 * from_right + 1) * rdui::widgets::CAPTION / 2;
+    let y = top - rdui::widgets::title_height() / 2;
+    assert!(x >= 0 && y >= 0, "{window}");
+    click(bridge, x, y, true);
+    click(bridge, x, y, false);
+}
+
+#[test]
+fn h6_close_button_and_alt_f4_target_the_dialog_and_keep_its_parent() {
+    for backend in ["wayland", "x11"] {
+        for keyboard in [false, true] {
+            let (desktop, mut bridge, parent, dialog) = with_dialog(backend);
+            if keyboard {
+                // A press on the exposed parent caption must not strand
+                // keyboard focus behind the confirmation dialog.
+                let [x, y, width, _]: [i32; 4] = serde_json::from_value(parent["rect"].clone()).unwrap();
+                for down in [true, false] {
+                    click(&mut bridge, x + width - 180, y - 15, down);
+                }
+                bridge.barrier();
+                assert!(desktop.app_status()["scene"]["windows"].as_array().unwrap().iter()
+                    .any(|w| w["id"] == dialog["id"] && w["focused"] == true), "{backend}");
+                chord(&mut bridge, 56, 62);
+            } else {
+                caption(&mut bridge, &dialog, 0);
+            }
+            wait(&mut bridge, &desktop, |s| {
+                assert!(!has(s, "shell:popup") && !has(s, "shell:toast"), "{backend}: {s}");
+                let windows = s["scene"]["windows"].as_array().unwrap();
+                windows.iter().all(|w| w["id"] != dialog["id"])
+                    && windows.iter().any(|w| w["id"] == parent["id"] && w["focused"] == true)
+            });
+            bridge.close();
+        }
+    }
+}
+
+#[test]
+fn h6_fullscreen_preserves_maximization_and_a_growing_window_keeps_its_caption() {
+    use rdui::widgets::{title_height, BORDER};
+    for backend in ["wayland", "x11"] {
+        let desktop = Desktop::new(None);
+        let mut bridge = desktop.bridge();
+        attach_with(&mut bridge, resize_hello(Some((1024, 768, 1))));
+        assert!(desktop.command("launch").arg(support::fixture("gtk-churn"))
+            .args(["states", backend]).output().unwrap().status.success());
+        let title = "Window states";
+        let initial = wait(&mut bridge, &desktop, |s| rect(s, title)[2].is_number());
+        let normal = rect(&initial, title);
+        let maximized = |width, height| json!([BORDER, title_height() + BORDER,
+            width - 2 * BORDER, height - rdapps::shell::Taskbar::height() - title_height() - 2 * BORDER]);
+        let next = |bridge: &mut Bridge| {
+            for down in [true, false] { click(bridge, 200, 150, down); }
+        };
+        chord(&mut bridge, 125, 103);
+        wait(&mut bridge, &desktop, |s| rect(s, title) == maximized(1024, 768));
+        next(&mut bridge);
+        wait(&mut bridge, &desktop, |s| rect(s, title) == json!([0, 0, 1024, 768]));
+        bridge.command(json!({"op":"desktop_size","width":960,"height":720,"scale":1}));
+        wait(&mut bridge, &desktop, |s| rect(s, title) == json!([0, 0, 960, 720]));
+        next(&mut bridge);
+        wait(&mut bridge, &desktop, |s| rect(s, title) == maximized(960, 720));
+        chord(&mut bridge, 125, 108);
+        wait(&mut bridge, &desktop, |s| rect(s, title) == normal);
+        // The client can increase its minimum width after accepting a resize.
+        next(&mut bridge);
+        let grown = wait(&mut bridge, &desktop, |s| {
+            let r = rect(s, title);
+            r[2].as_i64().is_some_and(|width| width >= 1100
+                && r[0].as_i64().unwrap() + width == i64::from(960 - BORDER))
+        });
+        let window = grown["scene"]["windows"].as_array().unwrap().iter()
+            .find(|w| w["title"] == title).unwrap();
+        caption(&mut bridge, window, 0);
+        wait(&mut bridge, &desktop, |s| rect(s, title).is_null());
+        bridge.close();
+    }
+}
+
+#[test]
+fn h6_dialog_fits_the_work_area_after_maximize_resize_and_restore() {
+    use rdui::widgets::{title_height, BORDER};
+    for backend in ["wayland", "x11"] {
+        let (desktop, mut bridge, parent, dialog) = with_dialog(backend);
+        let room = |width, height| json!([BORDER, title_height() + BORDER,
+            width - 2 * BORDER, height - rdapps::shell::Taskbar::height() - title_height() - 2 * BORDER]);
+        caption(&mut bridge, &dialog, 1);
+        let large = wait(&mut bridge, &desktop, |s| rect(s, "Startup wizard") == room(1920, 1080));
+        assert_eq!(rect(&large, "Main window"), parent["rect"]);
+        bridge.command(json!({"op":"desktop_size","width":640,"height":480,"scale":1}));
+        let small = wait(&mut bridge, &desktop, |s| rect(s, "Startup wizard") == room(640, 480));
+        let maximized = small["scene"]["windows"].as_array().unwrap().iter()
+            .find(|w| w["id"] == dialog["id"]).unwrap();
+        assert_eq!(maximized["maximized"], true);
+        caption(&mut bridge, maximized, 1);
+        let state = wait(&mut bridge, &desktop, |s| s["scene"]["windows"].as_array().unwrap().iter()
+            .any(|w| w["id"] == dialog["id"] && w["maximized"] == false));
+        assert_eq!(rect(&state, "Startup wizard"), room(640, 480));
+        chord(&mut bridge, 125, 106); // Win+Right
+        wait(&mut bridge, &desktop, |s| rect(s, "Startup wizard")[0] == 320 + BORDER);
+        chord(&mut bridge, 125, 108); // Win+Down restores the fitted size.
+        wait(&mut bridge, &desktop, |s| rect(s, "Startup wizard") == room(640, 480));
+        chord(&mut bridge, 125, 103); // Win+Up, then click the very last pixel.
+        wait(&mut bridge, &desktop, |s| s["scene"]["windows"].as_array().unwrap().iter()
+            .any(|w| w["id"] == dialog["id"] && w["maximized"] == true));
+        for down in [true, false] { click(&mut bridge, 639, 0, down); }
+        wait(&mut bridge, &desktop, |s| rect(s, "Startup wizard").is_null()
+            && !rect(s, "Main window").is_null());
+        bridge.close();
+    }
+}
+
+#[test]
+fn h6_client_drawn_dialog_stays_above_the_taskbar_on_map_and_resize() {
+    for start_small in [false, true] {
+        let desktop = Desktop::new(None);
+        let mut bridge = desktop.bridge();
+        attach_with(&mut bridge, resize_hello(start_small.then_some((640, 480, 1))));
+        assert!(desktop.command("launch").arg(support::fixture("gtk-churn"))
+            .args(["dialog", "wayland", "header"]).output().unwrap().status.success());
+        let state = wait(&mut bridge, &desktop, |s| s["scene"]["windows"].as_array().unwrap()
+            .iter().any(|w| w["title"] == "Startup wizard" && w["focused"] == true));
+        let wizard = state["scene"]["windows"].as_array().unwrap().iter()
+            .find(|w| w["title"] == "Startup wizard").unwrap();
+        assert_eq!(wizard["decoration"], "client-side");
+        if !start_small {
+            assert!(wizard["rect"][3].as_i64().unwrap() > 480);
+            bridge.command(json!({"op":"desktop_size","width":640,"height":480,"scale":1}));
+        }
+        let bottom = 480 - rdapps::shell::Taskbar::height();
+        wait(&mut bridge, &desktop, |s| {
+            let [x, y, w, h]: [i32; 4] = serde_json::from_value(rect(s, "Startup wizard")).unwrap();
+            x >= 0 && y >= 0 && x + w <= 640 && y + h <= bottom
+        });
+        chord(&mut bridge, 56, 62);
+        wait(&mut bridge, &desktop, |s| rect(s, "Startup wizard").is_null()
+            && s["scene"]["windows"].as_array().unwrap().iter()
+                .any(|w| w["title"] == "Main window" && w["focused"] == true));
+        bridge.close();
+    }
+}
+
+#[test]
+fn h6_switching_and_minimizing_keep_the_dialog_above_its_parent() {
+    for backend in ["wayland", "x11"] {
+        let (desktop, mut bridge, parent, dialog) = with_dialog(backend);
+        let check = |hidden: bool| {
+            let status = desktop.app_status();
+            let windows = status["scene"]["windows"].as_array().unwrap();
+            let index = |id: &Value| windows.iter().position(|w| w["id"] == *id).unwrap();
+            let (d, p) = (index(&dialog["id"]), index(&parent["id"]));
+            assert!(d < p, "{backend}: {windows:?}");
+            assert_eq!(windows[d]["focused"], !hidden, "{backend}: {windows:?}");
+            assert_eq!(windows[p]["focused"], false);
+            for w in [&windows[d], &windows[p]] {
+                assert_eq!(w["minimized"], hidden, "{backend}: {w}");
+            }
+        };
+        caption(&mut bridge, &dialog, 2);
+        check(true);
+        for hidden in [false, true, false] {
+            click(&mut bridge, first_window_button(), 1070, true);
+            click(&mut bridge, first_window_button(), 1070, false);
+            check(hidden);
+        }
+        for hidden in [true, false] {
+            chord(&mut bridge, 125, 32); // Win+D
+            check(hidden);
+        }
+        assert!(desktop.command("launch").arg("builtin:notepad").output().unwrap().status.success());
+        wait(&mut bridge, &desktop, |s| has(s, "builtin:notepad"));
+        chord(&mut bridge, 56, 15); // Alt+Tab
+        check(false);
+        chord(&mut bridge, 56, 62); // Alt+F4
+        wait(&mut bridge, &desktop, |s| s["scene"]["windows"].as_array().unwrap().iter()
+            .any(|w| w["id"] == parent["id"] && w["focused"] == true));
+        assert!(has(&desktop.status(), "builtin:notepad"));
+        bridge.close();
+    }
+}
+
+#[test]
+fn h6_nested_dialog_keeps_a_taskbar_entry_when_its_owners_go_away() {
+    let desktop = Desktop::new(None);
+    let mut bridge = cursor_attach(&desktop);
+    let mut app = WaylandApp::new(&desktop, "dialogs", 3);
+    app.wait_line("ready");
+    let status = desktop.app_status();
+    let windows = status["scene"]["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 3);
+    assert_eq!(windows[0]["parent"], windows[1]["id"]);
+    assert_eq!(windows[1]["parent"], windows[2]["id"]);
+    let task = |bridge: &mut Bridge| {
+        click(bridge, first_window_button(), 1070, true);
+        click(bridge, first_window_button(), 1070, false);
+    };
+    app.child.stdin.as_mut().unwrap().write_all(b"m").unwrap();
+    wait_status(&desktop, |s| s["scene"]["windows"].as_array().unwrap().iter()
+        .all(|w| w["minimized"] == true && w["focused"] == false));
+    task(&mut bridge);
+    wait_status(&desktop, |s| s["scene"]["windows"][0]["focused"] == true);
+    app.child.stdin.as_mut().unwrap().write_all(b"u\n").unwrap();
+    app.wait_line("updated");
+    let status = desktop.app_status();
+    assert_eq!(status["scene"]["windows"][0]["id"], windows[0]["id"]);
+    assert_eq!(status["scene"]["windows"][0]["parent"], windows[2]["id"]);
+    app.child.stdin.as_mut().unwrap().write_all(b"c").unwrap();
+    let status = wait_status(&desktop, |s| s["scene"]["window_count"] == 1);
+    assert!(status["scene"]["windows"][0]["parent"].is_null());
+    task(&mut bridge);
+    assert_eq!(desktop.app_status()["scene"]["windows"][0]["minimized"], true);
+    task(&mut bridge);
+    assert_eq!(desktop.app_status()["scene"]["windows"][0]["focused"], true);
+    bridge.close();
+}
+
+#[test]
+fn h6_destroying_the_dialog_role_alone_returns_focus_to_its_owner() {
+    let desktop = Desktop::new(None);
+    let mut app = WaylandApp::new(&desktop, "dialogs", 3);
+    app.wait_line("ready");
+    app.child.stdin.as_mut().unwrap().write_all(b"d\n").unwrap();
+    app.wait_line("updated");
+    let status = desktop.app_status();
+    let windows = status["scene"]["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0]["title"], "window-001");
+    assert_eq!(windows[0]["focused"], true);
+}
+
+#[test]
+fn h6_alt_f4_dismisses_a_grabbed_wayland_menu_before_its_owner() {
+    let desktop = Desktop::new(Some(vec![support::fixture("gtk4-entry").to_string_lossy().into_owned()]));
+    let mut bridge = cursor_attach(&desktop);
+    let status = wait(&mut bridge, &desktop, |s| !rect(s, "GTK4 Entry").is_null());
+    let [x, y, _, h]: [i32; 4] = serde_json::from_value(rect(&status, "GTK4 Entry")).unwrap();
+    let button = |state| json!({"op":"pointer","kind":"button","x":x+100,"y":y+h/2,"button":273,"state":state});
+    bridge.command(button(1));
+    wait(&mut bridge, &desktop, |s| s["input_grab"] == true
+        && s["scene"]["windows"].as_array().unwrap().iter().any(|w| w["parent"].is_number()));
+    bridge.command(button(0));
+    chord(&mut bridge, 56, 62);
+    wait(&mut bridge, &desktop, |s| {
+        assert!(!rect(s, "GTK4 Entry").is_null(), "Alt+F4 closed the menu's owner");
+        s["input_grab"] == false && s["scene"]["windows"].as_array().unwrap().iter()
+            .any(|w| w["title"] == "GTK4 Entry" && w["focused"] == true)
+    });
+    chord(&mut bridge, 56, 62);
+    wait(&mut bridge, &desktop, |s| rect(s, "GTK4 Entry").is_null());
+    bridge.close();
+}
+
+#[test]
+fn h6_alt_f4_preserves_the_owner_when_alt_already_dismissed_its_menu() {
+    let desktop = Desktop::new(None);
+    let mut bridge = cursor_attach(&desktop);
+    let mut app = WaylandApp::new(&desktop, "alt-menu", 1);
+    app.wait_line("ready");
+    let [x, y, _, _]: [i32; 4] = serde_json::from_value(rect(&desktop.status(), "alt-menu")).unwrap();
+    click(&mut bridge, x + 10, y + 10, true);
+    click(&mut bridge, x + 10, y + 10, false);
+    wait_status(&desktop, |s| s["scene"]["window_count"] == 2);
+    bridge.command(json!({"op":"key","key":56,"state":1}));
+    app.wait_line("menu_closed_by_alt");
+    wait_status(&desktop, |s| s["scene"]["window_count"] == 1);
+    press(&mut bridge, 62);
+    bridge.command(json!({"op":"key","key":56,"state":0}));
+    app.wait_line("alt_released");
+    assert!(!app.text().contains("top_close"));
+    chord(&mut bridge, 56, 62);
+    app.wait_line("top_close");
+    bridge.close();
+}
+
+#[test]
+fn h6_x11_context_menu_keeps_focus_on_the_owner_and_handles_alt_f4_first() {
+    let desktop = Desktop::new(None);
+    let mut bridge = cursor_attach(&desktop);
+    assert!(desktop.command("launch").args(["/usr/bin/env", "GDK_BACKEND=x11"])
+        .arg(support::fixture("gtk-client")).output().unwrap().status.success());
+    wait(&mut bridge, &desktop, |s| !rect(s, "GTK Controls").is_null());
+    chord(&mut bridge, 42, 68); // Shift+F10 opens the focused entry's menu.
+    let status = wait_status(&desktop, |s| s["scene"]["window_count"] == 2);
+    let windows = status["scene"]["windows"].as_array().unwrap();
+    assert_eq!(windows[0]["parent"], windows[1]["id"]);
+    assert_eq!(windows[0]["focused"], false);
+    assert_eq!(windows[1]["focused"], true);
+    chord(&mut bridge, 56, 62);
+    wait_status(&desktop, |s| s["scene"]["window_count"] == 1
+        && s["scene"]["windows"][0]["id"] == windows[1]["id"]
+        && s["scene"]["windows"][0]["focused"] == true && s["input_keys"] == json!([]));
+    chord(&mut bridge, 56, 62);
+    wait_status(&desktop, |s| s["scene"]["window_count"] == 0);
+    bridge.close();
 }
 
 #[test]
@@ -118,6 +468,27 @@ fn h6_force_quit_still_checks_ownership_and_waits_for_term() {
     menu(&mut bridge, &desktop, 3);
     wait(&mut bridge, &desktop, |s| has(s, "shell:toast"));
     assert!(foreign.child.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn h6_a_notification_does_not_intercept_the_active_dialog_close_button() {
+    let (desktop, mut bridge, parent, dialog) = with_dialog("wayland");
+    bridge.command(json!({"op":"desktop_size","width":640,"height":480,"scale":1}));
+    wait(&mut bridge, &desktop, |s| rect(s, "Startup wizard")[2] == 640 - 2 * rdui::widgets::BORDER);
+    let result = Command::new("notify-send")
+        .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/xdg/bus", desktop.path.display()))
+        .args(["--app-name=H6 probe", "New notification"]).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let state = wait(&mut bridge, &desktop, |s| has(s, "shell:toast"));
+    let windows = state["scene"]["windows"].as_array().unwrap();
+    let target = windows.iter().find(|w| w["id"] == dialog["id"]).unwrap();
+    caption(&mut bridge, target, 0);
+    wait(&mut bridge, &desktop, |s| {
+        let windows = s["scene"]["windows"].as_array().unwrap();
+        has(s, "shell:toast") && windows.iter().all(|w| w["id"] != dialog["id"])
+            && windows.iter().any(|w| w["id"] == parent["id"] && w["focused"] == true)
+    });
+    bridge.close();
 }
 
 #[test]

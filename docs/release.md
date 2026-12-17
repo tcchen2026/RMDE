@@ -12,19 +12,20 @@ all three clients together after the macOS job succeeds.
 | macOS | Apple silicon with Xcode | `rmde-client-macos-universal.dmg` for Intel and Apple silicon |
 | Publish | Ubuntu x86-64 | GitHub prerelease or release, only when selected |
 
-There is no separate server installer. All three packages embed the
-same Linux x86-64 server and notices. Only the publish job gets repository
+All three packages embed the same set of Linux x64, ARMv6 and ARM64
+servers and notices. The SSH installer selects one image using the remote
+architecture. Only the publish job gets repository
 write access. The update button opens the [latest stable release](https://github.com/tcchen2026/RMDE/releases/latest).
 
 ## Shared Linux build inputs
 
 On Linux, follow [First build](development.md#first-build) and run
 the following commands with `curl`, `squashfs-tools`, `openssh-client`,
-`xvfb`, `xauth` and `xdotool` installed.
+`xvfb`, `xauth`, `xdotool`, `qemu-user` and `ffmpeg` installed.
 
 ```sh
-make appimage client-test kit-test
-python3 -B clients/desktop/tests/check_package.py linux
+make appimage client-test kit-test vp8-test
+python3 -B clients/desktop/tests/check_package.py linux --smoke-servers
 xvfb-run -a python3 -B clients/desktop/tests/appimage_smoke.py
 ```
 
@@ -39,25 +40,34 @@ Only the AppImage goes into Linux releases. For local APT installation,
 `python3 -B clients/desktop/tests/check_package.py deb`.
 Running `make appimage deb` builds that executable once.
 
-To build Windows locally on Linux, install `gcc-mingw-w64-x86-64` and the Rust `x86_64-pc-windows-gnu` target.
+To build Windows locally on Linux, install `gcc-mingw-w64-x86-64`, `nasm` and the Rust `x86_64-pc-windows-gnu` target.
 For a Mac, install Xcode and the `aarch64-apple-darwin` and
 `x86_64-apple-darwin` Rust targets.
+
+Linux and Windows builds use NASM. Each job verifies the same pinned
+libvpx source archive and statically links the software VP8 decoder.
+Each static Linux host includes its encoder. Keep libvpx's license and
+patent notices in `server/rdehost/THIRD_PARTY_NOTICES` and check the
+packaged NOTICE after changing the dependency.
 
 The workflow uploads `build/payload/` and
 `build/fonts/rmde-mono-14.rdf` as the intermediate artifact
 `linux-inputs`. Restore it under `build/` in a checkout of **the same
-commit**. The expected files under `build/payload/` are `rmde-server.gz`,
-`NOTICE`, `cksum` and `version`. Then use the command for the destination.
+commit**. Keep the shared `NOTICE` and `version` under `build/payload/`,
+plus `rmde-server.gz` and `cksum` in each of its `x64/`, `armv6/` and
+`arm64/` subdirectories. Then use the command for the destination.
 
 ```sh
 make RMDE_PREBUILT=1 client-windows
 make RMDE_PREBUILT=1 client-macos
 ```
 
-The prebuilt path checks the commit, build timestamp and decompressed
-server checksum. Run `python3 -B clients/desktop/tests/check_package.py`
-with `linux`, `windows` or `macos` as its argument to verify the bundled
-server, font strike, notices and revision. The development Mac ZIP is ad
+Before building another client the prebuilt path checks the commit, build
+timestamp, ELF architecture, embedded font and checksum of each server.
+The Linux job runs all three builds with `--version`, using QEMU for ARM.
+Run `python3 -B clients/desktop/tests/check_package.py`
+with `linux`, `windows` or `macos` as its argument to verify all three
+embedded servers, the font strike, notices and revision. The development Mac ZIP is ad
 hoc signed. Only the release job produces the distribution DMG.
 
 The strike contains Unicode width ranges as well as glyph pixels. Python

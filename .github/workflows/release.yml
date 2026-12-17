@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   linux:
-    name: Linux x86-64 AppImage and shared server
+    name: Linux x86-64 AppImage and x64, ARMv6, ARM64 servers
     outputs:
       appimage_sha256: ${{ steps.appimage.outputs.sha256 }}
     runs-on: ubuntu-24.04
@@ -31,16 +31,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang llvm lld ninja-build bison pkg-config python3-venv \
+            clang llvm lld nasm ninja-build bison pkg-config python3-venv ffmpeg qemu-user \
             libfreetype6 libgtk-4-dev libwayland-dev libxkbcommon-dev xkb-data \
             curl squashfs-tools openssh-client xvfb xauth xdotool
-          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+          rustup toolchain install stable --profile minimal \
+            --target x86_64-unknown-linux-musl,arm-unknown-linux-musleabihf,aarch64-unknown-linux-musl
           rustup default stable
       - name: Build, test and launch the AppImage
         id: appimage
         run: |
-          make appimage client-test kit-test
-          python3 -B clients/desktop/tests/check_package.py linux
+          make appimage client-test kit-test vp8-test
+          python3 -B clients/desktop/tests/check_package.py linux --smoke-servers
           xvfb-run -a python3 -B clients/desktop/tests/appimage_smoke.py
           digest=$(sha256sum build/linux/rmde-client-linux-x86_64.AppImage)
           echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
@@ -74,7 +75,7 @@ jobs:
       - name: Cross-build the Windows client and verify the ZIP
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 nasm
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
           rustup default stable
           make RMDE_PREBUILT=1 client-windows

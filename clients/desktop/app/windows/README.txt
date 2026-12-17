@@ -5,8 +5,9 @@ alice@example.org:2222 and select Connect. The Computer list shows recent
 connections and Host aliases from your SSH config. RMDE asks for your user
 name if the address and SSH config both omit it.
 
-Use an ordinary SSH account on a Linux x86-64 machine. The EXE includes
-the matching Linux server. After you sign in, RMDE asks before installing
+Use an ordinary SSH account on Linux. The EXE includes x64, ARMv6
+and ARM64 Linux servers. RMDE detects the remote architecture and
+transfers only the matching build. It asks before installing
 or updating ~/.rmde/rmde-server in your remote home directory. This needs
 no root access and leaves system settings and other users alone.
 

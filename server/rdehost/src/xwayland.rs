@@ -28,12 +28,12 @@ struct Starting {
     pipe: File,
     reply: Vec<u8>,
     wm: UnixStream,
-    deadline: Instant,
 }
 struct Instance {
     pid: u32,
     client: Client,
     starting: Option<Starting>,
+    startup_deadline: Instant,
     exit: Option<bool>,
     running: bool,
     owners: Vec<u32>,
@@ -101,7 +101,7 @@ impl Xwayland {
         self.starts
             .retry_at
             .into_iter()
-            .chain(instance.and_then(|i| i.starting.as_ref().map(|s| s.deadline)))
+            .chain(instance.filter(|i| !i.running).map(|i| i.startup_deadline))
             .min()
     }
     pub fn listens_on(&self, fd: RawFd) -> bool {
@@ -197,8 +197,8 @@ impl Xwayland {
                 pipe: File::from(ready),
                 reply: vec![],
                 wm,
-                deadline: Instant::now() + Duration::from_secs(10),
             }),
+            startup_deadline: Instant::now() + Duration::from_secs(10),
         });
         Ok(())
     }
@@ -229,6 +229,33 @@ impl Xwayland {
         let instance = self.instance.as_mut()?;
         Some((instance.starting.take()?.wm, instance.client.clone()))
     }
+    /// A short-lived X11 probe can close the last connection just after
+    /// -displayfd reported readiness. With -terminate the server may then
+    /// exit during WM setup. Only SIGCHLD can tell a clean exit from a crash.
+    pub fn wm_failed(&mut self, apps: &mut Apps, error: &(dyn std::error::Error + 'static)) {
+        use smithay::reexports::x11rb::errors::{ConnectError, ConnectionError, ReplyError, ReplyOrIdError};
+        let connection = error.downcast_ref::<ConnectionError>()
+            .or_else(|| match error.downcast_ref::<ReplyError>() {
+                Some(ReplyError::ConnectionError(e)) => Some(e),
+                _ => None,
+            })
+            .or_else(|| match error.downcast_ref::<ReplyOrIdError>() {
+                Some(ReplyOrIdError::ConnectionError(e)) => Some(e),
+                _ => None,
+            });
+        let io = match (connection, error.downcast_ref::<ConnectError>()) {
+            (Some(ConnectionError::IoError(e)), _) | (_, Some(ConnectError::IoError(e))) => Some(e),
+            _ => error.downcast_ref::<io::Error>(),
+        };
+        if io.is_some_and(|e| matches!(e.kind(),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset))
+        {
+            // Keep the startup deadline armed. Never block the compositor.
+            apps.note(&format!("Xwayland connection closed during WM setup: {error}"));
+        } else {
+            self.fail(apps, &error.to_string());
+        }
+    }
     pub fn started(&mut self) {
         if let Some(instance) = &mut self.instance {
             instance.running = true;
@@ -247,12 +274,14 @@ impl Xwayland {
     pub fn check(&mut self, now: Instant) -> Option<&'static str> {
         self.starts.tick(now);
         let i = self.instance.as_ref().filter(|i| !i.failed)?;
+        // A clean exit can arrive before the display pipe is dispatched.
+        // Still require a valid display reply or report a startup error.
         match i.exit {
-            Some(true) if i.running => return None,
-            Some(_) => return Some("process exited before startup or with an error"),
-            None => {}
+            Some(true) if i.starting.is_none() => return None,
+            Some(false) => return Some("process exited before startup or with an error"),
+            _ => {}
         }
-        if i.starting.as_ref().is_some_and(|s| now >= s.deadline) {
+        if !i.running && now >= i.startup_deadline {
             return Some("startup timed out");
         }
         None
@@ -265,7 +294,7 @@ impl Xwayland {
             .unwrap_or_default()
     }
     pub fn finish_exit(&mut self, wm_alive: bool) -> Option<Client> {
-        if !self.instance.as_ref().is_some_and(|i| i.exit.is_some()) || wm_alive {
+        if !self.instance.as_ref().is_some_and(|i| i.exit.is_some() && i.starting.is_none()) || wm_alive {
             return None;
         }
         self.instance.take().map(|i| i.client)

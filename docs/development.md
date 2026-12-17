@@ -15,8 +15,8 @@ Use the [guide](guide.md) for the current behavior and the
 checks. A local `build/verification.md`, when present, applies only to
 the revision printed in that report.
 
-Keep one client and bundled Linux server generation. Check their version
-strings after packaging. The RDH1 protocol version stays at 1 unless
+Keep one generation across the client and all three bundled Linux servers.
+Check their version strings after packaging. The RDH1 protocol version stays at 1 unless
 an incompatible wire change requires a bump.
 
 ### Graphics protocol
@@ -25,6 +25,8 @@ RMDE maintains [`windows-v1`](../server/docs/WINDOW_PROTOCOL.md) as its
 only render mode. Keep the Rust client and host on the same mode and
 negotiate optional features through HELLO and WELCOME. Preserve native
 TEXT commands, per-window delta bases and independent LZ4 blocks.
+Optional [VP8 motion regions](../server/docs/WINDOW_PROTOCOL.md#vp8_data-22-and-vp8_end-23)
+keep their own reference history and finish with lossless replacements.
 The [`windows-v2` design](../server/docs/WINDOW_PROTOCOL_V2.md) and its
 continuous Zstandard stream are archived experiments.
 
@@ -41,17 +43,23 @@ rustup. The following packages cover the normal build and GTK fixtures.
 
 ```sh
 sudo apt install git make build-essential pkg-config curl ca-certificates \
-  clang lld llvm ninja-build bison xz-utils gzip python3-venv libfreetype6 \
+  clang lld llvm nasm ninja-build bison xz-utils gzip python3-venv libfreetype6 \
   libgtk-4-dev libgtk-3-dev libwayland-dev libwayland-bin wayland-protocols \
   libxkbcommon-dev xkb-data openssh-client liblz4-1 python3-pil python3-numpy
-rustup target add x86_64-unknown-linux-musl
+rustup target add x86_64-unknown-linux-musl arm-unknown-linux-musleabihf aarch64-unknown-linux-musl
 make build
 ```
 
 The Wayland fixtures need the cursor-shape protocol XML. On distributions
 without it, use a newer build machine. Building a client with
 `make client-build` does not require those fixtures. The first build
-downloads pinned font sources, musl, libxkbcommon and Meson.
+downloads pinned font sources, musl, libxkbcommon, Meson and libvpx.
+`vp8/build.sh` verifies the source archive under `tmp/libvpx/`. The Rust
+`rdvp8` crate statically links only the requested codec direction for each
+production executable. Linux and Windows x86-64 builds need NASM.
+`make host-static` builds x64, ARMv6 hard-float and ARM64 Linux hosts.
+To build just one for local testing, run `server/rdehost/build-static.sh`
+with `amd64`, `armv6` or `arm64` after `make fonts`.
 
 `make fonts` builds [RMDE Mono](NATIVE.md#the-font) from the source
 archives cached in `tmp/fonts/`. Keep the archives and the generated
@@ -61,7 +69,7 @@ databases can change the width ranges. See
 [shared Linux build inputs](release.md#shared-linux-build-inputs).
 
 `make build` creates the native test host, the Linux client with its
-static server payload, and the C test tools. It starts no desktop.
+three embedded static Linux servers, and the C test tools. It starts no desktop.
 For the Linux release install `curl` and `squashfs-tools` and run
 `make appimage`. The optional `make deb` builds a local package from
 the same executable. For packaging and release checks on all three
@@ -76,7 +84,9 @@ platforms, see [Release](release.md).
 | Experience, history and SSH config | `clients/desktop/app/src/login.rs` resolves addresses, users and ports. `connections.rs` saves successful logins. Each native `connection_dialog.rs` binds those rules. |
 | Session lifetime, viewer validation, logoff | `server/rdehost/src/{lifecycle,daemon}.rs`, `clients/desktop/core/src/session.rs` |
 | Wayland, X11, input, clipboard | `server/rdehost/src/compositor.rs`, `compositor/x11.rs`, `clients/desktop/core/src/clipboard.rs` |
+| Dialogs, task switching, window placement | `server/rdehost/src/compositor/{family,shell,decoration}.rs`, `server/rdehost/tests/support/h6.rs` |
 | Wire format, delivery, codec | `proto/src/`, `server/rdehost/src/{delivery,pacing}.rs`, `clients/desktop/core/src/model.rs` |
+| Software VP8 | `vp8/`, `proto/src/video.rs`, `server/rdehost/src/delivery/video.rs`, `clients/desktop/core/src/model/video.rs` |
 | Shell, Files, Terminal, Notepad | `server/rdapps/src/`, `server/rdui/src/`, [Native UI](NATIVE.md), [Shell](DESKTOP.md) |
 | Mac session lifetime and Dock | `clients/desktop/app/src/macos/application.rs` owns the process. Each `view.rs` instance belongs to one window. |
 | Virtual resolution and DPI | `clients/desktop/app/src/display.rs` and the three native connection dialogs |
@@ -95,6 +105,8 @@ used by the tests.
 | Command | Requirements and coverage |
 | --- | --- |
 | `make client-test kit-test` | Local core, fake SSH, control API, protocol, rendering and built-in app tests. No remote desktop. |
+| `python3 -B clients/desktop/tests/check_package.py payload --smoke-servers` | After `make build`, check all three server images and run each with `--version`. Requires qemu-user on Linux x86-64. |
+| `make vp8-test` | Requires FFmpeg. Reassemble RDH1 fragments, decode with the native FFmpeg VP8 decoder and compare every YUV plane against libvpx. |
 | `make reference-test netsim-test` | Local reference decoder, composition and network simulator checks. |
 | `xvfb-run -a python3 -B clients/desktop/tests/appimage_smoke.py` | Run after `make appimage`. Uses Xvfb, xauth and xdotool to check startup, askpass and missing SSH without FUSE. |
 | `make client-wine-test windows-gui-test` | MinGW, Wine, Xvfb, X utilities and ImageMagick. Runs the Windows client on a private Wine desktop. |
@@ -164,6 +176,18 @@ python3 -B server/rdehost/tests/bear_tests.py cargo \
   --manifest-path server/rdehost/Cargo.toml --test lifecycle -- TEST_NAME
 ```
 
+For an optional office workflow, install Firefox, LibreOffice Writer,
+Calc and the LibreOffice GTK 3 integration. After `make build`, run these
+commands inside the same account lock. Each run creates private profiles,
+a local web page and sample documents. It checks copying into Writer,
+cancelling a close prompt and a file chooser, pasting a Calc formula
+result, resuming unsaved work, saving and reopening the report.
+
+```sh
+python3 -B server/rdehost/tests/bear_tests.py exec /usr/bin/python3 -B server/rdehost/tests/office.py
+python3 -B server/rdehost/tests/bear_tests.py exec /usr/bin/python3 -B server/rdehost/tests/office.py --x11
+```
+
 `make status` reads the current user's desktop state. **Do not use**
 `make start`, `make view`, `make snapshot` or `make stop` for tests.
 They operate on the current user's desktop. `make experience` is an
@@ -187,6 +211,14 @@ Apple signing service still need the [release checks](release.md#before-publicat
   cancellation and **Log Off**. A dismissed prompt must leave state intact.
 - Try the same input, damage and paste changes with native apps, a Wayland
   client and an X11 client. Do not optimize only for bundled apps.
+- Compare the W6 repaint load with and without `--no-vp8` in
+  `clients/desktop/tests/experience.py`. Check `delivered.video_frames`
+  to confirm the video path stayed active. Repeat with `--no-loss` to
+  isolate queueing from loss stalls at the same RTT, jitter and rates.
+  Include exact repair traffic in clips that end with a static frame.
+  Run `python3 -B clients/desktop/tests/verify_vp8.py path/to/W6.json`
+  on a VP8 run to check the captured generations with FFmpeg. Keep the
+  referenced capture directory until this check finishes.
 - In the connection dialog, set Experience before typing a server. Test
   another user on that server and a second port. Check typed and selected
   addresses and an SSH alias with a configured port. Cancelling must leave

@@ -33,8 +33,9 @@ On older versions the client accepts validated `XKB_DEFAULT_LAYOUT` and
 `XKB_DEFAULT_VARIANT` values and otherwise uses the US layout.
 
 The amd64 package installs `/usr/bin/rmde-client`. Every desktop client
-embeds the same gzip-compressed static Linux amd64 server. The build
-includes its notices in each distribution.
+embeds the same three gzip-compressed static Linux servers for x64,
+ARMv6 hard-float and ARM64. The build includes their notices in each
+distribution.
 The client links against glibc 2.33 at build time to avoid importing newer
 symbols from the build machine. APT supplies the runtime dependencies.
 The Windows binary is a single `rmde-client.exe` cross-built here for
@@ -81,22 +82,32 @@ OpenSSH itself refuses changed host keys; the UI shows its message.
 
 Only the first SSH connection for the default command runs the check in
 `core/src/install.sh`. It uses the authenticated login's home directory.
-When the installed executable matches the bundle's POSIX checksum and
-size, it starts the bridge directly. The bridge receives the original
+The client includes the compressed length, POSIX checksum and original
+length for each available architecture in the command. The script checks
+`uname -s -m` before creating any files. It selects x64 for Linux x86-64,
+ARMv6 for supported little-endian 32-bit ARM machines and ARM64 for
+AArch64. An unsupported machine fails without an upload. When the
+installed executable matches the selected checksum and size, the script
+starts the bridge directly. The bridge receives the original
 HELLO, so a normal login needs no extra round trip. SSH authenticates the
 transport. The checksum detects file differences and incomplete copies.
 
 For a missing or different file, the script consumes exactly the first
-HELLO and returns a four-byte installation request (`RMI1`) or replacement
-request (`RMU1`). An installed server reporting its version returns `RMV1`
-and a bounded version line. The client compares the numeric release and
+HELLO and returns an installation request (`RMI1`), a replacement request
+(`RMU1`) or a version check (`RMV1`). The four bytes are immediately
+followed by `x64`, `armv6` or `arm64` and a newline. The version check
+adds a bounded version line. These prefixes belong to the embedded SSH
+script and client, before RDH1 begins. The client accepts only the three
+known names and binds the selection to this connection's confirmation.
+It compares the numeric release and
 then the source commit timestamp within a release. A newer server offers
 a link to the fixed GitHub releases page, Try Connecting (`=` and HELLO,
 no upload), and Cancel. The protocol number is independent of the build.
 The client reads these prefixes before the RDH1 parser.
 All other bytes, including a normal RDH1 header, go to the parser unchanged.
 Only a positive answer in the native dialog sends `+`, the specified
-number of gzip bytes and the same HELLO again. Cancel and headless mode
+number of gzip bytes for that architecture and the original HELLO again.
+Cancel and headless mode
 close the connection without granting permission.
 
 The installer rejects symbolic links and shared writable directories.
@@ -118,7 +129,7 @@ The daemon closes the attachment, often silently, on any of these
   "credit_bytes":4194304,"render_mode":"windows-v1",
   "window_cache_bytes":201326592,"extensions":["wheel-v1","keymap-v1",
   "repeat-v1","resize-v1","pacing-v1","lanes-v1","draw-v1","ime-v1",
-  "cursor-v1","shadow-v1","profile-v1"],"profile":"medium",
+  "cursor-v1","shadow-v1","profile-v1","vp8-v1"],"profile":"medium",
   "draw_font":"<rddraw::STRIKE_SHA256>","keyboard":{...}}`, plus
   `desktop_size`. M comes from `--speed`: auto, the default, sends
   10000000 (the server's maximum), so the link and the server's
@@ -260,10 +271,34 @@ Model and pixels follow the Python reference decoder
   backdrop in scratch space and copy only pixels with complete samples.
   Observer reads use the same margins. The effect leaves both window
   caches untouched. The reference decoder independently uses prefix sums.
-- `APPLIED` means canonical storage was updated, not that pixels were shown.
+- `APPLIED` tracks committed media state. A final video fragment waits
+  for ordered decode and installation. Earlier fragments release credit
+  after validation and storage in the bounded assembly buffer.
 
 Memory follows the cache rule: canonical 1 or 2 bytes plus 4 BGRA bytes per
 window pixel, plus 8.3 MB for a 1920x1080 composed desktop.
+
+### Video playback
+
+The connection dialog saves the VP8 preference with each successful
+login. Old entries and new connections default to enabled. The command
+line accepts `--no-vp8`. Only offer
+[`vp8-v1`](../../../server/docs/WINDOW_PROTOCOL.md#vp8_data-22-and-vp8_end-23)
+when enabled and require confirmation in WELCOME.
+
+The reader for the stream's lane checks the media sequence and window
+epoch, then assembles up to 4 MiB for one frame. It validates the frame
+header, including keyframe dimensions, before invoking the pinned
+libvpx decoder. The reader releases the connection mutex for decoding
+and colour conversion. It checks ownership again before installing a
+complete picture. A lane close, resize, takeover or disconnect invalidates
+outstanding work. Every session owns independent state.
+
+The window overlay is separate from canonical and expanded pixels.
+The common paint path applies it before higher windows, including glass
+effects. A frozen picture keeps coverage per 64×32 cell until lossless
+replacements arrive. Snapshots and rectangle observers use the same paint
+path as the native views. Decoding and assembly are never UI-thread work.
 
 ### Title bar lighting
 

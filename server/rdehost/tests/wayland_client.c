@@ -45,6 +45,7 @@ static int configured, released, frame, mapped, owned, stopped;
 static uint32_t serial;
 static struct wl_surface *root;
 static struct xdg_surface *xdg;
+static struct xdg_popup *test_menu;
 static struct wl_buffer *buffer;
 static uint32_t *pixels;
 static int motion_count;
@@ -103,7 +104,7 @@ static void global_remove(void *d, struct wl_registry *r, uint32_t n) { (void)d;
 static const struct wl_registry_listener globals = {global, global_remove};
 static void configure(void *d, struct xdg_surface *s, uint32_t n) {
     (void)d; xdg_surface_ack_configure(s, n); configured = 1;
-    if (d && !strcmp(mode, "ungrabbed")) {
+    if (d && test_menu) {
         wl_surface_attach(d, buffer, 0, 0);
         wl_surface_damage_buffer(d, 0, 0, 128, 96);
         wl_surface_commit(d);
@@ -113,7 +114,11 @@ static const struct xdg_surface_listener configures = {configure};
 static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *s) {
     (void)d; (void)t; (void)w; (void)h; (void)s;
 }
-static void top_close(void *d, struct xdg_toplevel *t) { (void)d; (void)t; }
+static void top_close(void *d, struct xdg_toplevel *t) {
+    (void)d; (void)t;
+    if (!strcmp(mode, "cancel")) exit(1);
+    if (!strcmp(mode, "ungrabbed") || !strcmp(mode, "alt-menu")) announce("top_close");
+}
 static const struct xdg_toplevel_listener tops = {.configure = top_configure, .close = top_close};
 static void release(void *d, struct wl_buffer *b) { (void)d; (void)b; released++; }
 static const struct wl_buffer_listener releases = {release};
@@ -188,6 +193,14 @@ static void leave(void *d, struct wl_keyboard *k, uint32_t n, struct wl_surface 
 static void key(void *d, struct wl_keyboard *k, uint32_t n, uint32_t t, uint32_t code, uint32_t state) {
     (void)d; (void)k; (void)t; (void)code; serial = n;
     if (state) announce("key");
+    if (!strcmp(mode, "alt-menu") && code == 56) {
+        if (state && test_menu) {
+            xdg_popup_destroy(test_menu);
+            test_menu = NULL;
+            announce("menu_closed_by_alt");
+        }
+        if (!state) announce("alt_released");
+    }
     if (!strcmp(mode, "keyboard")) { printf("key-state %u %u\n", code, state); fflush(stdout); }
     if (!strcmp(mode,"shell-cursor") && state) {
         if (code==35) wl_pointer_set_cursor(test_pointer,pointer_serial,NULL,0,0);
@@ -258,6 +271,10 @@ struct sized_window {
 static struct sized_window sized[2] = {{.name = "maximized", .maximized = 1}, {.name = "normal"}};
 static void button(void *d, struct wl_pointer *p, uint32_t n, uint32_t t, uint32_t b, uint32_t state) {
     (void)d; (void)p; (void)t; (void)b;
+    if (!strcmp(mode, "drag")) {
+        printf("button %u %u\n", b, state);
+        fflush(stdout);
+    }
     if (!strcmp(mode, "resize") && state && pointer_surface == sized[1].surface) {
         xdg_toplevel_move(sized[1].top, seat, n);
         announce("moving");
@@ -275,19 +292,20 @@ static void button(void *d, struct wl_pointer *p, uint32_t n, uint32_t t, uint32
         }
         wl_region_destroy(r);
     }
-    if ((!strcmp(mode, "nopong") || !strcmp(mode, "ungrabbed")) && state && !owned) {
+    int menu = !strcmp(mode, "ungrabbed") || !strcmp(mode, "alt-menu");
+    if ((!strcmp(mode, "nopong") || menu) && state && !owned) {
         owned = 1;
         struct wl_surface *s = wl_compositor_create_surface(compositor);
         struct xdg_surface *xs = xdg_wm_base_get_xdg_surface(wm, s);
         xdg_surface_add_listener(xs, &configures, s);
         struct xdg_positioner *pos = xdg_wm_base_create_positioner(wm);
-        int menu = !strcmp(mode, "ungrabbed");
         xdg_positioner_set_size(pos, menu ? 128 : 20, menu ? 96 : 20);
         if (menu) xdg_positioner_set_offset(pos, 100, 1050);
         xdg_positioner_set_anchor_rect(pos, 0, 0, 1, 1);
         struct xdg_popup *pop = xdg_surface_get_popup(xs, xdg, pos);
         xdg_popup_add_listener(pop, &popups, NULL);
-        if (!menu) xdg_popup_grab(pop, seat, n);
+        if (menu) test_menu = pop;
+        else xdg_popup_grab(pop, seat, n);
         wl_surface_commit(s);
         announce(menu ? "popup" : "grab");
     }
@@ -492,6 +510,8 @@ static void stack_configure(void *d, struct xdg_surface *s, uint32_t n) {
 static const struct xdg_surface_listener stack_configures = {stack_configure};
 static void window_stack(int count, int memory) {
     assert(count > 0 && count <= 130);
+    int dialogs = !strcmp(mode, "dialogs");
+    if (dialogs) assert(count == 3);
     int w = memory ? 640 : 128, h = memory ? 480 : 96;
     int fd = memfd_create("window-stack", MFD_CLOEXEC);
     assert(fd >= 0 && !ftruncate(fd, w * h * 4));
@@ -515,6 +535,7 @@ static void window_stack(int count, int memory) {
         xdg_toplevel_add_listener(tops_list[i], &tops, NULL);
         char title[32]; snprintf(title, sizeof(title), "window-%03d", i);
         xdg_toplevel_set_title(tops_list[i], title);
+        if (dialogs && i) xdg_toplevel_set_parent(tops_list[i], tops_list[i - 1]);
         if (memory) xdg_toplevel_set_maximized(tops_list[i]);
         wl_surface_commit(surfaces[i]);
         while (!configured) assert(wl_display_dispatch(display) >= 0);
@@ -534,8 +555,20 @@ static void window_stack(int count, int memory) {
         if (!fds[1].revents) continue;
         char cmd;
         if (read(STDIN_FILENO, &cmd, 1) != 1 || cmd == 'q') break;
-        if (cmd == 'c') {
-            int i = memory ? closed : count - 1 - closed;
+        if (dialogs && cmd == 'm') {
+            xdg_toplevel_set_minimized(tops_list[2]);
+        } else if (dialogs && cmd == 'd') {
+            // A client may keep the wl_surface after the role has gone.
+            xdg_toplevel_destroy(tops_list[2]);
+        } else if (dialogs && cmd == 'u') {
+            // Unmap the middle dialog, then commit the leaf again.
+            wl_surface_attach(surfaces[1], NULL, 0, 0);
+            wl_surface_commit(surfaces[1]);
+            wl_surface_attach(surfaces[2], b, 0, 0);
+            wl_surface_damage_buffer(surfaces[2], 0, 0, 1, 1);
+            wl_surface_commit(surfaces[2]);
+        } else if (cmd == 'c') {
+            int i = (memory || dialogs) ? closed : count - 1 - closed;
             assert(closed++ < count);
             xdg_toplevel_destroy(tops_list[i]); xdg_surface_destroy(xdgs[i]);
             wl_surface_destroy(surfaces[i]); surfaces[i] = NULL;
@@ -658,7 +691,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "pool-limit") || !strcmp(mode, "buffer-pools") || !strcmp(mode, "committed-pools")) {
         pool_limit(cycles, !strcmp(mode, "committed-pools") ? 2 : !strcmp(mode, "buffer-pools")); return 0;
     }
-    if (!strcmp(mode, "memory-windows") || !strcmp(mode, "memory-recovery") || !strcmp(mode, "many-windows")) {
+    if (!strcmp(mode, "memory-windows") || !strcmp(mode, "memory-recovery") || !strcmp(mode, "many-windows") || !strcmp(mode, "dialogs")) {
         window_stack(cycles, !strcmp(mode, "memory-recovery") ? 2 : !strcmp(mode, "memory-windows")); return 0;
     }
     if (!strcmp(mode, "hold-pools")) {
@@ -735,9 +768,9 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "hang")) {
         stopped = 1;
     }
-    int n = 0, input_closed = 0;
+    int n = 0, input_closed = 0, paused = 0;
     while (!stopped) {
-        if (!strcmp(mode, "storm") && frame) paint(++n);
+        if (!strcmp(mode, "storm") && frame && !paused) paint(++n);
         wl_display_dispatch_pending(display);
         wl_display_flush(display);
         struct pollfd fds[2] = {{wl_display_get_fd(display), POLLIN, 0}, {input_closed ? -1 : STDIN_FILENO, POLLIN, 0}};
@@ -747,6 +780,10 @@ int main(int argc, char **argv) {
             char c;
             if (read(STDIN_FILENO, &c, 1) == 1) {
                 if (c == 'p') paste();
+                if (c == 's' && !strcmp(mode, "storm")) {
+                    paused = 1;
+                    announce("paused");
+                }
                 if (c == 'w' && !strcmp(mode, "delayedsource")) {
                     for (int i = 0; i < delayed_count; i++) {
                         ssize_t written = write(delayed_fds[i], "retained clipboard", 18);

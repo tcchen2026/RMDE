@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 mod patch;
 mod scroll;
+mod video;
 
 fn cpu_time() -> Duration {
     let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
@@ -41,6 +42,9 @@ pub const SCREEN: usize = 1;
 /// With a screen lane, interactive frames may use this much flight on the
 /// control lane even when bulk frames on the screen lane fill the limit.
 const CONTROL_FLIGHT: usize = 32 * 1024;
+// A busy cell can stay hot indefinitely. Its allowance must fit the
+// largest raw RGB565 + alpha cell, including both headers.
+const MIN_BACKGROUND_BURST: f64 = (16 + 17 + 64 * 32 * 3) as f64;
 
 /// One connection's outbound queue and media sequence.
 #[derive(Default)]
@@ -132,7 +136,7 @@ impl Flow {
             input_limited: false,
             cap,
             tokens,
-            background_tokens: (tokens * 0.1).max(4096.0),
+            background_tokens: (tokens * 0.1).max(MIN_BACKGROUND_BURST),
             send_tokens: tokens,
             token_time: now,
             rx_time: now,
@@ -194,8 +198,12 @@ impl Flow {
         self.input_until = Some(now + hold);
     }
 
+    pub fn typing(&self, now: Instant) -> bool {
+        self.input_until.is_some_and(|until| now < until)
+    }
+
     fn background_budget(&self, now: Instant) -> Option<usize> {
-        if !self.screen || self.input_until.is_none_or(|until| now >= until) {
+        if !self.screen || !self.typing(now) {
             return None;
         }
         // Half a bandwidth-delay product, with room for a complete cell.
@@ -242,8 +250,8 @@ impl Flow {
         let burst = self.burst_bytes() as f64;
         let rate = self.rate();
         self.tokens = (self.tokens + dt.min(1.0) * rate).min(burst);
-        self.background_tokens =
-            (self.background_tokens + dt.min(1.0) * rate * 0.1).min((burst * 0.1).max(4096.0));
+        self.background_tokens = (self.background_tokens + dt.min(1.0) * rate * 0.1)
+            .min((burst * 0.1).max(MIN_BACKGROUND_BURST));
         self.send_tokens = (self.send_tokens + dt * rate).min(burst);
     }
     pub fn burst_bytes(&self) -> usize {
@@ -269,7 +277,7 @@ impl Flow {
         let burst = self.burst_bytes() as f64;
         self.tokens = self.tokens.min(burst);
         self.send_tokens = self.send_tokens.min(burst);
-        self.background_tokens = self.background_tokens.min((burst * 0.1).max(4096.0));
+        self.background_tokens = self.background_tokens.min((burst * 0.1).max(MIN_BACKGROUND_BURST));
     }
     /// A control message (not media) on the control lane.
     pub fn enqueue(&mut self, bytes: Vec<u8>) -> Result<()> {
@@ -477,7 +485,7 @@ impl Flow {
                 }
                 if matches!(
                     frame[5],
-                    wire::SCENE | wire::WINDOW_TILE | rdproto::draw::KIND
+                    wire::SCENE | wire::WINDOW_TILE | rdproto::draw::KIND | rdproto::video::DATA | rdproto::video::END
                 ) {
                     let in_flight = self.lanes.iter().any(|l| l.sent_sequence > l.ack);
                     let lane_in_flight = self.lanes[lane].sent_sequence > self.lanes[lane].ack;
@@ -1064,6 +1072,10 @@ pub struct Record {
     pub base: BTreeMap<usize, Vec<u8>>,
     heat: BTreeMap<usize, (u64, u8)>,
     cursor: usize,
+    // Resume at the next patch when new damage arrives faster than the link.
+    patch_cursor: usize,
+    /// If the last packet used pointer priority, give queued work a turn.
+    pointer_served: bool,
     /// The lane this window's frames use (lanes-v1). It moves only when
     /// nothing it sent on the other lane is unacknowledged, so each cell's
     /// updates arrive in order.
@@ -1082,6 +1094,13 @@ pub struct Record {
     scroll_until: Option<Instant>,
     /// A reused ID must be present again before either lane sends its pixels.
     wait_scene: u32,
+    // Video starts only after the client knows this window and epoch.
+    video_scene: u32,
+    probe_until: Option<Instant>,
+    motion: video::Watch,
+    /// Cells still covered by a frozen preview after VP8_END or lane loss.
+    repair: BTreeSet<usize>,
+    native: bool,
 }
 
 impl Record {
@@ -1099,6 +1118,7 @@ impl Record {
 
     fn commit_cell(&mut self, cell: usize, pixels: Vec<u8>, stats: &mut Stats) {
         self.base.insert(cell, pixels);
+        self.repair.remove(&cell);
         self.dirty.remove(&cell);
         if self.revealed.remove(&cell) {
             stats.revealed_tiles_sent += 1;
@@ -1115,6 +1135,12 @@ impl Record {
         self.heat.get(&t).is_some_and(|&(last, count)| count >= 3 && tick.saturating_sub(last) <= 1)
     }
 
+    // Keep background activity and shared-lane repaints in check. Repeated
+    // input such as keyboard scrolling is foreground work on the screen lane.
+    fn limit_hot(&self, w: &Window) -> bool {
+        !w.focused || self.lane != SCREEN
+    }
+
     fn new(window: &Window, id: u32, epoch: u32) -> Self {
         Self {
             id,
@@ -1126,6 +1152,8 @@ impl Record {
             base: BTreeMap::new(),
             heat: BTreeMap::new(),
             cursor: 0,
+            patch_cursor: 0,
+            pointer_served: false,
             lane: CONTROL,
             last: [0; 2],
             batch: None,
@@ -1134,6 +1162,11 @@ impl Record {
             origins: Vec::new(),
             scroll_until: None,
             wait_scene: 0,
+            video_scene: 0,
+            probe_until: None,
+            motion: video::Watch::default(),
+            repair: BTreeSet::new(),
+            native: false,
         }
     }
 }
@@ -1142,6 +1175,7 @@ impl Record {
 pub struct Stats {
     pub scene_messages: u64,
     pub window_tiles: u64,
+    pub window_tile_bytes: u64,
     pub encoded_source_bytes: u64,
     pub hidden_candidates_skipped: u64,
     pub source_not_ready: u64,
@@ -1151,6 +1185,10 @@ pub struct Stats {
     pub encode_attempts: u64,
     pub draws: u64,
     pub draw_bytes: u64,
+    pub video_frames: u64,
+    pub video_keyframes: u64,
+    pub video_bytes: u64,
+    pub video_encode_us: u64,
 }
 
 pub struct WindowStream {
@@ -1171,14 +1209,44 @@ pub struct WindowStream {
     rotate: usize,
     pub(crate) cache_limit: usize,
     pub stats: Stats,
+    video: video::Video,
 }
 
 impl WindowStream {
+    pub fn enable_video(&mut self) {
+        self.video.enabled = true;
+    }
+    // A window that was already repainting before attachment can be
+    // throttled to one frame per full lossless refresh. Give it a bounded
+    // sample window at the ordinary storm cadence to establish actual motion.
+    pub fn probe_motion(&self, r: &Record, now: Instant) -> bool {
+        self.video.enabled && !r.native && r.visible.len() >= 6
+            && r.probe_until.is_some_and(|until| now < until)
+            && !self.video.streaming()
+    }
+    pub fn video_interval(&self, key: u64) -> Option<Duration> {
+        self.video.interval(key)
+    }
+    pub fn foreground_interval(&self, flow: &Flow, now: Instant) -> Duration {
+        // A glyph arriving just after a video pass should not have to wait
+        // for the next video fragment. Keep ordinary desktop batching intact.
+        Duration::from_millis(if self.video.streaming() && flow.typing(now) { 4 } else { 16 })
+    }
+    pub fn video_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.video.fd()
+    }
+    pub fn video_deadline(&self) -> Option<Instant> {
+        self.video.deadline()
+    }
+    pub fn poll_video(&mut self, now: Instant) {
+        self.video.poll(now);
+    }
     pub fn has_work(&self, windows: &[Window], viewport: Rect) -> bool {
         let signature: Vec<_> = scene_windows(windows)
             .map(|w| (w.key, w.signature.clone(), w.x, w.y, w.casts_shadow()))
             .collect();
         self.sent_scene.is_none()
+            || self.video.ready(Instant::now())
             || signature != self.visibility_signature
             || viewport != self.viewport
             || self
@@ -1202,6 +1270,7 @@ impl WindowStream {
             rotate: 0,
             cache_limit,
             stats: Stats::default(),
+            video: video::Video::default(),
         }
     }
     pub fn pixels_changed(&mut self, window: &Window, rect: Rect, tick: u64) {
@@ -1219,6 +1288,10 @@ impl WindowStream {
         let cols = usize::from(window.signature.width).div_ceil(64);
         rec.check_scroll = true;
         rec.try_patch = true;
+        rec.motion.damage_tick = self.video.enabled.then_some(tick);
+        if rec.pointer_served && rec.dirty.is_disjoint(&rec.visible) {
+            rec.pointer_served = false;
+        }
         for y in r.y / 32..=(r.y + r.h - 1) / 32 {
             for x in r.x / 64..=(r.x + r.w - 1) / 64 {
                 let t = y as usize * cols + x as usize;
@@ -1253,6 +1326,7 @@ impl WindowStream {
     }
     /// The screen lane was dropped: `cells` go again as replacements.
     pub fn screen_reset(&mut self, cells: &[(u64, usize)]) {
+        self.video.reset_screen(&mut self.records);
         for r in self.records.values_mut() {
             r.last[SCREEN] = 0;
             r.scroll_until = None;
@@ -1274,6 +1348,7 @@ impl WindowStream {
         let Some(rec) = self.records.get_mut(&key) else {
             return;
         };
+        rec.native = true;
         if !self.draw || unrecorded {
             rec.batch = None;
             return;
@@ -1295,7 +1370,9 @@ impl WindowStream {
         (0..2).all(|l| r.last[l] <= flow.lanes[l].sent_sequence)
     }
     pub fn refresh(&mut self) {
+        self.video.stop();
         for r in self.records.values_mut() {
+            r.motion = video::Watch::default();
             r.dirty.extend(
                 0..usize::from(r.signature.width).div_ceil(64)
                     * usize::from(r.signature.height).div_ceil(32),
@@ -1374,6 +1451,12 @@ impl WindowStream {
             for record in self.records.values_mut().filter(|r| r.wait_scene == u32::MAX) {
                 record.wait_scene = flow.lanes[CONTROL].sequence;
             }
+            for record in self.records.values_mut().filter(|r| r.video_scene == 0) {
+                record.video_scene = flow.lanes[CONTROL].sequence;
+                if self.video.enabled {
+                    record.probe_until = Some(now + Duration::from_secs(3));
+                }
+            }
             self.sent_scene = Some(entries);
             self.revision = revision;
             self.stats.scene_messages += 1;
@@ -1415,6 +1498,20 @@ impl WindowStream {
         if !self.sync_scene(windows, viewport, flow, now)? {
             return Ok(());
         }
+        self.video.poll(now);
+        self.video.prepare(windows, &mut self.records, flow, now)?;
+        self.exact_media(windows, mouse, tick, flow, now)?;
+        self.video.send(&mut self.records, flow, &mut self.stats, now)
+    }
+
+    fn exact_media(
+        &mut self,
+        windows: &[Window],
+        mouse: (i32, i32),
+        tick: u64,
+        flow: &mut Flow,
+        now: Instant,
+    ) -> Result<()> {
         let mut items = Vec::new();
         for w in scene_windows(windows) {
             let r = &self.records[&w.key];
@@ -1508,7 +1605,9 @@ impl WindowStream {
                 && rec.scroll_until.is_some_and(|until| now <= until)
                 && (flow.screen_available_for_scroll(now) || rec.last[SCREEN] > flow.lanes[SCREEN].ack)
                 && flow.open(SCREEN);
-            let wanted = if flow.screen && (follow || !w.focused || ready.len() > 4) {
+            let wanted = if let Some(lane) = self.video.lane(w.key) {
+                lane
+            } else if flow.screen && (follow || !w.focused || ready.len() > 4) {
                 SCREEN
             } else {
                 CONTROL
@@ -1531,7 +1630,7 @@ impl WindowStream {
                 if let Some(plan) =
                     scroll::detect(w, rec, &ready, self.pixel_format, deadline, &mut self.stats)?
                 {
-                    if !plan.send(w.key, rec, flow, tick, now, &mut self.stats)? {
+                    if !plan.send(w, rec, flow, tick, now, &mut self.stats)? {
                         rec.check_scroll = true;
                         continue 'windows;
                     }
@@ -1540,35 +1639,47 @@ impl WindowStream {
                 }
                 ready.retain(|t| rec.dirty.contains(t));
             }
-            if rec.try_patch && (ready.len() >= 24 || copied && ready.len() >= 8) && flow.open(lane) {
-                let mut pass = patch::Pass {
-                    window: w,
-                    format: self.pixel_format,
-                    flow,
-                    stats: &mut self.stats,
-                    tick,
-                    now,
-                    deadline,
-                };
+            if copied {
+                rec.motion.damage_tick = None;
+            } else if cpu_time() < deadline {
+                self.video.consider(rec, w, &mut ready, flow, self.pixel_format, now)?;
+            }
+            let pointer = (w.focused && !rec.pointer_served && w.bounds().contains(Rect::new(mouse.0, mouse.1, 1, 1))).then(|| {
+                let cols = usize::from(w.signature.width).div_ceil(64);
+                (mouse.1 - w.y) as usize / 32 * cols + (mouse.0 - w.x) as usize / 64
+            });
+            let mut pass = patch::Pass {
+                window: w,
+                format: self.pixel_format,
+                flow,
+                stats: &mut self.stats,
+                tick,
+                now,
+                deadline,
+                pointer,
+            };
+            if rec.try_patch && (ready.len() >= 24 || copied && ready.len() >= 8) && pass.flow.open(lane) {
                 if !pass.send(rec, &ready)? {
                     continue 'windows;
                 }
                 ready.retain(|t| rec.dirty.contains(t));
             }
+            let limit_hot = rec.limit_hot(w);
             let priority = |t: usize| {
                 let r = w.tile_rect(t).offset(w.x, w.y);
                 let attention = w.focused
                     && (usize::from(w.signature.width) * usize::from(w.signature.height) <= 262144
-                        || r.intersection(Rect::new(mouse.0 - 64, mouse.1 - 64, 128, 128))
+                        || pointer.is_some() && r.intersection(Rect::new(mouse.0 - 64, mouse.1 - 64, 128, 128))
                             .is_some());
                 (
                     if attention {
                         0
-                    } else if rec.hot(t, tick) {
+                    } else if limit_hot && rec.hot(t, tick) {
                         2
                     } else {
                         1
                     },
+                    pointer != Some(t),
                     !rec.revealed.contains(&t),
                     (t + nt - rec.cursor) % nt,
                 )
@@ -1576,66 +1687,31 @@ impl WindowStream {
             ready.sort_by_key(|&t| priority(t));
             let priorities: Vec<_> = ready.iter().map(|&t| priority(t).0).collect();
             for (t, pr) in ready.into_iter().zip(priorities) {
-                if budget.is_some_and(|limit| flow.lanes[SCREEN].flight >= limit) {
+                if budget.is_some_and(|limit| pass.flow.lanes[SCREEN].flight >= limit) {
                     continue 'windows;
                 }
                 if cpu_time() >= deadline {
                     return Ok(());
                 }
-                if !flow.open(lane) {
+                if !pass.flow.open(lane) || !pass.send_cell(rec, t, pr == 2)? {
                     // Without lanes-v1 every window shares one lane: stop,
                     // so smaller cells of later windows don't overtake.
-                    if !flow.screen {
+                    if !pass.flow.screen {
                         return Ok(());
                     }
                     continue 'windows;
                 }
-                if pr == 2 && flow.background_tokens < 64.0 {
-                    continue;
-                }
-                let rect = w.tile_rect(t);
-                let q = w.cell(rect, self.pixel_format)?;
-                let old = rec.base.get(&t);
-                let encoded = if old == Some(&q) {
-                    None
-                } else {
-                    let step = self.pixel_format.bytes_per_pixel(w.signature.alpha);
-                    Some(tile::encode(&q, old.map(Vec::as_slice), step)?)
-                };
-                self.stats.encoded_source_bytes += (rect.w * rect.h * 4) as u64;
-                self.stats.encode_attempts += 1;
-                let Some((format, data)) = encoded else {
-                    rec.dirty.remove(&t);
-                    rec.revealed.remove(&t);
-                    rec.cursor = (t + 1) % nt;
-                    self.stats.unchanged_tiles += 1;
-                    continue;
-                };
-                let payload = rec.tile_payload(rect, format, &data);
-                let n = 16 + payload.len();
-                if pr == 2 && n as f64 > flow.background_tokens {
-                    continue;
-                }
-                if !flow.media(lane, wire::WINDOW_TILE, &payload, Some((w.key, t)), now)? {
-                    if !flow.screen {
-                        return Ok(());
-                    }
-                    continue 'windows;
-                }
-                if pr == 2 {
-                    flow.background_tokens -= n as f64;
-                }
-                rec.commit_cell(t, q, &mut self.stats);
-                rec.last[lane] = flow.lanes[lane].sequence;
-                rec.cursor = (t + 1) % nt;
-                self.stats.window_tiles += 1;
             }
         }
         Ok(())
     }
     pub fn summary(&self) -> Value {
         let s = &self.stats;
-        json!({"draws":s.draws,"draw_bytes":s.draw_bytes,"scene_messages":s.scene_messages,"window_tiles":s.window_tiles,"encoded_source_bytes":s.encoded_source_bytes,
+        json!({"vp8":self.video.enabled, "vp8_frames":s.video_frames, "vp8_keyframes":s.video_keyframes,
+            "vp8_region":self.video.region(), "window_tile_bytes":s.window_tile_bytes,
+            "vp8_bytes":s.video_bytes, "vp8_encode_us":s.video_encode_us, "vp8_errors":self.video.errors,
+            "vp8_repair_cells":self.records.values().map(|r| r.repair.len()).sum::<usize>(),
+            "draws":s.draws,"draw_bytes":s.draw_bytes,"scene_messages":s.scene_messages,"window_tiles":s.window_tiles,"encoded_source_bytes":s.encoded_source_bytes,
             "hidden_candidates_skipped":s.hidden_candidates_skipped,"offscreen_candidates_skipped":0,"source_not_ready":s.source_not_ready,
             "visibility_rebuilds":s.visibility_rebuilds,"revealed_tiles_sent":s.revealed_tiles_sent,"unchanged_tiles":s.unchanged_tiles,
             "encode_attempts":s.encode_attempts,"windows":self.records.len(),

@@ -244,8 +244,13 @@ impl Apps {
             .env("LOGNAME", &user.name)
             .env("XDG_RUNTIME_DIR", self.runtime.join("xdg"))
             .env_remove("XDG_CACHE_HOME")
+            // The SSH login may be a tty. Applications use the desktop's
+            // session type to choose their own Wayland or Xwayland backend.
+            .env("XDG_SESSION_TYPE", "wayland")
             .env("WAYLAND_DISPLAY", "wayland-0")
-            .env("GDK_BACKEND", "wayland")
+            // GTK applications can restrict their allowed backends to X11.
+            // Prefer Wayland while leaving the private X display available.
+            .env("GDK_BACKEND", if self.x11.is_some() { "wayland,x11" } else { "wayland" })
             .env("QT_QPA_PLATFORM", "wayland")
             .env("MOZ_ENABLE_WAYLAND", "1")
             // Firefox draws its tabs in a title bar of its own, whose border
@@ -493,8 +498,13 @@ impl Apps {
             };
             if let Some((_, name)) = self.window_owners.remove(&(pid as u32)) {
                 exit["app"] = json!(name);
-                if !forced && (!libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0) {
-                    self.notice("error", &format!("{name} quit unexpectedly: {exit}"), Some(&name));
+                if !forced && libc::WIFSIGNALED(status) {
+                    let signal = libc::WTERMSIG(status);
+                    self.notice("error", &format!("{name} quit unexpectedly (signal {signal})."), None);
+                } else if !forced && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) != 0 {
+                    // Some tools use a nonzero exit status for a cancelled dialog.
+                    let code = libc::WEXITSTATUS(status);
+                    self.notice("warning", &format!("{name} exited with status {code}."), None);
                 }
             }
             self.note(&format!("process exited: {exit}"));

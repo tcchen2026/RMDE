@@ -1,0 +1,14 @@
+[package]
+name = "rdvp8"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+links = "vpx"
+
+[features]
+default = ["encoder", "decoder"]
+encoder = []
+decoder = []
+
+[dependencies]
+rdproto = { path = "../proto" }

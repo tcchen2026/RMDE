@@ -132,7 +132,7 @@ def check_dialog(directory):
     saved = json.loads(path.read_text())['recent']
     expected = dict(computer='fixture', identity=None, port=None,
                     remote_command='~/.rmde/rmde-server serve-stdio',
-                    fullscreen=False, resolution='auto', scale='auto', glass=False, connection_bar=True, keys='fullscreen', clipboard=True)
+                    fullscreen=False, resolution='auto', scale='auto', glass=False, vp8=True, connection_bar=True, keys='fullscreen', clipboard=True)
     assert saved == [expected], saved
     # The next start offers the last connection; Enter connects to it.
     client = Client(directory, env=env)
@@ -252,7 +252,7 @@ def check_install(directory):
     for mode, key in [('install-test', 'Return'), ('occupied', 'Return'), ('newer', 'Return'),
                       ('logoff', 'Return'), ('occupied', 'alt+t'), ('inactive', 'alt+c'),
                       ('logoff', 'alt+l'), ('newer', 'alt+t'), ('install-test', 'alt+i'),
-                      ('update-test', 'alt+u')]:
+                      ('install-arm64', 'alt+i'), ('update-test', 'alt+u')]:
         client = Client(directory, '--window', mode, env=env)
         try:
             find_window('^RMDE$')
@@ -482,6 +482,15 @@ def check_bbr(directory):
     return dict(days=round(days, 3))
 
 
+def check_vp8(directory):
+    from gui_common import vp8_toggle
+    def show(dialog):
+        wait_for(lambda: geometry(dialog)[3] > 400, 'no options')
+        press(dialog, 'alt+e')
+    return vp8_toggle(lambda: Client(directory, env=environment(directory)),
+                      press, show, directory / 'config/rdeclient/connections.json')
+
+
 def check_experience(directory):
     def choose_high(dialog):
         press(dialog, 'alt+o')
@@ -542,7 +551,7 @@ def main():
                             ('install', check_install), ('files', check_file_dialog), ('glass', check_glass),
                             ('fullscreen', check_fullscreen),
                             ('hidpi', check_hidpi), ('bbr', check_bbr), ('display', check_display),
-                            ('experience', check_experience)):
+                            ('experience', check_experience), ('vp8', check_vp8)):
             results.append(dict(name=name, **check(directory)))
             print('PASS', name, flush=True)
         passed = True

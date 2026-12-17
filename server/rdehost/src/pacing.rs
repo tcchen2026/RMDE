@@ -382,6 +382,7 @@ impl MediaSchedule {
 pub struct Pacing {
     pub storm: bool,
     pub delivered: bool,
+    pub video_interval: Option<Duration>,
     since: Option<Instant>,
     last: Option<Instant>,
 }

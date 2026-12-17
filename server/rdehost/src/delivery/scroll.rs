@@ -28,7 +28,7 @@ impl Plan {
     /// lane must invalidate partial destinations as well as complete ones.
     pub(super) fn send(
         self,
-        key: u64,
+        window: &Window,
         rec: &mut Record,
         flow: &mut Flow,
         tick: u64,
@@ -37,12 +37,12 @@ impl Plan {
     ) -> Result<bool> {
         let lane = rec.lane;
         let bytes = self.payload.len() + 16;
-        let hot = self.tiles.iter().any(|t| rec.hot(t.cell, tick));
+        let hot = rec.limit_hot(window) && self.tiles.iter().any(|t| rec.hot(t.cell, tick));
         if hot && flow.background_tokens < bytes as f64 {
             return Ok(false);
         }
         let cells = if lane == SCREEN {
-            self.tiles.iter().map(|t| (key, t.cell)).collect()
+            self.tiles.iter().map(|t| (window.key, t.cell)).collect()
         } else {
             Vec::new()
         };

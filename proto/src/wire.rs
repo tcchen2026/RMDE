@@ -114,7 +114,7 @@ impl Parser {
         let length = u32_at(h, 12) as usize;
         if &h[..4] != b"RDH1"
             || h[4] != 1
-            || !matches!(h[5], 1..=13 | crate::cursor::KIND | DESKTOP | crate::draw::KIND | IME | LANE | FILE)
+            || !matches!(h[5], 1..=13 | crate::cursor::KIND | DESKTOP | crate::draw::KIND | IME | LANE | FILE | crate::video::DATA | crate::video::END)
             || h[6..8] != [0, 0]
             || length > MAX_PAYLOAD
         {

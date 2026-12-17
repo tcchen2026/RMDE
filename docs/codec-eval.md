@@ -1,5 +1,179 @@
 # Codec evaluation
 
+## Software VP8 in windows-v1 (2026-12-17)
+
+The [video extension](../server/docs/WINDOW_PROTOCOL.md#vp8_data-22-and-vp8_end-23)
+keeps a fixed window-local rectangle for each prediction chain. An
+integration test moved a window 24 times while reversing the order of
+damage to two separated columns. The 320×192 region stayed at (64, 0)
+with one keyframe. The same test passed on a Raspberry Pi 5 and under
+ARM1176 emulation. The full set of 78 window replays passed on the
+Pi 5 and on the ARMv6 binary under QEMU. The emulator checks correctness
+only.
+
+### Encoder cost
+
+These measurements use one libvpx software thread at CPU-used −8,
+42 ms per picture and no lookahead. The input is pre-rendered RGB565.
+Times include colour conversion, resizing where indicated, compression
+and copying the packet. They exclude application drawing, compositor
+capture, SSH, client decoding and display. Each entry is the median of
+the runs' per-frame p50 CPU times. The 640×360 inputs use five runs of
+48 pictures. Larger inputs use three runs of 24 pictures. Orbit has
+moving objects and shadows. Tunnel has moving high-contrast edges.
+
+| Source | Coded | Target kb/s | Pi 5 | Single-vCPU x86-64 VPS |
+| --- | --- | ---: | ---: | ---: |
+| Orbit 640×360 | 640×360 | 1,920 | 5.64 ms | 5.73 ms |
+| Tunnel 640×360 | 640×360 | 1,920 | 5.87 ms | 6.07 ms |
+| Tunnel 1280×720 | 1280×720 | 6,500 | 21.64 ms | 24.04 ms |
+| Tunnel 1280×720 | 640×360 | 1,920 | 8.90 ms | 8.92 ms |
+| Tunnel 1920×1080 | 1920×1080 | 6,500 | 41.35 ms | 51.16 ms |
+| Tunnel 1920×1080 | 960×540 | 4,320 | 19.61 ms | 19.58 ms |
+
+At 1080p, CPU-used −16 reduced those native-size medians to 33.26 ms
+and 40.01 ms. A 42 ms interval leaves little CPU time for applications
+on a single-core machine. RMDE adjusts search effort, cadence and bitrate
+before reducing the coded dimensions. Pi Zero hardware was unavailable.
+
+### Bytes including the sharp refresh
+
+A Linux replay passed 48 original shader pictures at 640×360 through the
+host's window delivery loop at 42 ms intervals. It used RGB565, a fixed
+1,250,000 B/s ceiling, immediate acknowledgements and no SSH framing.
+The replay advanced until every final tile matched the source exactly.
+Both paths can coalesce updates, so the totals cover the same source
+interval with different numbers of pictures delivered.
+
+| Scene | VP8 off, bytes | VP8 on, bytes | Of which final exact tiles | VP8 pictures |
+| --- | ---: | ---: | ---: | ---: |
+| Aurora | 2,665,391 | 1,079,037 | 147,800 | 38 |
+| Orbit | 2,609,072 | 1,038,704 | 84,303 | 38 |
+| Tunnel | 1,140,047 | 1,042,147 | 92,949 | 38 |
+| Grain | 2,980,399 | 1,394,135 | 461,085 | 37 |
+
+Orbit kept the static top 96 rows out of the video region. Grain is
+decorrelated noise. Lower traffic on this input comes with severe
+detail loss. At 1,920 kb/s the luma SSIM of a separate 48-picture
+encode was 0.379 for Grain, 0.955 for Tunnel, 0.982 for Orbit and
+0.986 for Aurora. The comparison used FFmpeg's YUV420p conversion
+of the original RGB565 pictures.
+
+A local Firefox test played a 640×360 WebM loop beside static text for
+eight seconds. The captured region was 640×384 at (64, 96) in a
+1280×758 window. The bottom 24 rows rounded the region to whole cells.
+All 182 VP8 pictures shared this rectangle and needed one keyframe.
+The sidebar was pixel-identical throughout. After pause, the repaired
+image matched a forced refresh. The viewer received 2.62 MB including
+repair, compared with 1.62 MB with VP8 disabled and the normal repaint
+throttling. Smoother motion can use more bandwidth.
+
+### Slow playback and tile scheduling
+
+An isolated Firefox test played a local WebM into a canvas, first at
+420×236 and then at 1470×924. The Linux client used a local bridge and
+a 250,000 B/s cap. The table counts complete video pictures and
+WINDOW_TILE packets over a fixed playback interval. These runs compare
+an earlier VP8 build with the revised static x64 host bundled in the
+desktop client. The counts include the initial switch to video. The
+exact repair after pause was checked separately against a forced refresh.
+
+| Source interval | Observation | Earlier pictures / tiles | Revised pictures / tiles |
+| --- | --- | ---: | ---: |
+| 2530 ms | 20 s | 0 / 2695 | 6 / 898 |
+| 300 ms | 13 s | 0 / 1645 | 39 / 65 |
+
+In both cases the final video rectangle covered the canvas and the last
+quarter of playback needed no additional tile packets. Four more runs
+with the native Linux development host reproduced both results for
+coverage and steady tile count. The slow source needed several seconds
+to qualify. Encoding cannot increase the source frame rate. A separate
+regression test enlarges content within one window and checks the new
+generation, stable tile count and final pixels. A rising VP8 frame count
+alone can hide an undersized region.
+
+A Linux host replay used RGB565 captures of browser, editor and terminal
+windows with and without antialiasing, plus files, photos and a terminal
+flood. Each capture used four pointer locations and two fixed rates.
+The replay advanced in 16 ms steps with a simulated 224 ms ACK delay
+and 4 MiB credit. The measured delay ends when the host queues the cell
+under the pointer. Network and client display time are excluded.
+
+| Rate | Pointer p95 before | Pointer p95 after | Worst full paint, both |
+| --- | ---: | ---: | ---: |
+| 131,072 B/s | 352 ms | First pass | 6640 ms |
+| 250,000 B/s | 160 ms | First pass | 3552 ms |
+
+In sequential replay at 250,000 B/s, the sum of dirty cells just before
+each new picture fell from 101,564 to 32,181. Traffic including final
+repair grew from 7.51 MB to 7.99 MB. The counter measures pending exact
+work and excludes cells in active video. In particular, the fast terminal
+flood stayed lossless and left more cells pending than before. Editor
+and terminal sequences used no video. Browser tab changes could still
+trigger video. Every final tile base matched its RGB565 source. These
+runs submitted pictures every 128 ms, with 48 ms for the terminal flood
+and 1900 ms for photos.
+
+A two-window replay paired 1280×1024 crops from the browser, editor and
+terminal with a status line changing every 512 ms in a second window.
+At 128,000 and 250,000 B/s, with VP8 on and off and a status line one
+or eight cells wide, all 528 changes reached the host queue. The longest
+wait was 64 ms. Both windows finished with exact tile bases in all 24 runs.
+
+In two SSH W3 runs with 100 ms RTT, 1 MB/s and simulated loss disabled,
+the focused window using ordinary screen bandwidth during keyboard
+scrolling reduced page delivery p95 from 218 and 209 ms to 153 and 144 ms.
+Single-line delivery p95 changed from 131 and 127 ms to 128 and 126 ms.
+Each run measured 20 lines and ten pages in Xfce Terminal.
+
+### Typing alongside continuous motion
+
+The [W6 harness](../clients/desktop/tests/experience.py) ran over SSH
+with one 1280×720 noise window, a terminal and a text editor. The two
+modes used the same Linux host and headless client binaries, Medium
+profile and seeds 1 and 2. SHA-256 prefixes were `3eb1d5d0` on the host
+and `8e1cf009` on the client, before adding the ARM installers. Rates
+cover a 60 s interval after warm-up. The p95 column gives the slower
+of the two windows, each with 20 key-to-glyph measurements.
+
+| Network | VP8 | Full-window equivalents/s | Motion KB/s | Host CPU | Key p95, ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 100 ms, 1 MB/s, 0.2% loss | Off | 0.46 / 0.47 | 861 / 869 | 1.1% / 1.1% | 146 / 131 |
+| 100 ms, 1 MB/s, 0.2% loss | On | 6.49 / 6.07 | 240 / 223 | 8.1% / 7.5% | 119 / 123 |
+| 300 ms, 128 KB/s, 1% loss | Off | 0.04 / 0.05 | 76 / 93 | 0.7% / 0.7% | 365 / 389 |
+| 300 ms, 128 KB/s, 1% loss | On | 6.12 / 8.93 | 37 / 48 | 4.8% / 6.3% | 359 / 603 |
+
+Each pair gives the two runs in seed order. The rate counts delivered
+destination area, including scaled pictures. On the slower link the
+encoder stepped down to 640×360 in both runs. It stayed at 1280×720 on
+the faster link. Host CPU is a percentage of one logical core. Peak
+host RSS ranged from 45 to 60 MiB during playback and 28 to 29 MiB
+with VP8 off. The [typing target](guide.md#goal) was met on the faster
+link. Neither mode reliably met 350 ms on the slower link. The small
+samples and different loss positions limit comparisons of tail latency.
+
+[Capture verification](../clients/desktop/tests/verify_vp8.py)
+reassembled all 1,678 complete VP8 pictures including warm-up and
+decoded them with FFmpeg's native VP8 decoder. The separate
+`make vp8-test` comparison also checked the decoded YUV planes against
+libvpx for a deterministic fragmented sequence.
+
+A follow-up after the tile scheduling changes used the bundled x64
+host (`247c3fa85625`) and Linux client (`2cd18079b574`) with seed 1.
+Each typing column reports p95 milliseconds from key to glyph. W1 and
+W6 report the slower of the two windows. W2 measures typing while a
+different terminal prints continuously. W3 measures page delivery.
+
+| RTT and downstream | W1 quiet | W2 output | W6 video | W3 page |
+| --- | ---: | ---: | ---: | ---: |
+| 100 ms, 1 MB/s, 0.2% loss | 116 | 118 | 119 | 147 |
+| 300 ms, 128 KB/s, 1% loss | 356 | 394 | 341 | 406 |
+
+The slower connection still missed the 350 ms typing target in W1 and
+W2. W6 delivered 6.0 and 9.4 full-window equivalents/s respectively.
+On the slow link the coded size fell to 320×180, trading detail for
+cadence. FFmpeg decoded 365 and 567 complete pictures including warm-up.
+
 ## Reusing repeated window pixels (2026-12-15)
 
 RMDE now looks for repeated shapes inside the pixels of any window.

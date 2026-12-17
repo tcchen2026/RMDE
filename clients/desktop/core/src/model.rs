@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[path = "glass.rs"]
 mod glass;
+#[path = "model/video.rs"]
+pub(crate) mod video;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -78,6 +80,7 @@ pub(crate) struct Window {
     pub raw: Vec<u8>,
     bgra: Vec<u8>,
     seen: Vec<bool>,
+    overlay: Option<video::Overlay>,
 }
 
 impl Window {
@@ -113,6 +116,7 @@ impl Window {
             self.raw[start..start + w * step]
                 .copy_from_slice(&raw[row * w * step..(row + 1) * w * step]);
         }
+        video::Overlay::repair(&mut self.overlay, x, y);
         self.expand(x, y, w, h);
         self.seen[y / 32 * self.width.div_ceil(64) + x / 64] = true;
     }
@@ -157,6 +161,7 @@ impl Window {
                     break;
                 }
                 self.seen[row * cols + col] = true;
+                video::Overlay::repair(&mut self.overlay, col * 64, row * 32);
             }
         }
     }
@@ -183,6 +188,9 @@ pub(crate) struct Model {
     pub shadow: bool,
     /// Requested at connect time, then intersected with WELCOME.
     pub glass: bool,
+    pub vp8: bool,
+    active_video: Option<(u32, rdproto::video::Stream)>,
+    video_generation: u32,
     pub files: bool,
     pub max_bps: u32,
     last_file: u32,
@@ -319,6 +327,7 @@ impl Model {
                 self.ime = extensions.contains(&"ime-v1");
                 self.shadow = extensions.contains(&scene::EXTENSION);
                 self.glass &= extensions.contains(&scene::GLASS_EXTENSION);
+                self.vp8 &= extensions.contains(&rdproto::video::EXTENSION);
                 self.files &= extensions.contains(&rdproto::files::EXTENSION);
                 if !extensions.contains(&wire::CLIPBOARD_EXTENSION) {
                     self.sharing = None;
@@ -513,6 +522,7 @@ impl Model {
                         glass: e.glass,
                         raw: vec![0; width * height * self.profile.pixel_format().bytes_per_pixel(e.alpha)],
                         bgra: [224, 224, 224, 255].repeat(width * height),
+                        overlay: None,
                         seen: vec![false; width.div_ceil(64) * height.div_ceil(32)],
                     };
                     (window, true)
@@ -538,6 +548,7 @@ impl Model {
         self.max_window_id = self
             .max_window_id
             .max(self.order.iter().copied().max().unwrap_or(0));
+        self.video_scene();
         self.release_waiting()
     }
 
@@ -982,6 +993,9 @@ fn paint(
                     window.alpha,
                 );
             }
+        }
+        if let Some(overlay) = &window.overlay {
+            overlay.paint(window, out, stride, (x0, y0), (l, t, r, b));
         }
     }
 }

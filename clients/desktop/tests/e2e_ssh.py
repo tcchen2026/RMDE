@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import zlib
 
 from control_client import Control, HandshakeError
-from capture import ordered
+from capture import ordered, MEDIA, VP8_DATA, VP8_END
 from draw_reference import apply as apply_draw
 from native_checks import check_input as check_native_input
 from x11_checks import check_xterm
@@ -194,10 +194,14 @@ def replay(directory, media_frames, size, sequences):
         elif kind == DESKTOP:
             desktop = W.obj(payload)
             resize(canvas, desktop['width'], desktop['height'])
-        elif kind in (W.SCENE, W.WINDOW_TILE, DRAW):
+        elif kind in MEDIA:
             assert sequence == accepted.get(lane, 0) + 1
             accepted[lane] = sequence
-            if kind == W.SCENE:
+            if kind in (VP8_DATA, VP8_END):
+                # This reference checks exact desktop pixels after repair.
+                # The VP8 decoder test verifies the transient pictures.
+                pass
+            elif kind == W.SCENE:
                 canvas.apply_scene(payload)
                 maximum_id = max(maximum_id, max(canvas.windows, default=0))
                 pending, waiting = waiting, []
@@ -219,7 +223,7 @@ def replay(directory, media_frames, size, sequences):
 
 
 class Viewer:
-    def __init__(self, harness, name, config=None, mode='--headless', resolution=None):
+    def __init__(self, harness, name, config=None, mode='--headless', resolution=None, vp8=True):
         self.directory = harness.directory / name
         self.directory.mkdir()
         self.control_path = self.directory / 'control.json'
@@ -232,7 +236,7 @@ class Viewer:
         self.log = (self.directory / 'client.log').open('wb')
         self.started = time.monotonic()
         self.process = subprocess.Popen([str(CLIENT_BINARY),
-            mode, *(['--resolution', resolution] if resolution else []), '--profile', CLIENT_PROFILE,
+            mode, *([] if vp8 else ['--no-vp8']), *(['--resolution', resolution] if resolution else []), '--profile', CLIENT_PROFILE,
             '--control-file', str(self.control_path), '-F', str(config or harness.config),
             '--remote-command', harness.remote('serve-stdio'), '--ssh-program', str(wrapper), harness.destination],
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)

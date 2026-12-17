@@ -71,13 +71,13 @@ grey underline.
   twice (above, Terminal is pinned and open). A right click on an app in
   Start, or a window's menu, pins or unpins it. The host keeps the pins
   in `~/.config/rdehost/taskbar.json`.
-- **Window buttons:** one per toplevel window, with its title, in the
-  order the windows first appeared, so buttons don't jump. A click activates the window, or
-  minimizes it when it is focused. A right click opens the window menu,
-  charcoal like every menu of the shell:
-  Minimize or Restore, Maximize or Restore Size, Pin to taskbar or Unpin
-  from taskbar, Force Quit… (only for a window that doesn't answer
-  pings), and Close.
+- **Window buttons** appear in the order the windows first opened. Each
+  main window shares its button with its dialogs and tool windows. A click
+  brings the group forward and focuses its topmost window. Clicking the
+  active button minimizes the group. The right-click menu offers Minimize
+  or Restore, Maximize or Restore Size, Pin to taskbar or Unpin from
+  taskbar, Force Quit… (only for a window that doesn't answer pings),
+  and Close.
 - **Tray:** three bars for the round trip (green below 150 ms, amber
   below 400 ms, red above; grey while detached), its milliseconds, and the
   host's time over the date. The round trip redraws only when its colour
@@ -116,9 +116,10 @@ their apps on the right with their icons, and two actions along the bottom.
 
 As on Windows:
 
-- **Alt+Tab** opens the switcher in the middle of the screen: every window,
-  minimized ones too, most recent first, each with its icon and title, as
-  dark as the taskbar; the chosen one is lit, with an accent bar. It starts on the window before the current one;
+- **Alt+Tab** shows the same window groups as the taskbar, including
+  minimized groups, most recent first. Switching back to an application
+  brings its dialogs forward with it. The switcher highlights the previous
+  group first.
   Tab moves on, Shift+Tab and the arrows move either way. Releasing Alt
   switches to the lit window, Enter does too, and Escape keeps the current
   one. Apps never see the Tab; they see Alt go down and up, so none keeps
@@ -129,9 +130,11 @@ As on Windows:
   minimized, the active one on top. Other combinations reach the app.
   Both keys reach the desktop whenever the client sends key combinations
   (its "Apply key combinations" setting; by default in full screen).
-- **Alt+F4** closes the active window, as its close button does, so an
-  app with unsaved work still asks first. With a menu open, it closes
-  the menu; over the bare desktop, it asks to log off. Apps see only Alt.
+- **Alt+F4** asks the active window to close, just like its × button.
+  Closing a dialog leaves its owner open. The application can still ask
+  about unsaved work. An open shell menu, Wayland popup or recognized
+  X11 menu takes precedence over the application window. Over the bare
+  desktop Alt+F4 asks to log off.
 - **Double-clicking a title bar** maximizes the window or restores it.
 - **Dropping a window at the screen's top edge** maximizes it; at the
   left or right edge, it takes that half of the screen. It keeps its old
@@ -155,9 +158,9 @@ that they should know about:
 - a window refused because the viewer's cache limit was reached;
 - the link limiting the requested speed.
 
-They show as toasts at the top right, as Windows shows them, for 5 s:
-dark, with a badge for the level (i, ! or ×) and the app's name; a click
-closes one. The host
+Toasts appear at the top right for five seconds. They move down to keep
+the active window's title bar and close button accessible. Each shows
+a level badge (i, ! or ×). Click a toast to close it. The host
 also implements `org.freedesktop.Notifications` on the session bus, so app
 notifications (a build finished, a new mail) appear the same way.
 
@@ -170,7 +173,9 @@ one-pixel border goes round it in the accent blue, grey while another
 window has the focus, and the client's shadow sets it off the desktop.
 The border is thin, so the pointer resizes from a band around it: 6
 pixels outside, 4 inside, and 16 along each corner; the cursor shows
-the direction. A window stays active while its menu
+the direction. On a maximized RMDE frame the buttons reach the top
+edge, and clicking the top-right corner closes the window. A window
+stays active while its menu
 is open, as on Windows: the toplevel keeps xdg's activated state, and
 its frame and taskbar button stay lit.
 
@@ -180,7 +185,11 @@ its frame and taskbar button stay lit.
   prefers server-side frames. The frame is four thin built-in windows
   under the app's: the title bar, and the three other sides, so nothing
   hidden is stored or sent. Its title moves the window, the band around
-  it resizes it, and its buttons act on it.
+  it resizes it, and its buttons act on it. A dialog can be maximized,
+  snapped or closed independently. Minimizing it hides the whole group
+  so the taskbar can bring it back. When opening a window or shrinking
+  the desktop, RMDE allows space for the frame. If the application needs
+  more room than is available, the close button stays in view.
 - **The built-in apps** draw the same frame with the kit.
 - **Glass effects** are optional and off by default. When enabled, the
   viewer softens the backdrop inside the 30-pixel caption, adds a
@@ -193,7 +202,7 @@ its frame and taskbar button stay lit.
   with another setting updates existing windows too.
 - **GTK windows with header bars** draw their own title bar, which
   the RMDE theme styles to match. Their border falls outside the window geometry,
-  which RemoteDE doesn't keep, so they have none. Apps built on libadwaita
+  which RMDE doesn't keep, so they have none. Apps built on libadwaita
   keep their own style, since libadwaita doesn't load themes.
 - **The shadow.** Every window, menu and toast casts a soft black shadow,
   12 pixels to the right and below, fading in at the top and left ends.

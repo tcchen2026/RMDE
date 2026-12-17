@@ -83,8 +83,8 @@ impl RectWatch {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectPrompt {
-    Install,
-    Update,
+    Install(crate::ServerArch),
+    Update(crate::ServerArch),
     NewerServer { protocol: u64 },
     /// Only the generation the user was asked about may be replaced.
     Existing { generation: u64, attached: bool },
@@ -334,6 +334,7 @@ impl Session {
         let stderr_notifications = Arc::downgrade(&notifications);
         let mut connection = Connection::new();
         connection.model.glass = target.glass;
+        connection.model.vp8 = target.vp8;
         if target.clipboard && interactive {
             connection.model.sharing = Some(Default::default());
             connection.model.files = true;
@@ -845,7 +846,28 @@ impl Drop for Session {
     }
 }
 
+impl crate::model::video::Reader {
+    pub(crate) fn receive<'a>(
+        &mut self,
+        shared: &'a Shared,
+        mut state: std::sync::MutexGuard<'a, Connection>,
+        lane: u32,
+        packet: wire::Packet,
+    ) -> Result<std::sync::MutexGuard<'a, Connection>> {
+        if let Some(pending) = self.push(&mut state.model, lane, packet)? {
+            drop(state);
+            let pixels = self.decode();
+            state = shared.connection.lock().unwrap();
+            if state.state != State::Closed && (lane == 0 || state.lanes.active == Some(lane)) {
+                pending.finish(&mut state.model, pixels)?;
+            }
+        }
+        Ok(state)
+    }
+}
+
 fn reader(shared: Arc<Shared>, mut stdout: impl Read) {
+    let mut video = crate::model::video::Reader::default();
     let mut parser = wire::Parser::default();
     let mut buffer = [0u8; 65536];
     loop {
@@ -885,10 +907,21 @@ fn reader(shared: Arc<Shared>, mut stdout: impl Read) {
             let mut input = &buffer[..count];
             while !input.is_empty() {
                 let size = (state.model.width, state.model.height);
-                match parser
-                    .feed(&mut input)
-                    .and_then(|p| p.map(|p| state.model.apply(p)).transpose())
-                {
+                let result = match parser.feed(&mut input) {
+                    Ok(Some(p)) if crate::model::video::Reader::handles(p.kind) => {
+                        let seq = p.seq;
+                        state = match video.receive(&shared, state, 0, p) {
+                            Ok(guard) => guard,
+                            Err(reason) => {
+                                shared.abort(reason);
+                                return;
+                            }
+                        };
+                        Ok(Some(Applied::Media(seq)))
+                    }
+                    packet => packet.and_then(|p| p.map(|p| state.model.apply(p)).transpose()),
+                };
+                match result {
                     Ok(Some(Applied::LoggedOut)) => {
                         if !matches!(state.confirmation, Confirmation::LoggingOut) {
                             failed = Some("unexpected logoff response".into());
@@ -940,7 +973,10 @@ fn reader(shared: Arc<Shared>, mut stdout: impl Read) {
                         }
                     }
                     Ok(Some(Applied::FileCancel(id))) => state.files.cancel_if(id),
-                    Ok(Some(Applied::LaneClosed(lane))) => state.lanes.closed(lane),
+                    Ok(Some(Applied::LaneClosed(lane))) => {
+                        state.model.video_lane_closed(lane);
+                        state.lanes.closed(lane);
+                    }
                     Ok(None) => break,
                     Err(reason) => {
                         failed = Some(reason);
@@ -1025,8 +1061,8 @@ fn writer(
                                     let bytes = wire::message(wire::HELLO, 0, value).expect("local HELLO fits RDH1");
                                     stdin.write_all(&bytes)
                                 }
-                                ConnectPrompt::Install | ConnectPrompt::Update => {
-                                    server.expect("installer offered").upload(&mut stdin, hello)
+                                ConnectPrompt::Install(arch) | ConnectPrompt::Update(arch) => {
+                                    server.expect("installer offered").image(arch).upload(&mut stdin, hello)
                                 }
                             };
                             if let Err(e) = result {

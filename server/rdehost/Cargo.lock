@@ -624,6 +624,7 @@ dependencies = [
  "rddraw",
  "rdproto",
  "rdui",
+ "rdvp8",
  "rustbus",
  "rustix",
  "serde_json",
@@ -645,6 +646,13 @@ name = "rdui"
 version = "0.1.0"
 dependencies = [
  "rddraw",
+ "rdproto",
+]
+
+[[package]]
+name = "rdvp8"
+version = "0.1.0"
+dependencies = [
  "rdproto",
 ]
 

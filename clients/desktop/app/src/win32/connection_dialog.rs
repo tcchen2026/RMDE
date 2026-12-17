@@ -49,6 +49,7 @@ const GLASS: i32 = 124;
 const KEYS: i32 = 130;
 const CLIPBOARD: i32 = 131;
 const PROFILE: i32 = 140;
+const VP8: i32 = 141;
 const REMOTE_COMMAND: i32 = 151;
 /// Grey notes; labels and groups have no id of their own.
 const NOTE: i32 = 200;
@@ -108,6 +109,7 @@ impl State {
             ui::send(self.item(SCALE), CB_SETCURSEL, scale, 0);
             self.update_scale();
             ui::set_checked(self.item(GLASS), c.glass);
+            ui::set_checked(self.item(VP8), c.vp8);
             ui::set_checked(self.item(BAR), c.connection_bar);
             let keys = Keys::ALL.iter().position(|k| k.0 == c.keys).unwrap_or(0);
             ui::send(self.item(KEYS), CB_SETCURSEL, keys, 0);
@@ -138,6 +140,7 @@ impl State {
             fullscreen: ui::checked(self.item(FULL_SCREEN)),
             display: Display::selected(selected(RESOLUTION), selected(SCALE)),
             glass: ui::checked(self.item(GLASS)),
+            vp8: ui::checked(self.item(VP8)),
             connection_bar: ui::checked(self.item(BAR)),
             keys: Keys::ALL[selected(KEYS) % Keys::ALL.len()].0,
             clipboard: ui::checked(self.item(CLIPBOARD)),
@@ -542,10 +545,12 @@ impl State {
         });
         let profile_names: Vec<&str> = PROFILES.iter().map(|p| p.1).collect();
         let experience = page(&|| {
-            group("Performance", (28, 110, 444, 96));
+            group("Performance", (28, 110, 444, 190));
             label("Connection &speed:", (44, 138, 120, 20));
             combo(PROFILE, false, &profile_names, (168, 134, 288, 200));
             note("A setting is a ceiling; RMDE always adapts below it.", (44, 172, 412, 20));
+            check(VP8, &connections::VP8_LABEL.replace("VP8", "&VP8"), false, false, (44, 206, 412, 22));
+            note(connections::VP8_HELP, (64, 236, 392, 48));
         });
         let advanced = page(&|| {
             group("Connection", (28, 110, 444, 68));

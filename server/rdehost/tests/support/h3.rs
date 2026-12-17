@@ -794,6 +794,54 @@ fn h3_idle_xwayland_exits_normally_and_restarts() {
 }
 
 #[test]
+fn h3_last_x11_client_can_exit_during_the_window_manager_handshake() {
+    for code in [0, 1] {
+        let desktop = Desktop::with_spawn(None, |_, path| {
+            let launcher = path.join("probe-xwayland");
+            // Accept a short-lived probe, announce the right display, then
+            // close the WM socket before the first reply and report the exit.
+            let script = r#"#!/usr/bin/python3
+import os, socket, sys, time
+def fd(flag):
+    return int(sys.argv[sys.argv.index(flag) + 1])
+listener = socket.socket(fileno=fd('-listenfd'))
+listener.settimeout(3)
+listener.accept()[0].close()
+os.write(fd('-displayfd'), (sys.argv[1][1:] + '\n').encode())
+wm = socket.socket(fileno=fd('-wm'))
+wm.settimeout(3)
+assert wm.recv(4096)
+wm.close()
+time.sleep(.1)
+sys.exit(EXIT_CODE)
+"#;
+            fs::write(&launcher, script.replace("EXIT_CODE", &code.to_string())).unwrap();
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+            let config = path.join("config.json");
+            let mut value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+            value["_test_xwayland"] = json!(launcher);
+            fs::write(config, serde_json::to_vec(&value).unwrap()).unwrap();
+        });
+        let mut bridge = desktop.bridge();
+        bridge.hello();
+        launch_xterm(&desktop);
+        let log_path = desktop.path.join("apps.log");
+        menu_wait(&mut bridge, &desktop, |s| {
+            let log = fs::read_to_string(&log_path).unwrap();
+            log.lines().find_map(|line| line.strip_prefix("Xwayland starting: ")?.split(',').next())
+                .and_then(|pid| pid.parse::<u32>().ok()).is_some_and(|pid| {
+                    s["app_exit_codes"].as_array().unwrap().iter().any(|exit| exit["pid"] == pid && exit["exit_code"] == code)
+                })
+        });
+        let log = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(log.contains("Xwayland stopped unexpectedly"), code != 0, "{log}");
+        fs::write(desktop.path.join("probe-xwayland"), b"#!/bin/sh\nexec Xwayland \"$@\"\n").unwrap();
+        launch_xterm(&desktop);
+        menu_wait(&mut bridge, &desktop, |s| xterm_window(s).is_some());
+    }
+}
+
+#[test]
 fn h3_failed_starts_pause_then_retry_while_wayland_works() {
     let desktop = Desktop::with_spawn(None, |_, path| {
         let launcher = path.join("retry-xwayland");

@@ -6,7 +6,7 @@
 //! top, and the three other sides, so no hidden pixels are kept or sent.
 //! They follow the window's place, size, focus and title; the title moves
 //! the window, the border resizes it, and the buttons act on it.
-use super::Compositor;
+use super::{Compositor, Role};
 use crate::{builtin::Builtin, window::Rect};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
 use rdui::widgets::{title_height, TitleAction, TitleBar, BORDER};
@@ -110,6 +110,31 @@ pub(super) fn inset(area: Rect) -> Rect {
     Rect::new(area.x + BORDER, area.y + top, (area.w - 2 * BORDER).max(1), (area.h - top - BORDER).max(1))
 }
 
+/// The caller reserves any server-side frame before fitting the content.
+/// Respect the app's minimum size and keep its top right corner reachable.
+pub(super) fn fit(room: Rect, mut content: Rect, role: &Role) -> Rect {
+    if !role.is_toplevel() { return content; }
+    if content.w > room.w || content.h > room.h {
+        let min = match role {
+            Role::Toplevel(top) => smithay::wayland::compositor::with_states(top.wl_surface(), |s| {
+                use smithay::wayland::shell::xdg::SurfaceCachedState;
+                s.cached_state.get::<SurfaceCachedState>().current().min_size
+            }),
+            Role::X11(window) => window.min_size().unwrap_or_default(),
+            Role::Popup(_) => return content,
+        };
+        content.w = content.w.min(room.w.max(min.w));
+        content.h = content.h.min(room.h.max(min.h));
+    }
+    position(room, content)
+}
+
+fn position(room: Rect, mut content: Rect) -> Rect {
+    content.x = content.x.max(room.x).min(room.x + room.w - content.w);
+    content.y = content.y.clamp(room.y, room.y + (room.h - content.h).max(0));
+    content
+}
+
 /// The frame around `content`: the border on every side, the title bar on top.
 pub(super) fn outer(content: Rect) -> Rect {
     let top = BORDER + title_height();
@@ -166,7 +191,7 @@ impl Compositor {
         for w in crate::window::scene_windows(&self.windows).rev() {
             let target = self.framed(w.key).unwrap_or(w.key);
             let resizable = self.windows.iter().find(|t| t.key == target)
-                .filter(|t| self.shell_toplevel(t) && !t.maximized && !t.fullscreen);
+                .filter(|t| self.app_toplevel(t) && !t.maximized && !t.fullscreen);
             let outline = resizable.map(|t| if self.decorated(t.key) { outer(t.bounds()) } else { t.bounds() });
             if let Some(edges) = outline.and_then(|o| band(o, x, y)) {
                 return Some((target, edges));
@@ -218,6 +243,35 @@ impl Compositor {
         if self.decorated(key) { inset(area) } else { area }
     }
 
+    /// Only adjust newly mapped windows or newly added frames. A later
+    /// commit must not undo a user's drag or repeat a refused configure.
+    pub(super) fn fit_mapped(&mut self, key: u64) {
+        let Some(w) = self.windows.iter().find(|w| w.key == key) else { return };
+        if w.fullscreen || w.maximized { return; }
+        let Some(m) = self.managed.get(&key) else { return };
+        let bounds = w.bounds();
+        let rect = fit(self.content_area(key, self.work_area()), bounds, &m.role);
+        if (rect.w, rect.h) != (bounds.w, bounds.h) {
+            self.place(key, rect);
+        } else if rect != bounds {
+            self.move_window(key, rect.x, rect.y);
+        }
+    }
+
+    /// Applications can change their minimum size after the initial map.
+    /// Position the size they actually committed without asking them to
+    /// shrink again or fighting an interactive drag.
+    pub(super) fn position_changed_size(&mut self, key: u64) {
+        if self.grab.as_ref().is_some_and(|g| g.key == key) { return; }
+        let Some(w) = self.windows.iter().find(|w| w.key == key && self.app_toplevel(w)) else { return };
+        if w.fullscreen { return; }
+        let bounds = w.bounds();
+        let rect = position(self.content_area(key, self.work_area()), bounds);
+        if rect != bounds {
+            self.move_window(key, rect.x, rect.y);
+        }
+    }
+
     /// Adds, moves, retitles and removes frames to match their windows.
     pub fn sync_frames(&mut self) {
         if !self.decorations.early.is_empty() {
@@ -243,15 +297,13 @@ impl Compositor {
             self.remove_builtin(key);
         }
         let framed: BTreeSet<u64> = self.decorations.frames.values().map(|f| f.content).collect();
-        let missing: Vec<u64> = self
-            .decorations
-            .wanted
+        let missing: Vec<_> = self.windows
             .iter()
-            .filter(|key| !framed.contains(key))
-            .copied()
-            .filter(|&key| self.windows.iter().any(|w| w.key == key && w.mapped))
+            .filter(|w| w.mapped && self.decorated(w.key) && !framed.contains(&w.key))
+            .map(|w| w.key)
             .collect();
         for content in missing {
+            self.fit_mapped(content);
             for side in [Side::Top, Side::Left, Side::Right, Side::Bottom] {
                 let state = Rc::new(RefCell::new((String::new(), false)));
                 let bar = (side == Side::Top).then(|| TitleBar::new(""));

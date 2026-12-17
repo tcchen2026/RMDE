@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::{Compositor, Managed, Role};
+use super::{Compositor, Role};
 use crate::{builtin::Builtin, window::{Rect, Window}};
 use rdapps::shell::{Confirm, Launcher, Shared, ShellAction, ShellWindow, SnapPreview, StartMenu, Switcher, Taskbar, Toast, WindowMenu};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io, path::{Path, PathBuf}, time::{Duration, Instant}};
@@ -42,6 +42,10 @@ pub(super) struct Shell {
     pub actions: Vec<ShellAction>,
     /// Keys whose press the shell took, so their release is its too.
     taken: BTreeSet<u16>,
+    /// Some applications dismiss their menu on Alt itself, before F4 arrives.
+    alt_menu: Option<u64>,
+    /// An X11 menu grab needs an unmodified Escape after the last Alt release.
+    x11_escape: Option<(u64, u64)>,
     /// The Windows key is down, and nothing else was pressed with it.
     super_alone: bool,
     /// The windows Windows+D minimized, bottom first, to bring back.
@@ -95,13 +99,6 @@ impl Compositor {
             (self.viewport.h - if dock { Taskbar::height() } else { 0 }).max(1))
     }
 
-    pub fn shell_toplevel(&self, w: &Window) -> bool {
-        w.mapped && w.parent.is_none() && !self.desktop_shell.windows.contains_key(&w.key) && !self.is_frame(w.key)
-            && (self.builtins.contains_key(&w.key)
-                || matches!(self.managed.get(&w.key), Some(Managed { role: Role::Toplevel(_), .. }))
-                || matches!(self.managed.get(&w.key), Some(Managed { role: Role::X11(x), .. }) if !x.is_override_redirect()))
-    }
-
     /// Plan before changing the desktop. A failed HELLO must leave the
     /// current viewer and every window alone.
     pub(crate) fn cache_plan(&self, limit: usize, format: rdproto::tile::PixelFormat) -> Option<Vec<u64>> {
@@ -125,7 +122,7 @@ impl Compositor {
         }
         // Bottom first. Never separate a popup from its parent.
         for w in visible {
-            if !self.shell_toplevel(w) || parents.contains(&w.key) || w.focused {
+            if !self.taskbar_window(w) || parents.contains(&w.key) || w.focused {
                 continue;
             }
             hide.push(w.key);
@@ -162,8 +159,8 @@ impl Compositor {
 
     pub fn refresh_shell(&mut self, rtt_ms: Option<u32>, now: Instant) {
         self.ensure_taskbar();
-        let windows = self.windows.iter().rev().filter(|w| self.shell_toplevel(w));
-        let active = self.active();
+        let windows = self.windows.iter().rev().filter(|w| self.taskbar_window(w));
+        let active = self.active().map(|k| self.family_root(k));
         let mut desktop = self.desktop_shell.desktop.borrow_mut();
         let changed = windows.clone().count() != desktop.windows.len()
             || windows.clone().zip(&desktop.windows).any(|(w, s)| {
@@ -311,10 +308,29 @@ impl Compositor {
     pub(super) fn shell_focusable(&self, key: u64) -> bool {
         !matches!(self.desktop_shell.windows.get(&key), Some(Kind::Taskbar | Kind::Toast | Kind::Switcher | Kind::Snap))
             && !self.is_frame(key)
+            // X11 manages input to override-redirect surfaces. A transient
+            // fullscreen notice must not take the keyboard from its owner.
+            && !matches!(self.managed.get(&key).map(|m| &m.role), Some(Role::X11(x)) if x.is_override_redirect())
             // An ungrabbed popup handles keys through its parent. Sending
             // keyboard.leave to the parent dismisses browser context menus.
             && (self.popup_grab == Some(key)
                 || !matches!(self.managed.get(&key).map(|m| &m.role), Some(Role::Popup(_))))
+    }
+
+    pub(super) fn finish_alt(&mut self, key: u16) {
+        if !ALTS.contains(&key) || ALTS.iter().any(|k| self.keys.contains(k)) { return; }
+        self.desktop_shell.alt_menu = None;
+        if let Some((owner, menu)) = self.desktop_shell.x11_escape.take() {
+            if self.keys.is_empty() && self.active() == Some(owner) && self.x11_menu(owner) == Some(menu) {
+                self.key(ESC, true);
+                self.key(ESC, false);
+            }
+        }
+    }
+
+    pub(super) fn cancel_alt(&mut self) {
+        self.desktop_shell.alt_menu = None;
+        self.desktop_shell.x11_escape = None;
     }
 
     /// Alt+Tab, Alt+F4, Windows+arrows and the Windows key, before any app
@@ -342,12 +358,23 @@ impl Compositor {
             return self.desktop_shell.taken.remove(&key);
         }
         self.desktop_shell.super_alone = false;
+        if key == F4 && self.desktop_shell.taken.contains(&key) { return true; }
+        if ALTS.contains(&key) && !ALTS.iter().any(|k| self.keys.contains(k)) {
+            self.desktop_shell.alt_menu = self.active().filter(|&owner| {
+                self.x11_menu(owner).is_some() || self.windows.iter().any(|w| {
+                    w.mapped && !w.minimized && w.parent == Some(owner)
+                        && matches!(self.managed.get(&w.key).map(|m| &m.role), Some(Role::Popup(_)))
+                })
+            });
+        } else if key != F4 && !ALTS.contains(&key) {
+            self.cancel_alt();
+        }
         let held = |keys: [u16; 2]| keys.iter().any(|k| self.keys.contains(k));
         let switching = self.switcher().is_some();
         // Windows+arrows place the active window, Windows+D shows the
         // desktop, and Windows+E opens Files, as on Windows.
         if held(SUPERS) && !switching && matches!(key, LEFT | RIGHT | UP | DOWN | D | E) {
-            let active = self.active().filter(|&k| self.windows.iter().any(|w| w.key == k && self.shell_toplevel(w)));
+            let active = self.active().filter(|&k| self.windows.iter().any(|w| w.key == k && self.app_toplevel(w)));
             match key {
                 D => self.show_desktop(),
                 E => self.shell_action(ShellAction::Launch("builtin:files".into())),
@@ -361,12 +388,20 @@ impl Compositor {
         // Alt+F4 closes the active window, as on Windows, or an open menu;
         // over the bare desktop it asks to log off. Apps see only Alt.
         if key == F4 && held(ALTS) && !held(SUPERS) && !switching {
-            let active = self.active().filter(|&k| self.windows.iter().any(|w| w.key == k && self.shell_toplevel(w)));
+            let active = self.active().filter(|&k| self.windows.iter().any(|w| w.key == k && self.app_toplevel(w)));
             if self.desktop_shell.windows.values().any(|kind| matches!(kind, Kind::Popup { .. })) {
                 self.close_shell_popups();
+            } else if self.popup_grab.is_some() {
+                self.dismiss_popups();
+                self.focus_next();
             } else if let Some(window) = active {
-                if let Err(error) = self.shell_command(window, "close", false) { self.notices.push(error); }
-            } else {
+                if let Some(menu) = self.x11_menu(window) {
+                    // Never send WM_DELETE_WINDOW to an override-redirect menu.
+                    self.desktop_shell.x11_escape = Some((window, menu));
+                } else if !self.dismiss_window_popups(window) && self.desktop_shell.alt_menu != Some(window) {
+                    if let Err(error) = self.shell_command(window, "close", false) { self.notices.push(error); }
+                }
+            } else if !self.windows.iter().any(|w| w.focused) {
                 self.shell_action(ShellAction::LogOff);
             }
             self.desktop_shell.taken.insert(key);
@@ -414,7 +449,7 @@ impl Compositor {
     /// ones it minimized, the active one on top again.
     fn show_desktop(&mut self) {
         let shown: Vec<u64> = self.windows.iter()
-            .filter(|w| self.shell_toplevel(w) && !w.minimized).map(|w| w.key).collect();
+            .filter(|w| self.taskbar_window(w) && !w.minimized).map(|w| w.key).collect();
         if shown.is_empty() {
             for key in std::mem::take(&mut self.desktop_shell.hidden) {
                 let _ = self.shell_command(key, "activate", false);
@@ -423,7 +458,8 @@ impl Compositor {
         }
         // Stacking order puts the focused window last, so it comes back on top.
         let mut shown = shown;
-        if let Some(i) = shown.iter().position(|&k| self.active() == Some(k)) {
+        let active = self.active().map(|k| self.family_root(k));
+        if let Some(i) = shown.iter().position(|&k| active == Some(k)) {
             let focused = shown.remove(i);
             shown.push(focused);
         }
@@ -437,7 +473,7 @@ impl Compositor {
     /// at a side edge, the work area at the top, as `pointer` places it.
     fn snap_target(&self) -> Option<Rect> {
         let grab = self.grab.as_ref().filter(|g| g.edges.is_none() && !self.buttons.is_empty())?;
-        self.windows.iter().find(|w| w.key == grab.key && self.shell_toplevel(w) && !w.fullscreen)?;
+        self.windows.iter().find(|w| w.key == grab.key && self.app_toplevel(w) && !w.fullscreen)?;
         let (x, y) = self.mouse;
         let area = self.work_area();
         if x <= 0 || x >= self.viewport.w - 1 {
@@ -511,15 +547,8 @@ impl Compositor {
         let mut focus = self.windows.iter().find(|w| w.focused && !w.minimized).map(|w| w.key);
         for _ in 0..self.windows.len() {
             let Some(w) = focus.and_then(|key| self.windows.iter().find(|w| w.key == key)) else { break; };
-            if w.fullscreen { full.insert(w.key); break; }
+            if w.fullscreen { full = self.family(w.key); break; }
             focus = w.parent;
-        }
-        for _ in 0..self.windows.len() {
-            let before = full.len();
-            let children: Vec<_> = self.windows.iter()
-                .filter(|w| w.parent.is_some_and(|parent| full.contains(&parent))).map(|w| w.key).collect();
-            full.extend(children);
-            if full.len() == before { break; }
         }
         self.windows.sort_by_key(|w| match self.desktop_shell.windows.get(&w.key) {
             None if full.contains(&w.key) => 2,
@@ -540,7 +569,15 @@ impl Compositor {
     pub(super) fn layout_shell(&mut self) {
         let area = self.work_area();
         let windows: Vec<_> = self.desktop_shell.windows.iter().map(|(&key, &kind)| (key, kind)).collect();
-        // Toasts stack down from the top right, newest first, as Windows 8's.
+        // Keep the active window's caption out of the notification stack.
+        // A click intended for its close button must not dismiss a toast.
+        let title = rdui::widgets::title_height() + rdui::widgets::BORDER;
+        let caption = self.active().and_then(|key| self.windows.iter().find(|w| w.key == key))
+            .filter(|w| !w.fullscreen && self.app_toplevel(w))
+            .map(|w| {
+                let y = if self.decorated(w.key) { w.y - title } else { w.y };
+                Rect::new(w.x, y, w.bounds().w, title)
+            });
         let mut top = 4;
         let mut overflow = vec![];
         for (key, kind) in windows.into_iter().rev() {
@@ -555,12 +592,15 @@ impl Compositor {
                 Kind::Switcher => Rect::new((area.w - r.w).max(0) / 2, (area.h - r.h).max(0) / 2, r.w, r.h),
                 Kind::Snap => r,
                 Kind::Toast => {
-                    if top + r.h > area.h {
+                    let mut rect = Rect::new((area.w - r.w - 4).max(0), top, r.w, r.h);
+                    if let Some(bar) = caption.filter(|bar| bar.intersection(rect).is_some()) {
+                        rect.y = bar.y + bar.h + 4;
+                    }
+                    if rect.y + r.h > area.h {
                         overflow.push(key);
                         continue;
                     }
-                    let rect = Rect::new((area.w - r.w - 4).max(0), top, r.w, r.h);
-                    top += r.h + 4;
+                    top = rect.y + r.h + 4;
                     rect
                 }
             };
@@ -692,6 +732,7 @@ mod tests {
         assert!(c.window(key).unwrap().focused);
         let toasts: Vec<_> = c.windows.iter().filter(|w| w.app_id == "shell:toast").collect();
         assert_eq!(toasts.len(), 2);
+        assert!(toasts.iter().all(|w| w.y > rdui::widgets::title_height()));
         assert!(toasts.iter().all(|w| !w.focused && w.y + w.bounds().h <= c.work_area().h));
         assert!(toasts[0].bounds().intersection(toasts[1].bounds()).is_none());
         assert_eq!(c.desktop_shell.desktop.borrow().rtt_ms, Some(123));
@@ -893,6 +934,23 @@ mod tests {
         assert_eq!(c.windows[at].bounds(), area);
         c.pointer(300, 0, Some((super::super::BTN_LEFT, false)));
         assert!(preview(&c).is_none() && c.window(key).unwrap().maximized, "dropped, it lands there");
+    }
+
+    #[test]
+    fn maximized_caption_buttons_reach_the_top_and_right_screen_edges() {
+        let (_display, mut c, key) = desktop();
+        let right = c.viewport.w - 1;
+        let button = super::super::BTN_LEFT;
+        c.shell_command(key, "maximize", true).unwrap();
+        click(&mut c, right - rdui::widgets::CAPTION - 10, 0, button);
+        assert!(!c.window(key).unwrap().maximized);
+        // An ordinary window still resizes from its top right corner.
+        let bounds = c.window(key).unwrap().bounds();
+        click(&mut c, bounds.x + bounds.w - 1, bounds.y, button);
+        assert!(c.window(key).is_some());
+        c.shell_command(key, "maximize", true).unwrap();
+        click(&mut c, right, 0, button);
+        assert!(c.window(key).is_none());
     }
 
     #[test]

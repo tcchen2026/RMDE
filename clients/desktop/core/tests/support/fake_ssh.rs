@@ -36,12 +36,19 @@ fn main() {
     let mut input = io::stdin();
     let (kind, seq, mut hello) = read_frame(&mut input).unwrap();
     assert_eq!((kind, seq), (1, 0));
-    if mode == "install-test" || mode == "update-test" {
+    if matches!(mode.as_str(), "install-test" | "update-test" | "install-arm64") {
         let command = &args[marker + 2];
         assert!(command.contains(".rmde"));
-        let size: usize = command.split_whitespace().rev().nth(2).unwrap().parse().unwrap();
-        let marker = if mode == "install-test" { b"RMI1" } else { b"RMU1" };
-        io::stdout().write_all(marker).unwrap();
+        let (request, arch) = match mode.as_str() {
+            "install-test" => ("RMI1", "x64"),
+            "install-arm64" => ("RMI1", "arm64"),
+            _ => ("RMU1", "armv6"),
+        };
+        let (_, metadata) = command.rsplit_once("' rmde ").unwrap();
+        let fields: Vec<_> = metadata.split_whitespace().skip(1).collect();
+        assert_eq!(fields.len(), 12);
+        let size: usize = fields.chunks_exact(4).find(|f| f[0] == arch).unwrap()[1].parse().unwrap();
+        writeln!(io::stdout(), "{request}{arch}").unwrap();
         io::stdout().flush().unwrap();
         let mut consent = [0];
         if input.read(&mut consent).unwrap_or(0) == 0 {
@@ -54,7 +61,7 @@ fn main() {
         assert_eq!(read_frame(&mut input).unwrap(), (kind, seq, hello.clone()));
     }
     if mode == "newer" {
-        io::stdout().write_all(b"RMV1rmde-server 10.0.0 (test) build 1 protocol 1\n").unwrap();
+        io::stdout().write_all(b"RMV1arm64\nrmde-server 10.0.0 (test) build 1 protocol 1\n").unwrap();
         io::stdout().flush().unwrap();
         let mut choice = [0];
         if input.read(&mut choice).unwrap_or(0) == 0 { return }
@@ -101,6 +108,10 @@ fn main() {
     if mode == "alice@glass-test" {
         assert_eq!(hello["extensions"].as_array_mut().unwrap().pop(), Some(json!("glass-v2")));
     }
+    let extensions = hello["extensions"].as_array_mut().unwrap();
+    let offered = extensions.contains(&json!("vp8-v1"));
+    assert_eq!(offered, mode != "alice@vp8-off-test");
+    extensions.retain(|v| v != "vp8-v1");
     let size = hello.as_object_mut().unwrap().remove("desktop_size");
     if let Some(size) = &size {
         eprintln!("HELLO desktop_size {} {}", size["width"], size["height"]);

@@ -16,9 +16,9 @@ from test_accounts import current
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def fuse_cleanup_child(path, account, name, uids):
-    # libfuse forks a root helper to remove this run's portal mount record.
-    if name not in ('fusermount3', 'umount') or uids != ['0'] * 4:
+def fuse_portal_child(path, account, name, uids):
+    # libfuse forks a helper to add or remove the session portal's mount record.
+    if name not in ('fusermount3', 'mount', 'umount') or uids != ['0'] * 4:
         return False
     try:
         status = dict(line.split(':', 1) for line in (path / 'status').read_text().splitlines())
@@ -30,15 +30,20 @@ def fuse_cleanup_child(path, account, name, uids):
             return False
         parent_args = (parent / 'cmdline').read_bytes().rstrip(b'\0').decode().split('\0')
         args = (path / 'cmdline').read_bytes().rstrip(b'\0').decode().split('\0')
-        if len(parent_args) != 6 or parent_args[:5] != ['fusermount3', '--unmount', '--quiet', '--lazy', '--']:
-            return False
-        target = Path(parent_args[-1]).resolve()
+        target = Path(parent_args[-1])
         scratch = Path(os.environ['RDEHOST_TEST_TMP']).resolve()
-        if not target.is_relative_to(scratch) or target.parts[-2:] != ('xdg', 'doc'):
+        if (not target.is_relative_to(scratch) or target.parts[-2:] != ('xdg', 'doc')
+                or str(target.resolve()) != parent_args[-1]):
             return False
-        expected = (parent_args if name == 'fusermount3' else
-                    ['/bin/umount', '--no-canonicalize', '-i', '--fake', parent_args[-1]])
-        return args == expected
+        if parent_args[:-1] == ['fusermount3', '--unmount', '--quiet', '--lazy', '--']:
+            return ((name == 'fusermount3' and args == parent_args) or
+                    (name == 'umount' and args == ['/bin/umount', '--no-canonicalize', '-i',
+                                                  '--fake', str(target)]))
+        # -f is essential. Only the fake portal record for this user is expected.
+        options = 'rw,nosuid,nodev,fsname=portal,auto_unmount,subtype=portal'
+        return (name == 'mount' and parent_args[:-1] == ['fusermount3', '-o', options, '--']
+                and args == ['/bin/mount', '--no-canonicalize', '-i', '-f', '-t', 'fuse.portal',
+                             '-o', f'rw,nosuid,nodev,user={account.name}', 'portal', str(target)])
     except (OSError, ValueError, KeyError):
         return False
 
@@ -58,7 +63,7 @@ def processes(pid, account):
             uid = str(account.uid)
             helper = (name == 'fusermount3' and len(uids) == 4 and uids[0] == uid
                       and set(uids[1:]) <= {uid, '0'})
-            helper = helper or fuse_cleanup_child(path, account, name, uids)
+            helper = helper or fuse_portal_child(path, account, name, uids)
             # A helper can exit while its parent and argv are inspected.
             ticks = (path / 'stat').read_text().rsplit(') ', 1)[1].split()
             if len(uids) != 4 or (set(uids) != {uid} and not helper):
@@ -178,7 +183,8 @@ def main(arguments):
     if arguments[0] == '--cleanup':
         cleanup(Path(arguments[1]))
         return 0
-    qemu = arguments[0] == '--qemu-arm'
+    qemu = {'--qemu-arm': ['qemu-arm', '-cpu', 'arm1176'],
+            '--qemu-aarch64': ['qemu-aarch64']}.get(arguments[0])
     if qemu:
         arguments = arguments[1:]
     if arguments[0] == 'cargo':
@@ -187,7 +193,7 @@ def main(arguments):
         assert arguments[0] == 'exec', 'usage: bear_tests.py [--qemu-arm] cargo|exec ARGS...'
         commands = [arguments[1:]]
     if qemu:
-        commands = [['qemu-arm', '-cpu', 'arm1176', *command] for command in commands]
+        commands = [[*qemu, *command] for command in commands]
     sys.path.insert(0, str(ROOT / 'clients/desktop/tests'))
     from e2e_ssh import Harness
     harness = Harness()

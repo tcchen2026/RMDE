@@ -3,7 +3,8 @@
 import json
 import struct
 
-MEDIA = (12, 13, 18)
+VP8_DATA, VP8_END = 22, 23
+MEDIA = (12, 13, 18, VP8_DATA, VP8_END)
 LANE = 20
 
 

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 from e2e_ssh import ROOT, replay
+from verify_vp8 import pictures
 
 
 def frame(kind, seq, payload):
@@ -24,6 +25,26 @@ def write_stream(directory, lane, packets, partial=b''):
 
 
 class Captures(unittest.TestCase):
+    def test_video_extraction_skips_cancelled_and_unaccepted_fragments(self):
+        def fragment(seq, generation, number, offset, data):
+            header = struct.pack('!IIIIHHHHHHII', 7, 1, generation, number,
+                                 64, 32, 320, 192, 160, 96, 4, offset)
+            return (seq, 22, seq, header + data)
+        packets = [
+            fragment(1, 1, 1, 0, b'\x10a'),
+            (2, 23, 2, struct.pack('!III', 7, 1, 1)),
+            fragment(3, 2, 1, 0, b'\x10b'),
+            fragment(4, 2, 1, 2, b'cd'),
+            fragment(5, 2, 2, 0, b'\x11efg'),
+            fragment(6, 2, 3, 0, b'\x11h'),
+            fragment(7, 2, 3, 2, b'ij'),
+        ]
+        region = (7, 1, 2, 64, 32, 320, 192, 160, 96)
+        self.assertEqual(list(pictures(packets, 6)),
+                         [(region, b'\x10bcd'), (region, b'\x11efg')])
+        with self.assertRaises(AssertionError):
+            list(pictures(packets[:3] + packets[4:], 6))
+
     def test_draw_is_media_and_becomes_the_next_tiles_xor_base(self):
         for pixel_format, red, green in [('RGB332', b'\xe0', b'\x1c'),
                                           ('RGB565', b'\x00\xf8', b'\xe0\x07')]:

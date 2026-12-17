@@ -25,7 +25,7 @@ from PIL import Image, ImageChops
 from e2e_ssh import Harness, Viewer, ROOT, HOST_BINARY, CLIENT_BINARY, CLIENT_PROFILE, write_json
 from experience_fixture import usage
 from netsim import PROFILES, SessionProxy
-from capture import streams
+from capture import streams, VP8_DATA, VP8_END
 from reference.codec import Codec
 from reference.window_client import patch_header, patch_rects
 
@@ -84,7 +84,7 @@ def delivered_area(directory, begin, end, rect):
     targets = {}
     step = 1
     codec = None
-    area = tiles = wire_bytes = 0
+    area = tiles = wire_bytes = video_frames = 0
     captured = streams(directory)
     for _, kind, sequence, payload in captured.get(0, []):
         if kind == 2:
@@ -99,6 +99,14 @@ def delivered_area(directory, begin, end, rect):
         for _, kind, sequence, payload in packets:
             if sequence <= begin.get(str(lane), 0) or (end is not None and sequence > end.get(str(lane), 0)):
                 continue
+            if kind in (VP8_DATA, VP8_END) and struct.unpack_from('!II', payload) in targets:
+                wire_bytes += 16 + len(payload)
+                if kind == VP8_DATA:
+                    total, offset = struct.unpack_from('!II', payload, 28)
+                    if offset + len(payload) - 36 == total:
+                        width, height = struct.unpack_from('!HH', payload, 20)
+                        area += width * height
+                        video_frames += 1
             if kind == 13 and (key := struct.unpack_from('!II', payload)) in targets:
                 width, height = struct.unpack_from('!HH', payload, 12)
                 if payload[16] in (8, 9):
@@ -110,11 +118,13 @@ def delivered_area(directory, begin, end, rect):
                 tiles += 1
                 wire_bytes += 16 + len(payload)
     assert targets, 'storm was absent from the wire scene'
-    return dict(tiles=tiles, pixels=area, bytes=wire_bytes, full_window_equivalents=area/(rect[2]*rect[3]))
+    return dict(tiles=tiles, video_frames=video_frames, pixels=area, bytes=wire_bytes, full_window_equivalents=area/(rect[2]*rect[3]))
 
 
 class Baseline:
-    def __init__(self, output):
+    def __init__(self, output, vp8=True, no_loss=False):
+        self.vp8 = vp8
+        self.no_loss = no_loss
         self.h = Harness()
         self.output = output
         self.output.mkdir(parents=True, exist_ok=True)
@@ -134,7 +144,7 @@ class Baseline:
             git=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
             source_sha256=hashlib.sha256((ROOT/'server/rdehost/src/daemon.rs').read_bytes()).hexdigest(),
             harness=str(self.h.directory), target=self.h.destination,
-            client_profile=CLIENT_PROFILE,
+            client_profile=CLIENT_PROFILE, vp8=vp8, no_loss=no_loss,
             host_binary=str(HOST_BINARY), client_binary=str(CLIENT_BINARY),
             host_sha256=hashlib.sha256(HOST_BINARY.read_bytes()).hexdigest(),
             client_sha256=hashlib.sha256(CLIENT_BINARY.read_bytes()).hexdigest(),
@@ -246,10 +256,11 @@ class Baseline:
         stats = self.h.directory / f'{name}-netsim.json'
         self.proxy_stats = stats
         self.proxy_session = SessionProxy(self.h.directory / f'{name}.sock', profile, seed, stats,
+                                          loss=0 if self.no_loss else None,
                                           blackout=[f'12:{blackout}'] if blackout is not None else [])
         argv = self.proxy_session.command()
         config.write_text(self.h.config.read_text() + '  ProxyCommand ' + shlex.join(argv) + ' %h %p\n')
-        self.viewer = Viewer(self.h, name, config=config)
+        self.viewer = Viewer(self.h, name, config=config, vp8=self.vp8)
         self.rtt = PROFILES[profile][0]
         self.c = self.viewer.connect()
         self.ready()
@@ -723,6 +734,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profiles', nargs='+', choices=PROFILES, default=list(PROFILES))
     parser.add_argument('--runs', type=int, default=2)
+    parser.add_argument('--no-vp8', action='store_true', help='measure exact delivery only')
+    parser.add_argument('--no-loss', action='store_true', help='keep profile RTT, jitter and rate without loss stalls')
     parser.add_argument('--output', type=Path, default=ROOT/'server/results/netsim'/time.strftime('%Y%m%d-%H%M%S'))
     parser.add_argument('--calibrate-only', action='store_true')
     parser.add_argument('--workloads', nargs='+', choices=[f'W{i}' for i in range(1, 8)],
@@ -732,7 +745,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     # Keep the original captures, references and restoration evidence intact.
     output = Path(tempfile.mkdtemp(prefix='resume-', dir=args.output)) if args.resume else args.output
-    baseline = Baseline(output)
+    baseline = Baseline(output, vp8=not args.no_vp8, no_loss=args.no_loss)
     calibration = {}
     try:
         if args.resume:

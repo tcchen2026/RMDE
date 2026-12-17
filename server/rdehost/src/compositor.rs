@@ -80,6 +80,7 @@ use std::{
 };
 
 mod decoration;
+mod family;
 mod shell;
 mod x11;
 use x11::{KeyboardFocus, Selection};
@@ -122,6 +123,14 @@ struct Managed {
     input_until: Instant,
 }
 impl Role {
+    fn is_toplevel(&self) -> bool {
+        match self {
+            Self::Toplevel(_) => true,
+            Self::X11(window) => !window.is_override_redirect(),
+            Self::Popup(_) => false,
+        }
+    }
+
     fn client(&self) -> Option<ShellClient> {
         match self {
             Self::Toplevel(top) => Some(top.client()),
@@ -427,30 +436,28 @@ impl Compositor {
             },
         );
     }
+    /// A client may destroy a role and keep its wl_surface. On disconnect
+    /// either destructor may arrive first. Only the first removes the window.
+    fn remove_managed(&mut self, key: u64) {
+        let focused = self.windows.iter().any(|w| w.key == key && w.focused);
+        let grabbed = self.popup_grab == Some(key);
+        if grabbed { self.popup_grab = None; }
+        if focused || grabbed || self.grab.as_ref().is_some_and(|g| g.key == key) {
+            self.release_inputs();
+        }
+        self.detach_toplevel(key);
+        if let Some(m) = self.managed.remove(&key) {
+            self.output.leave(&m.root);
+        }
+        self.windows.retain(|w| w.key != key);
+        self.snapped.remove(&key);
+        self.decorations.wanted.remove(&key);
+        if focused { self.focus_next(); }
+    }
     fn focus(&mut self, key: u64) {
         if !self.shell_focusable(key) { return; }
-        let Some(index) = self.windows.iter().position(|w| w.key == key) else {
-            return;
-        };
-        let mut raised = self.windows.remove(index);
-        raised.minimized = false;
-        self.windows.push(raised);
-        // Keep descendants above their parent when a family is raised.
-        let mut family = BTreeSet::from([key]);
-        for _ in 0..self.windows.len() {
-            let more: Vec<_> = self
-                .windows
-                .iter()
-                .filter(|w| w.parent.is_some_and(|p| family.contains(&p)))
-                .map(|w| w.key)
-                .collect();
-            let before = family.len();
-            family.extend(more);
-            if before == family.len() {
-                break;
-            }
-        }
-        self.windows.sort_by_key(|w| family.contains(&w.key));
+        if !self.windows.iter().any(|w| w.key == key && w.mapped) { return; }
+        self.raise_family(key);
         let mut builtins = vec![];
         for w in &mut self.windows {
             let focused = w.key == key;
@@ -501,7 +508,11 @@ impl Compositor {
     /// menu (an xdg popup) has the keyboard, which stays active, as on
     /// Windows.
     fn active(&self) -> Option<u64> {
-        let mut key = self.windows.iter().find(|w| w.focused)?.key;
+        self.popup_owner(self.windows.iter().find(|w| w.focused)?.key)
+    }
+
+    /// Stop at the first toplevel. A dialog is the owner of its own menus.
+    fn popup_owner(&self, mut key: u64) -> Option<u64> {
         for _ in 0..self.windows.len() {
             if !matches!(self.managed.get(&key).map(|m| &m.role), Some(Role::Popup(_))) {
                 break;
@@ -534,13 +545,26 @@ impl Compositor {
                 window.tile_count(),
             );
         }
+        if was_mapped && !now_mapped {
+            self.detach_toplevel(key);
+        }
         self.update_metadata(key);
         if !was_mapped && now_mapped {
-            if self.shell_focusable(key) {
+            // Server-side windows are fitted when their frames are added.
+            // A client-drawn header has no such pass.
+            if !self.decorated(key) {
+                self.fit_mapped(key);
+            }
+            if self.managed[&key].role.is_toplevel() {
+                // A child can attach its first buffer before the parent.
+                self.activate_family(key);
+            } else if self.shell_focusable(key) {
                 self.focus(key);
             } else {
                 self.stack_shell();
             }
+        } else if now_mapped && (geometry.w, geometry.h) != (old.w, old.h) {
+            self.position_changed_size(key);
         } else if was_mapped && !now_mapped && was_focused {
             self.release_inputs();
             self.focus_next();
@@ -643,6 +667,8 @@ impl Compositor {
             let at = m.last_frame
                 + if hidden {
                     Duration::from_secs(1)
+                } else if let Some(interval) = m.pacing.video_interval {
+                    interval
                 } else if m.pacing.storm {
                     Duration::from_millis(100)
                 } else {
@@ -669,7 +695,13 @@ impl Compositor {
                 },
                 |_, _, _| true,
             );
-            let ready = hidden || !m.pacing.storm || m.pacing.delivered;
+            // Xwayland needs a frame callback to commit a configured resize.
+            // Waiting for delivery of the old pixels can stall that resize.
+            let ready = hidden || !m.pacing.storm || m.pacing.delivered
+                || matches!(&m.role, Role::X11(x) if {
+                    let size = x.geometry().size;
+                    (size.w, size.h) != (m.geometry.w, m.geometry.h)
+                });
             if pending && ((now >= at && ready) || (m.hidden && !hidden)) {
                 compositor::with_surface_tree_upward(
                     &m.root,
@@ -781,6 +813,9 @@ impl Compositor {
         if let (Some(key), Some(Some(event))) = (builtin, event) {
             self.builtin_send(key, event);
         }
+        if !pressed {
+            self.finish_alt(key);
+        }
     }
     pub fn keyboard(&mut self, names: &rdproto::keyboard::Keyboard) -> Result<(), String> {
         names.validate()?;
@@ -813,7 +848,10 @@ impl Compositor {
     }
     pub fn wheel(&mut self, x: i32, y: i32, dx: i32, dy: i32) {
         self.pointer(x, y, None);
-        if let Some(key) = self.builtin_grab.or_else(|| self.builtin_at(x, y)) {
+        let pointer = self.seat.get_pointer().unwrap();
+        if let Some(key) = self.builtin_grab.or_else(|| {
+            if pointer.is_grabbed() { None } else { self.builtin_at(x, y) }
+        }) {
             let Some(w) = self.windows.iter().find(|w| w.key == key) else {
                 return;
             };
@@ -824,7 +862,6 @@ impl Compositor {
             }
             return;
         }
-        let pointer = self.seat.get_pointer().unwrap();
         let mut frame = AxisFrame::new(self.time()).source(AxisSource::Wheel);
         for (axis, value) in [(Axis::Horizontal, dx), (Axis::Vertical, dy)] {
             if value != 0 {
@@ -968,18 +1005,15 @@ impl Compositor {
                 if dx.abs() + dy.abs() >= 4 {
                     self.unplace(key);
                 }
-            } else if let Some(win) = self.window(key) {
-                win.x = initial.x + dx;
-                win.y = initial.y + dy;
-                let rect = win.bounds();
-                if let Some(Managed { role: Role::X11(window), .. }) = self.managed.get(&key) {
-                    let _ = window.configure(smithay::utils::Rectangle::new(
-                        (rect.x, rect.y).into(), (rect.w, rect.h).into()));
-                }
+            } else {
+                self.move_window(key, initial.x + dx, initial.y + dy);
             }
         }
-        // Borders resize from a band mostly outside the frame, as on Windows.
-        let zone = (self.grab.is_none() && self.builtin_grab.is_none() && self.popup_grab.is_none())
+        // A client press gives Smithay an implicit grab. All buttons,
+        // including the final release over a frame, taskbar or built-in
+        // window, must reach that grab before the shell can handle clicks.
+        let client_grab = pointer.is_grabbed();
+        let zone = (!client_grab && self.grab.is_none() && self.builtin_grab.is_none() && self.popup_grab.is_none())
             .then(|| self.resize_zone(x, y))
             .flatten();
         let cursor = zone.map(|(_, edges)| decoration::edge_cursor(edges));
@@ -996,7 +1030,7 @@ impl Compositor {
             self.snapped.remove(&key);
             return;
         }
-        if self.grab.is_none() && (self.builtin_grab.is_some() || self.builtin_at(x, y).is_some()) {
+        if !client_grab && self.grab.is_none() && (self.builtin_grab.is_some() || self.builtin_at(x, y).is_some()) {
             if self.popup_grab.is_some() && button.is_some_and(|(_, pressed)| pressed) {
                 self.dismiss_popups();
             }
@@ -1068,8 +1102,10 @@ impl Compositor {
         if let Some((button, pressed)) = button {
             if pressed {
                 self.buttons.insert(button);
-                if let Some((key, _, _)) = hit {
-                    self.focus(key);
+                if !client_grab {
+                    if let Some((key, _, _)) = hit {
+                        self.focus(key);
+                    }
                 }
             } else {
                 self.buttons.remove(&button);
@@ -1110,6 +1146,7 @@ impl Compositor {
         pointer.frame(self);
     }
     pub fn release_inputs(&mut self) {
+        self.cancel_alt();
         if let Some(key) = self.active().filter(|key| self.builtins.contains_key(key)) {
             self.builtin_send(key, rdui::Event::CancelPaste);
         }
@@ -1179,37 +1216,43 @@ impl Compositor {
             self.snapped.remove(&key);
         }
     }
-    fn size_state(&mut self, top: ToplevelSurface, fullscreen: bool, enabled: bool) {
-        let Some(key) = self.key_for(top.wl_surface()) else {
-            return;
-        };
-        let area = if fullscreen { self.viewport } else { self.content_area(key, self.work_area()) };
+    /// Fullscreen covers maximization. Keep the normal bounds until both
+    /// states have been cleared, including when the output changes size.
+    fn size_rect(&mut self, key: u64, fullscreen: bool, enabled: bool) -> Rect {
+        let room = self.content_area(key, self.work_area());
         let window = self.windows.iter().find(|w| w.key == key).unwrap();
         let old = if window.mapped {
             window.bounds()
         } else {
-            Rect::new(
-                window.x,
-                window.y,
-                self.viewport.w.min(800),
-                self.viewport.h.min(600),
-            )
-        };
-        let m = self.managed.get_mut(&key).unwrap();
-        let rect = if enabled {
-            m.restore.get_or_insert(old);
-            area
-        } else {
-            m.restore.take().unwrap_or(old)
+            let initial = Rect::new(window.x, window.y, room.w.min(800), room.h.min(600));
+            decoration::fit(room, initial, &self.managed[&key].role)
         };
         let w = self.window(key).unwrap();
-        w.x = rect.x;
-        w.y = rect.y;
         if fullscreen {
             w.fullscreen = enabled;
         } else {
             w.maximized = enabled;
         }
+        let full = w.fullscreen;
+        let maximized = w.maximized;
+        let restore = &mut self.managed.get_mut(&key).unwrap().restore;
+        if full || maximized {
+            restore.get_or_insert(old);
+            if full { self.viewport } else { room }
+        } else {
+            let normal = restore.take().unwrap_or(old);
+            match self.snapped.get(&key) {
+                Some(&(right, _)) => self.content_area(key, half(self.work_area(), right)),
+                None => normal,
+            }
+        }
+    }
+
+    fn size_state(&mut self, top: ToplevelSurface, fullscreen: bool, enabled: bool) {
+        let Some(key) = self.key_for(top.wl_surface()) else { return };
+        let rect = self.size_rect(key, fullscreen, enabled);
+        let w = self.window(key).unwrap();
+        (w.x, w.y) = (rect.x, rect.y);
         let state = if fullscreen {
             xdg_toplevel::State::Fullscreen
         } else {
@@ -1229,8 +1272,8 @@ impl Compositor {
         self.stack_shell();
     }
     /// resize-v1: a new output mode. Maximized and fullscreen windows are
-    /// configured to it; other windows keep their size and move only as far
-    /// as needed to keep their top-left corner inside. Popups follow.
+    /// configured to it. Fit toplevels to the new work area, leaving
+    /// sizes alone whenever they fit. Popups follow their parent.
     pub fn resize(&mut self, width: i32, height: i32) {
         if (width, height) == (self.viewport.w, self.viewport.h) {
             return;
@@ -1266,34 +1309,36 @@ impl Compositor {
                 }
                 continue;
             };
+            let room = if self.decorations.wanted.contains(&w.key) {
+                decoration::inset(work)
+            } else {
+                work
+            };
+            let fit = |r| decoration::fit(room, r, &m.role);
             if let Some(restore) = &mut m.restore {
-                (restore.x, restore.y) = inside(*restore);
+                *restore = fit(*restore);
             }
+            if let Some((_, restore)) = self.snapped.get_mut(&w.key) {
+                *restore = fit(*restore);
+            }
+            let area = if w.fullscreen { self.viewport } else { room };
+            let full = w.maximized || w.fullscreen;
+            let old = w.bounds();
+            let rect = if full { area } else { fit(old) };
             match &m.role {
                 Role::Toplevel(top) => {
-                    let full = w.maximized || w.fullscreen;
-                    let area = if w.fullscreen {
-                        self.viewport
-                    } else if self.decorations.wanted.contains(&w.key) {
-                        decoration::inset(work)
-                    } else {
-                        work
-                    };
+                    let resize = full || (rect.w, rect.h) != (old.w, old.h);
                     top.with_pending_state(|s| {
                         s.bounds = Some((area.w, area.h).into());
-                        if full {
-                            s.size = Some((area.w, area.h).into());
+                        if resize {
+                            s.size = Some((rect.w, rect.h).into());
                         }
                     });
-                    if full {
-                        if top.is_initial_configure_sent() {
-                            top.send_pending_configure();
-                        }
-                    } else {
-                        let (x, y) = inside(w.bounds());
-                        moved.insert(w.key, (x.saturating_sub(w.x), y.saturating_sub(w.y)));
-                        (w.x, w.y) = (x, y);
+                    if resize && top.is_initial_configure_sent() {
+                        top.send_pending_configure();
                     }
+                    moved.insert(w.key, (rect.x.saturating_sub(w.x), rect.y.saturating_sub(w.y)));
+                    (w.x, w.y) = (rect.x, rect.y);
                 }
                 Role::Popup(_) => {
                     if let Some(&(dx, dy)) = w.parent.and_then(|p| moved.get(&p)) {
@@ -1302,13 +1347,6 @@ impl Compositor {
                     }
                 }
                 Role::X11(window) => {
-                    let area = if w.fullscreen { self.viewport }
-                        else if self.decorations.wanted.contains(&w.key) { decoration::inset(work) }
-                        else { work };
-                    let rect = if w.maximized || w.fullscreen { area } else {
-                        let (x, y) = inside(w.bounds());
-                        Rect::new(x, y, w.signature.width.into(), w.signature.height.into())
-                    };
                     let _ = window.configure(smithay::utils::Rectangle::new(
                         (rect.x, rect.y).into(), (rect.w, rect.h).into()));
                     (w.x, w.y) = (rect.x, rect.y);
@@ -1320,7 +1358,9 @@ impl Compositor {
         }
         let snapped: Vec<_> = self.snapped.iter().map(|(&key, &(right, _))| (key, right)).collect();
         for (key, right) in snapped {
-            self.snap(key, right);
+            if self.windows.iter().any(|w| w.key == key && !w.maximized && !w.fullscreen) {
+                self.snap(key, right);
+            }
         }
         self.layout_shell();
     }
@@ -1531,9 +1571,10 @@ impl Compositor {
         self.clipboard_waiters.clear();
         self.writes.clear();
     }
-    pub fn delivered(&mut self, key: u64, ready: bool) {
+    pub fn delivered(&mut self, key: u64, ready: bool, video_interval: Option<Duration>) {
         if let Some(m) = self.managed.get_mut(&key) {
             m.pacing.delivered = ready;
+            m.pacing.video_interval = video_interval;
         }
     }
     pub fn storm(&self, key: u64) -> bool {
@@ -1679,20 +1720,27 @@ impl Compositor {
         next
     }
     fn dismiss_popups(&mut self) {
-        let Some(key) = self.popup_grab.take() else {
-            return;
-        };
-        let Some(client) = self.managed.get(&key).and_then(|m| m.role.client()) else {
-            return;
-        };
-        for w in &mut self.windows {
-            if let Some(Role::Popup(popup)) = self.managed.get(&w.key).map(|m| &m.role) {
-                if popup.client() == client {
-                    popup.send_popup_done();
-                    w.minimized = true;
-                }
-            }
+        if let Some(key) = self.popup_grab {
+            self.dismiss_window_popups(self.popup_owner(key).unwrap_or(key));
         }
+    }
+
+    /// A keyboard-opened or browser menu may leave the keyboard with its
+    /// toplevel. Dismiss its popup stack from the top down, without touching
+    /// sibling windows of the same application.
+    fn dismiss_window_popups(&mut self, owner: u64) -> bool {
+        // A grab may already exist before the popup has attached a buffer.
+        let grabbed = self.popup_grab.take();
+        let popups: Vec<_> = self.windows.iter().rev().filter_map(|w| {
+            let Role::Popup(popup) = &self.managed.get(&w.key)?.role else { return None };
+            (Some(w.key) == grabbed || (w.mapped && !w.minimized && self.popup_owner(w.key) == Some(owner)))
+                .then(|| (w.key, popup.clone()))
+        }).collect();
+        for (key, popup) in &popups {
+            popup.send_popup_done();
+            self.window(*key).unwrap().minimized = true;
+        }
+        !popups.is_empty()
     }
     fn focus_next(&mut self) {
         if let Some(key) = self
@@ -1845,10 +1893,7 @@ impl Compositor {
             }
         }
         if cx.minimize {
-            if let Some(w) = self.window(key) {
-                w.minimized = true;
-            }
-            self.focus_next();
+            self.minimize_family(key);
         }
         if cx.maximize {
             self.builtin_maximize(key);
@@ -1925,7 +1970,13 @@ impl Compositor {
             None => self.builtin_send(key, rdui::Event::Move { x: wx, y: wy }),
             Some((code, true)) => {
                 // Borders were resize_zone's; a press here is the window's.
-                self.focus(self.framed(key).unwrap_or(key));
+                // Title bars and taskbar entries raise the current dialog.
+                // A click inside the app can still focus a modeless parent.
+                if let Some(content) = self.framed(key) {
+                    self.activate_family(content);
+                } else {
+                    self.focus(key);
+                }
                 self.builtin_grab = Some(key);
                 if let Some(button) = mouse_button(code) {
                     let clicks = 1;
@@ -1972,6 +2023,18 @@ impl Compositor {
         self.builtin_resize(key, rect);
     }
 
+    /// Wayland clients do not need a configure for a move, but X11
+    /// clients need their root coordinates for menus and other popups.
+    fn move_window(&mut self, key: u64, x: i32, y: i32) {
+        let Some(w) = self.window(key) else { return };
+        (w.x, w.y) = (x, y);
+        let rect = w.bounds();
+        if let Some(Managed { role: Role::X11(window), .. }) = self.managed.get(&key) {
+            let _ = window.configure(smithay::utils::Rectangle::new(
+                (x, y).into(), (rect.w, rect.h).into()));
+        }
+    }
+
     /// Moves and sizes a toplevel's content to `rect`.
     fn place(&mut self, key: u64, rect: Rect) {
         if self.builtins.contains_key(&key) {
@@ -2014,7 +2077,7 @@ impl Compositor {
     /// Puts a toplevel in the work area's left or right half, as Windows
     /// snaps it, and remembers where it was before.
     pub(super) fn snap(&mut self, key: u64, right: bool) {
-        let Some(bounds) = self.windows.iter().find(|w| w.key == key && self.shell_toplevel(w) && !w.fullscreen).map(|w| w.bounds()) else {
+        let Some(bounds) = self.windows.iter().find(|w| w.key == key && self.app_toplevel(w) && !w.fullscreen).map(|w| w.bounds()) else {
             return;
         };
         let maximized = self.take_maximized(key);
@@ -2114,16 +2177,12 @@ impl Compositor {
     }
 
     pub fn shell_command(&mut self, key: u64, operation: &str, on: bool) -> Result<(), String> {
-        let window = self.windows.iter().find(|w| w.key == key && self.shell_toplevel(w))
+        let window = self.windows.iter().find(|w| w.key == key && self.app_toplevel(w))
             .ok_or("The window is no longer available")?;
-        let focused = window.focused;
         let maximized = window.maximized;
         match operation {
-            "activate" => self.focus(key),
-            "minimize" => {
-                self.window(key).unwrap().minimized = true;
-                if focused { self.focus_next(); }
-            }
+            "activate" => self.activate_family(key),
+            "minimize" => self.minimize_family(key),
             "maximize" if self.builtins.contains_key(&key) => {
                 if maximized != on { self.builtin_maximize(key); }
             }
@@ -2275,6 +2334,17 @@ impl CompositorHandler for Compositor {
         if let Some(key) = self.key_for(&root) {
             match &self.managed[&key].role {
                 Role::Toplevel(top) if !top.is_initial_configure_sent() => {
+                    // Decoration negotiation happens after get_toplevel.
+                    // Leave room for the frame when suggesting an initial size.
+                    let area = self.content_area(key, self.work_area());
+                    let dialog = top.parent().is_some();
+                    top.with_pending_state(|s| {
+                        s.bounds = Some((area.w, area.h).into());
+                        // Let the toolkit size a confirmation to its contents.
+                        if !dialog {
+                            s.size.get_or_insert_with(|| (area.w.min(800), area.h.min(600)).into());
+                        }
+                    });
                     top.send_configure();
                 }
                 Role::Popup(popup) if !popup.is_initial_configure_sent() => {
@@ -2291,24 +2361,11 @@ impl CompositorHandler for Compositor {
         }
     }
     fn destroyed(&mut self, surface: &WlSurface) {
-        self.output.leave(surface);
         // A cursor's child may already have lost its parent by this callback.
         if self.cursor_surface.is_some() { self.cursor_dirty = true; }
         if let Some(key) = self.key_for(surface) {
-            let focused = self.windows.iter().any(|w| w.key == key && w.focused);
-            if focused
-                || self.grab.as_ref().is_some_and(|g| g.key == key)
-                || self.popup_grab == Some(key)
-            {
-                self.release_inputs();
-            }
-            self.managed.remove(&key);
-            self.snapped.remove(&key);
-            self.windows.retain(|w| w.key != key);
-            if focused {
-                self.focus_next();
-            }
-        } else {
+            self.remove_managed(key);
+        } else if compositor::get_role(surface) == Some(compositor::SUBSURFACE_ROLE) {
             let keys: Vec<_> = self.managed.keys().copied().collect();
             for key in keys {
                 self.rebuild(key);
@@ -2360,12 +2417,17 @@ impl XdgShellHandler for Compositor {
         &mut self.shell
     }
     fn new_toplevel(&mut self, top: ToplevelSurface) {
-        let area = self.work_area();
-        top.with_pending_state(|s| {
-            s.bounds = Some((area.w, area.h).into());
-            s.size = Some((area.w.min(800), area.h.min(600)).into());
-        });
         self.insert(top.wl_surface().clone(), Role::Toplevel(top));
+    }
+    fn toplevel_destroyed(&mut self, top: ToplevelSurface) {
+        if let Some(key) = self.key_for(top.wl_surface()) {
+            self.remove_managed(key);
+        }
+    }
+    fn popup_destroyed(&mut self, popup: PopupSurface) {
+        if let Some(key) = self.key_for(popup.wl_surface()) {
+            self.remove_managed(key);
+        }
     }
     fn new_popup(&mut self, popup: PopupSurface, positioner: PositionerState) {
         let geometry = self.popup_geometry(&popup, positioner);
@@ -2436,8 +2498,7 @@ impl XdgShellHandler for Compositor {
     }
     fn minimize_request(&mut self, top: ToplevelSurface) {
         if let Some(key) = self.key_for(top.wl_surface()) {
-            self.window(key).unwrap().minimized = true;
-            self.focus_next();
+            self.minimize_family(key);
         }
     }
     fn title_changed(&mut self, top: ToplevelSurface) {

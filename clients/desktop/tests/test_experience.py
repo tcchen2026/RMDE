@@ -335,6 +335,19 @@ class Measurements(unittest.TestCase):
         with self.assertRaises(MeasurementFailure):
             glyph_boxes(blank, blank)
 
+    def test_storm_video_counts_only_complete_frames_but_charges_every_fragment(self):
+        rect = [0, 0, 640, 360]
+        scene = struct.pack('!IIIIiiHHB', 1, 1, 7, 1, *rect, 0)
+        def fragment(index, offset):
+            return struct.pack('!IIIIHHHHHHII', 7, 1, 3, index, 64, 0, 320, 192, 160, 96, 24, offset) + bytes(12)
+        packets = {0: [(0, 12, 1, scene)], 1: [(0, 22, 1, fragment(1, 0)),
+            (1, 22, 2, fragment(1, 12)), (2, 22, 3, fragment(2, 0))]}
+        with patch('experience.streams', return_value=packets):
+            result = delivered_area(None, {}, None, rect)
+        self.assertEqual(result['pixels'], 320 * 192)
+        self.assertEqual(result['video_frames'], 1)
+        self.assertEqual(result['bytes'], 3 * (16 + 36 + 12))
+
     def test_storm_area_uses_scene_id_and_complete_frames_in_the_interval(self):
         from test_capture import frame, write_stream
         rect = [640, 40, 1280, 757]

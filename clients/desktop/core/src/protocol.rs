@@ -7,6 +7,9 @@ pub fn hello(target: &crate::Target) -> Vec<u8> {
         "credit_bytes":4194304,"render_mode":RENDER_MODE,"window_cache_bytes":CACHE_BYTES,
         "extensions":["wheel-v1","keymap-v1","repeat-v1","resize-v1","pacing-v1","lanes-v1","draw-v1","ime-v1","cursor-v1","shadow-v1",PROFILE_EXTENSION],
         "draw_font":rddraw::STRIKE_SHA256, "keyboard": target.keyboard.json()});
+    if target.vp8 {
+        value["extensions"].as_array_mut().unwrap().push(json!(rdproto::video::EXTENSION));
+    }
     if target.askpass.is_some() {
         value["interactive"] = json!(true);
         if target.clipboard {

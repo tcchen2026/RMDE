@@ -39,7 +39,7 @@ class RunnerGuards(unittest.TestCase):
 
     def test_portal_cleanup_child_requires_the_test_accounts_parent_and_scratch(self):
         child, parent, account = self.fuse_child()
-        accepts = lambda: bear_tests.fuse_cleanup_child(child, account, 'umount', ['0'] * 4)
+        accepts = lambda: bear_tests.fuse_portal_child(child, account, 'umount', ['0'] * 4)
         self.assertTrue(accepts())
         for path, bad in [(child / 'loginuid', b'1000'),
                           (parent / 'status', b'Name: fusermount3\nUid: 1000 0 0 0\n'),
@@ -52,12 +52,34 @@ class RunnerGuards(unittest.TestCase):
                 path.write_bytes(bad)
                 self.assertFalse(accepts())
             path.write_bytes(original)
-        self.assertFalse(bear_tests.fuse_cleanup_child(child, account, 'rdehost', ['0'] * 4))
-        self.assertFalse(bear_tests.fuse_cleanup_child(child, account, 'umount', ['1000'] * 4))
+        self.assertFalse(bear_tests.fuse_portal_child(child, account, 'rdehost', ['0'] * 4))
+        self.assertFalse(bear_tests.fuse_portal_child(child, account, 'umount', ['1000'] * 4))
         (child / 'cmdline').write_bytes((parent / 'cmdline').read_bytes())
-        self.assertTrue(bear_tests.fuse_cleanup_child(child, account, 'fusermount3', ['0'] * 4))
+        self.assertTrue(bear_tests.fuse_portal_child(child, account, 'fusermount3', ['0'] * 4))
         os.environ['RDEHOST_TEST_TMP'] = str(self.root / 'other-run')
-        self.assertFalse(bear_tests.fuse_cleanup_child(child, account, 'fusermount3', ['0'] * 4))
+        self.assertFalse(bear_tests.fuse_portal_child(child, account, 'fusermount3', ['0'] * 4))
+
+    def test_portal_setup_accepts_only_the_fake_record_for_this_run(self):
+        child, parent, account = self.fuse_child()
+        target = self.root / 'runtime/xdg/doc'
+        options = 'rw,nosuid,nodev,fsname=portal,auto_unmount,subtype=portal'
+        mount = ['/bin/mount', '--no-canonicalize', '-i', '-f', '-t', 'fuse.portal',
+                 '-o', f'rw,nosuid,nodev,user={account.name}', 'portal']
+
+        def accepts(args=mount, path=target, opts=options):
+            for process, argv in [(parent, ['fusermount3', '-o', opts, '--']), (child, args)]:
+                (process / 'cmdline').write_bytes(('\0'.join([*argv, str(path)]) + '\0').encode())
+            return bear_tests.fuse_portal_child(child, account, 'mount', ['0'] * 4)
+
+        self.assertTrue(accepts())
+        self.assertFalse(accepts([arg for arg in mount if arg != '-f']))
+        self.assertFalse(accepts(mount[:7] + ['rw,nosuid,nodev,user=other', 'portal']))
+        self.assertFalse(accepts(opts=options + ',allow_other'))
+        self.assertFalse(accepts(path=self.root.parent / 'xdg/doc'))
+        self.assertFalse(accepts(path=target.parent / 'other'))
+        self.assertFalse(accepts(path=self.root / 'other/../runtime/xdg/doc'))
+        (child / 'loginuid').write_text('1000')
+        self.assertFalse(accepts())
 
     def run_path(self, name='bt-run'):
         path = self.root / 'tmp' / name / 'r'

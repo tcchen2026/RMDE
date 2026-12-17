@@ -25,6 +25,7 @@ struct Fields {
     resolution: gtk::DropDown,
     scale: gtk::DropDown,
     glass: gtk::CheckButton,
+    vp8: gtk::CheckButton,
     bar: gtk::CheckButton,
     keys: gtk::DropDown,
     clipboard: gtk::CheckButton,
@@ -50,6 +51,7 @@ impl Fields {
         self.scale.set_selected(scale as u32);
         self.scale.set_sensitive(resolution == 0);
         self.glass.set_active(c.glass);
+        self.vp8.set_active(c.vp8);
         self.bar.set_active(c.connection_bar);
         let keys = Keys::ALL.iter().position(|k| k.0 == c.keys).unwrap_or(0);
         self.keys.set_selected(keys as u32);
@@ -75,6 +77,7 @@ impl Fields {
             fullscreen: self.full_screen.is_active(),
             display: Display::selected(self.resolution.selected() as usize, self.scale.selected() as usize),
             glass: self.glass.is_active(),
+            vp8: self.vp8.is_active(),
             connection_bar: self.bar.is_active(),
             keys: Keys::ALL[self.keys.selected() as usize % Keys::ALL.len()].0,
             clipboard: self.clipboard.is_active(),
@@ -235,6 +238,7 @@ pub fn show(
         full_screen,
         resolution: dropdown(Display::resolution_names()),
         scale: dropdown(Display::scale_names()),
+        vp8: gtk::CheckButton::with_mnemonic(&connections::VP8_LABEL.replace("VP8", "_VP8")),
         glass: gtk::CheckButton::with_mnemonic("Enable glass effec_ts"),
         bar: gtk::CheckButton::with_mnemonic(
             "Show the connection _bar in full screen",
@@ -351,6 +355,8 @@ pub fn show(
         2,
         1,
     );
+    speed.attach(&fields.vp8, 0, 2, 2, 1);
+    speed.attach(&note(connections::VP8_HELP), 0, 3, 2, 1);
     let advanced = grid();
     advanced.attach(&label("Remote command:"), 0, 0, 1, 1);
     advanced.attach(&fields.remote_command, 1, 0, 1, 1);

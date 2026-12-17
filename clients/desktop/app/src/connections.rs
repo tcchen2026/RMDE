@@ -12,9 +12,19 @@ use std::path::{Path, PathBuf};
 
 const RECENT: usize = 10;
 pub const DEFAULT_COMMAND: &str = "~/.rmde/rmde-server serve-stdio";
+macro_rules! server_image {
+    ($arch:literal) => {
+        rdcore::ServerImage {
+            gzip: include_bytes!(concat!("../../../../build/payload/", $arch, "/rmde-server.gz")),
+            cksum: include_str!(concat!("../../../../build/payload/", $arch, "/cksum")),
+        }
+    };
+}
+
 static SERVER: rdcore::BundledServer = rdcore::BundledServer {
-    gzip: include_bytes!("../../../../build/payload/rmde-server.gz"),
-    cksum: include_str!("../../../../build/payload/cksum"),
+    x64: server_image!("x64"),
+    armv6: server_image!("armv6"),
+    arm64: server_image!("arm64"),
 };
 
 pub fn takeover_notice(host: &str) -> (String, String) {
@@ -71,16 +81,16 @@ pub fn connect_prompt(request: rdcore::ConnectPrompt, address: &str) -> Prompt {
                 actions: &["Update", "Try Connecting"],
             }
         }
-        Install | Update => {
-            let (actions, reason): (&[&str], _) = if request == Install {
+        Install(arch) | Update(arch) => {
+            let (actions, reason): (&[&str], _) = if matches!(request, Install(_)) {
                 (&["Install"], "RMDE Server is missing. It will be installed only in your remote home directory.")
             } else {
                 (&["Update"], "RMDE will replace only the server file in your remote home directory. Running desktops will stay open.")
             };
             Prompt {
                 title: format!("{} RMDE Server on {address}?", actions[0]),
-                message: format!("{reason}\n\n~/.rmde/rmde-server\n\nNo root access is needed. \
-                                  This will not change system settings or affect other users."),
+                message: format!("{reason}\n\nLinux {}  ·  ~/.rmde/rmde-server\n\nNo root access is needed. \
+                                  This will not change system settings or affect other users.", arch.label()),
                 actions,
             }
         }
@@ -158,6 +168,9 @@ impl Keys {
     }
 }
 
+pub const VP8_LABEL: &str = "Use VP8 for smoother animations and video";
+pub const VP8_HELP: &str = "Uses more CPU on the server.\nYou can turn this off for office work.";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Connection {
     /// The ssh destination, `[user@]host`.
@@ -172,6 +185,7 @@ pub struct Connection {
     pub fullscreen: bool,
     pub display: Display,
     pub glass: bool,
+    pub vp8: bool,
     pub connection_bar: bool,
     pub keys: Keys,
     pub clipboard: bool,
@@ -189,6 +203,7 @@ impl Default for Connection {
             fullscreen: true,
             display: Display::default(),
             glass: false,
+            vp8: true,
             connection_bar: true,
             keys: Keys::FullScreen,
             clipboard: true,
@@ -256,6 +271,7 @@ impl Connection {
         target.bundled_server =
             (self.remote_command.as_deref() == Some(DEFAULT_COMMAND)).then_some(&SERVER);
         target.glass = self.glass;
+        target.vp8 = self.vp8;
         target.clipboard = self.clipboard;
         target.profile = self.profile;
         Ok(target)
@@ -271,6 +287,7 @@ impl Connection {
             "resolution": self.display.resolution(),
             "scale": self.display.scale(),
             "glass": self.glass,
+            "vp8": self.vp8,
             "connection_bar": self.connection_bar,
             "keys": self.keys.name(),
             "clipboard": self.clipboard,
@@ -299,6 +316,7 @@ impl Connection {
             let _ = c.display.set_scale(scale);
         }
         c.glass = flag("glass", false);
+        c.vp8 = flag("vp8", c.vp8);
         c.connection_bar = flag("connection_bar", c.connection_bar);
         c.keys = text("keys").and_then(Keys::parse).unwrap_or(c.keys);
         c.clipboard = flag("clipboard", c.clipboard);
@@ -477,6 +495,18 @@ mod tests {
     }
 
     #[test]
+    fn vp8_defaults_cover_old_settings_and_invalid_fields() {
+        for value in [Value::Null, json!(0), json!("false")] {
+            let mut entry = json!({"computer":"server"});
+            if !value.is_null() {
+                entry["vp8"] = value;
+            }
+            let c = Connection::parse(&entry).unwrap();
+            assert!(c.vp8 && c.target(&Target::new("")).unwrap().vp8);
+        }
+    }
+
+    #[test]
     fn recent_list_round_trip_dedupe_and_mode() {
         let directory =
             std::env::temp_dir().join(format!("rdeclient-recent-{}", std::process::id()));
@@ -500,6 +530,7 @@ mod tests {
             keys: Keys::Remote,
             clipboard: false,
             glass: true,
+            vp8: false,
         };
         remember(&path, &first).unwrap();
         assert_eq!(read_recent(), vec![first.clone()]);
@@ -514,6 +545,12 @@ mod tests {
             ..Connection::default()
         };
         remember(&path, &second).unwrap();
+        let disabled = crate::login::Logins::load(
+            Some(&path), Some(Path::new("none")), Connection { vp8: false, ..Connection::default() }
+        );
+        assert!(!disabled.initial.vp8);
+        assert!(disabled.entries.iter().all(|c| !c.vp8));
+        assert!(read_recent()[0].vp8);
         remember(&path, &first).unwrap();
         assert_eq!(
             read_recent(),

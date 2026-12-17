@@ -15,3 +15,6 @@ target/
 *.p12
 *.p8
 *.keychain-db
+
+# Standalone codec tests
+/vp8/Cargo.lock

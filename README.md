@@ -7,7 +7,7 @@ A persistent Linux desktop over SSH. Disconnect and come back to the same open w
 [**Download the latest RMDE client**](https://github.com/tcchen2026/RMDE/releases/latest) for Linux, Windows or macOS. **You only need the client.**
 
 1. Open RMDE, enter an SSH alias, `server` or `user@server:port`, and select **Connect**.
-2. On first connection, RMDE offers to install its bundled server, much like VS Code Remote SSH. Choose **Install** to put it in `~/.rmde/rmde-server` on your Linux x86-64 host. No root access is needed.
+2. RMDE detects your Linux host's architecture and selects the bundled x64, ARMv6 or ARM64 server. Choose **Install** to transfer that server to `~/.rmde/rmde-server`. No root access is needed.
 
 RMDE runs behind SSH and uses its authentication. It opens no additional
 network port and exposes no new service before SSH sign-in.

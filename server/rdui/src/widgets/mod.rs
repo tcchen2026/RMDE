@@ -179,18 +179,30 @@ impl TitleBar {
         }
     }
 
+    /// The compositor handles resize edges first. On a maximized window
+    /// the painted border belongs to the caption, even at the screen corner.
+    fn caption(&self) -> Rect {
+        Rect::new(0, 0, self.size.0, self.rect.y + self.rect.h)
+    }
+
+    fn button_at(&self, x: i32, y: i32) -> Option<usize> {
+        if !self.caption().contains(x, y) { return None; }
+        let x = x.min(self.rect.x + self.rect.w - 1);
+        (0..TITLE_BUTTONS.len()).find(|&i| self.button(i).contains(x, self.rect.y))
+    }
+
     pub fn event(&mut self, e: &Event) -> Option<TitleAction> {
         match *e {
             Event::Move { x, y } => {
-                let hover = (0..3).find(|&i| self.button(i).contains(x, y));
+                let hover = self.button_at(x, y);
                 if hover != self.hover {
                     self.hover = hover;
                     self.dirty = true;
                 }
                 None
             }
-            Event::Down { x, y, button: MouseButton::Left, clicks } if self.rect.contains(x, y) => {
-                Some(match (0..3).find(|&i| self.button(i).contains(x, y)) {
+            Event::Down { x, y, button: MouseButton::Left, clicks } if self.caption().contains(x, y) => {
+                Some(match self.button_at(x, y) {
                     Some(i) => TITLE_BUTTONS[i],
                     None if clicks == 2 => TitleAction::Maximize,
                     None => TitleAction::Move,

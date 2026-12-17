@@ -315,7 +315,7 @@ def check_dialog(wine):
     saved = json.loads((wine.directory / 'appdata/rdeclient/connections.json').read_text())['recent']
     expected = dict(computer='fixture', identity=None, port=None,
                     remote_command='~/.rmde/rmde-server serve-stdio',
-                    fullscreen=False, resolution='auto', scale='auto', glass=False, connection_bar=True,
+                    fullscreen=False, resolution='auto', scale='auto', glass=False, vp8=True, connection_bar=True,
                     keys='fullscreen', clipboard=True)
     assert saved == [expected], saved
     client = Client(wine)
@@ -462,7 +462,7 @@ def check_install(wine):
     for mode, key in [('install-test', 'Return'), ('occupied', 'Return'), ('newer', 'Return'),
                       ('logoff', 'Return'), ('occupied', 'alt+t'), ('inactive', 'alt+c'),
                       ('logoff', 'alt+l'), ('newer', 'alt+t'), ('install-test', 'alt+i'),
-                      ('update-test', 'alt+u')]:
+                      ('install-arm64', 'alt+i'), ('update-test', 'alt+u')]:
         client = Client(wine, '--window', mode)
         try:
             find_window('^RMDE$')
@@ -803,6 +803,12 @@ def check_takeover(wine):
     return dict(reconnected=True)
 
 
+def check_vp8(wine):
+    from gui_common import vp8_toggle
+    return vp8_toggle(lambda: Client(wine), press, lambda dialog: click_in(dialog, 251, 112),
+                      wine.directory / 'appdata/rdeclient/connections.json')
+
+
 def check_experience(wine):
     def choose_high(dialog):
         press(dialog, 'alt+o')
@@ -851,7 +857,7 @@ def gui_tests(directory):
                                 ('session', check_session), ('fullscreen_bar', check_fullscreen_bar),
                                 ('fullscreen_dialog', check_fullscreen_dialog), ('takeover', check_takeover),
                                 ('display', check_display), ('letterbox', check_letterbox),
-                                ('experience', check_experience)):
+                                ('experience', check_experience), ('vp8', check_vp8)):
                 checks[name] = check(wine)
                 print(f'PASS {name}', flush=True)
                 (directory / 'checks.json').write_text(json.dumps(checks, indent=2) + '\n')

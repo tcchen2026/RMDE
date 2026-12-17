@@ -17,4 +17,5 @@ pub mod keyboard;
 pub mod patch;
 pub mod scene;
 pub mod tile;
+pub mod video;
 pub mod wire;

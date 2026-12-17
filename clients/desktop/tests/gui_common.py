@@ -120,6 +120,28 @@ def cancel_save_as(client, press, screenshot):
     return dict(cancelled=True)
 
 
+def vp8_toggle(start, press, show_experience, history):
+    """Disable VP8 and verify that a fresh process makes the same HELLO."""
+    import json
+    for first in (True, False):
+        client = start()
+        try:
+            dialog = find_window('^RMDE Connection$')
+            if first:
+                press(dialog, 'alt+m', 'ctrl+a')
+                xdotool('type', '--delay', 10, 'alice@vp8-off-test')
+                press(dialog, 'alt+o')
+                show_experience(dialog)
+                press(dialog, 'alt+v')
+            press(dialog, 'alt+c')
+            find_window('^alice@vp8-off-test - RMDE$')
+            client.connect().request('wait', media_frames=16)
+            assert json.loads(history.read_text())['recent'][0]['vp8'] is False
+        finally:
+            client.close()
+    return dict(disabled=True, restored=True)
+
+
 def experience_profiles(start, press, choose_high, history):
     """The fake peer checks the actual HELLO profile, SSH port and default command."""
     import json

@@ -243,6 +243,7 @@ fn run(
     let _ = thread::Builder::new()
         .name("rdcore-lane-watchdog".into())
         .spawn(watchdog);
+    let mut video = crate::model::video::Reader::default();
     let mut parser = wire::Parser::default();
     let mut buffer = [0u8; 65536];
     let mut welcomed = false;
@@ -299,6 +300,9 @@ fn run(
                     (_, Some(lane)) => {
                         if state.lanes.active != Some(lane) {
                             // The first frame on a spare makes it active.
+                            if let Some(old) = state.lanes.last_active {
+                                state.model.video_lane_closed(old);
+                            }
                             let old = state.lanes.active.and_then(|old| {
                                 let i = state
                                     .lanes
@@ -316,7 +320,22 @@ fn run(
                             state.lanes.active = Some(lane);
                             state.lanes.last_active = Some(lane);
                         }
-                        match state.model.apply_lane(lane, packet) {
+                        let applied = if crate::model::video::Reader::handles(packet.kind) {
+                            state = match video.receive(shared, state, lane, packet) {
+                                Ok(guard) => guard,
+                                Err(reason) => {
+                                    shared.abort(reason);
+                                    return welcomed;
+                                }
+                            };
+                            if state.state == State::Closed || state.lanes.active != Some(lane) {
+                                return welcomed;
+                            }
+                            Ok(())
+                        } else {
+                            state.model.apply_lane(lane, packet)
+                        };
+                        match applied {
                             Ok(()) => {
                                 for (lane, sequence) in state.model.lane_acks() {
                                     state.output.acknowledge_lane(lane, sequence);

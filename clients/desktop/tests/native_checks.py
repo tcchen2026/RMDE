@@ -59,7 +59,7 @@ def launch(harness, argv):
 
 def environment(harness, pid):
     names = ('GTK_IM_MODULE', 'QT_IM_MODULE', 'QT_IM_MODULES', 'QT_QPA_PLATFORM',
-             'GDK_BACKEND', 'XMODIFIERS', 'GTK_THEME')
+             'GDK_BACKEND', 'XMODIFIERS', 'GTK_THEME', 'DISPLAY', 'XDG_SESSION_TYPE')
     code = (f"from pathlib import Path; import json; "
             f"env=dict(v.split('=',1) for v in Path('/proc/{pid}/environ').read_text().split('\\0') if '=' in v); "
             f"print(json.dumps({{k:env.get(k) for k in {names!r}}}))")
@@ -236,10 +236,11 @@ def check_toolkits(harness, viewer):
         try:
             win, first_ms = launch(harness, [str(root/'server/build'/binary)])
             env = environment(harness, win['pid'])
-            assert env['GTK_IM_MODULE'] == 'wayland', env
+            assert env['GTK_IM_MODULE'] is None, env
             assert env['QT_IM_MODULE'] == 'compose', env
             assert env['QT_IM_MODULES'] == 'wayland;compose', env
-            assert env['QT_QPA_PLATFORM'] == env['GDK_BACKEND'] == 'wayland', env
+            assert env['QT_QPA_PLATFORM'] == env['XDG_SESSION_TYPE'] == 'wayland', env
+            assert env['GDK_BACKEND'] == ('wayland,x11' if env['DISPLAY'] else 'wayland'), env
             assert env['GTK_THEME'] == 'RMDE', env
             key(control, 30, 29)
             control.request('type', text=name+' keys')

@@ -22,6 +22,8 @@ mod clipboard;
 mod model;
 #[path = "../../../clients/desktop/core/src/cursor.rs"]
 mod cursor;
+#[path = "windows/video.rs"]
+mod video;
 mod tests {
     pub fn golden() -> super::model::Model {
         let mut model = super::model::Model::default();
@@ -206,6 +208,86 @@ impl Harness {
             })
             .unwrap()
     }
+}
+
+#[test]
+fn first_patch_reaches_the_pointer_even_when_it_is_in_the_last_group() {
+    let mut h = Harness::new();
+    h.add(1, -32, 25, 1408, 704, [0, 0, 224, 255], false);
+    h.windows[0].focused = true;
+    h.viewport = Rect::new(0, 0, 1440, 900);
+    h.stream.media(&h.windows, h.viewport, (1280, 660), 0, &mut h.flow, Instant::now()).unwrap();
+    let mut bytes = Vec::new();
+    h.flow.flush(CONTROL, &mut bytes, false).unwrap();
+    let mut input = bytes.as_slice();
+    let mut parser = protocol::Parser::default();
+    assert_eq!(parser.feed(&mut input).unwrap().unwrap().kind, protocol::SCENE);
+    let first = parser.feed(&mut input).unwrap().unwrap();
+    assert_eq!(first.kind, protocol::WINDOW_TILE);
+    assert_eq!(first.payload[16], rdproto::patch::TAG);
+    let field = |i| i32::from(protocol::u16_at(&first.payload, i));
+    let rect = Rect::new(field(8), field(10), field(12), field(14)).offset(-32, 25);
+    assert!(rect.contains(Rect::new(1280, 660, 1, 1)), "{rect:?}");
+}
+
+#[test]
+fn a_photo_under_the_pointer_does_not_wait_for_unrelated_text_patches() {
+    let mut h = Harness::new();
+    h.add(1, 0, 0, 1280, 768, [0, 0, 0, 255], false);
+    h.viewport = h.windows[0].bounds();
+    h.stream.pixel_format = PixelFormat::Rgb565;
+    let w = &mut h.windows[0];
+    w.focused = true;
+    // Too many colours for a shared palette.
+    for (i, pixel) in Arc::make_mut(&mut w.pixels).chunks_exact_mut(2).enumerate() {
+        if i % 1280 >= 1216 && i / 1280 >= 736 {
+            pixel.copy_from_slice(&(i as u16).to_le_bytes());
+        }
+    }
+    h.stream.media(&h.windows, h.viewport, (1264, 744), 0, &mut h.flow, Instant::now()).unwrap();
+    let mut bytes = Vec::new();
+    h.flow.flush(CONTROL, &mut bytes, false).unwrap();
+    let mut input = bytes.as_slice();
+    let mut parser = protocol::Parser::default();
+    let scene = parser.feed(&mut input).unwrap().unwrap();
+    let first = parser.feed(&mut input).unwrap().unwrap();
+    assert_eq!(first.kind, protocol::WINDOW_TILE);
+    assert_eq!((protocol::u16_at(&first.payload, 8), protocol::u16_at(&first.payload, 10)), (1216, 736));
+    assert_eq!(h.stream.stats.window_tile_bytes as usize, bytes.len() - 16 - scene.payload.len());
+}
+
+#[test]
+fn repeated_damage_under_the_pointer_does_not_starve_later_patches() {
+    let mut h = Harness::new();
+    h.add(1, 0, 0, 3072, 32, [0, 0, 0, 255], false);
+    h.stream.pixel_format = PixelFormat::Rgb565;
+    h.windows[0].focused = true;
+    h.viewport = h.windows[0].bounds();
+    let mut seen = BTreeSet::new();
+    let mut allowance = 8192;
+    for pass in 0..8 {
+        if pass > 0 {
+            h.change(1, [0, 0, pass * 32, 255]);
+        }
+        h.flow.tokens = allowance as f64;
+        h.stream.media(&h.windows, h.viewport, (20, 20), h.tick, &mut h.flow, Instant::now()).unwrap();
+        let mut bytes = Vec::new();
+        h.flow.flush(CONTROL, &mut bytes, false).unwrap();
+        let mut input = bytes.as_slice();
+        let mut parser = protocol::Parser::default();
+        if pass == 0 {
+            assert_eq!(parser.feed(&mut input).unwrap().unwrap().kind, protocol::SCENE);
+            // Three equal-sized patches. Subsequent passes can admit just one.
+            allowance = (input.len() / 3).max(64);
+        } else {
+            let p = parser.feed(&mut input).unwrap().unwrap();
+            assert_eq!(p.kind, protocol::WINDOW_TILE);
+            assert!(input.is_empty());
+            seen.insert(protocol::u16_at(&p.payload, 8) / rdproto::patch::WIDTH as u16);
+        }
+        h.flow.applied(CONTROL, h.flow.lanes[CONTROL].sequence, Instant::now()).unwrap();
+    }
+    assert_eq!(seen, BTreeSet::from([0, 1, 2]));
 }
 
 #[test]
@@ -767,6 +849,14 @@ fn admission_failure_preserves_the_last_sent_base() {
         .unwrap();
     assert_eq!(h.stream.records[&1].base, base);
     assert!(!h.stream.records[&1].dirty.is_empty());
+    // More damage while blocked replaces the source, without queuing
+    // intermediate colours or advancing the base the client has seen.
+    h.change(1, [224, 0, 0, 255]);
+    h.flow.lanes[CONTROL].flight = 0;
+    h.trace.clear();
+    h.advance(4);
+    assert_eq!(h.trace.len(), h.windows[0].tile_count());
+    assert_eq!(h.pixel(0, 0), [255, 0, 0, 255]);
 }
 
 #[test]
@@ -1531,6 +1621,27 @@ fn raster_scroll_uses_a_palette_for_the_exposed_strip() {
 }
 
 #[test]
+fn a_keyboard_scroll_in_the_focused_window_uses_foreground_bandwidth() {
+    use rdehost::delivery::SCREEN;
+    let mut h = raster_scroll_fixture(PixelFormat::Rgb565, false);
+    h.windows[0].focused = true;
+    h.flow.screen = true;
+    let now = Instant::now();
+    h.flow.prioritize_input(now);
+    h.flow.background_tokens = 0.0;
+    for tick in 1..=3 {
+        h.tick = tick;
+        move_raster_rows(&mut h, -19);
+    }
+    h.stream.media(&h.windows, h.viewport, (0, 0), h.tick, &mut h.flow, now).unwrap();
+    let mut sent = Vec::new();
+    h.flow.flush(SCREEN, &mut sent, false).unwrap();
+    assert!(h.stream.stats.draws > 0, "keyboard scroll blocked by background budget");
+    assert!(!sent.is_empty());
+    assert_eq!(h.flow.background_tokens, 0.0);
+}
+
+#[test]
 fn raster_scroll_replays_both_directions_caret_and_next_delta() {
     for format in [PixelFormat::Rgb332, PixelFormat::Rgb565] {
         for alpha in [false, true] {
@@ -1905,6 +2016,39 @@ fn repeated_shaded_patterns_reuse_only_verified_sources_and_survive_a_lane_reset
     repaint(&mut h, 0);
     h.advance(32);
     check_raster(&h);
+}
+
+#[test]
+fn a_busy_background_window_can_send_an_incompressible_cell() {
+    for alpha in [false, true] {
+        let start = Instant::now();
+        let mut flow = Flow::new(128_000, 8192, start);
+        let mut stream = WindowStream::new(protocol::CACHE_BYTES);
+        stream.pixel_format = PixelFormat::Rgb565;
+        let mut w = Window::new(1, 64, 32, alpha);
+        let viewport = w.bounds();
+        stream.media(std::slice::from_ref(&w), viewport, (0, 0), 0, &mut flow, start).unwrap();
+        flow.flush(CONTROL, &mut Vec::new(), false).unwrap();
+        flow.applied(CONTROL, flow.lanes[CONTROL].sequence, start).unwrap();
+
+        let mut seed = 23u32;
+        for byte in Arc::make_mut(&mut w.pixels) {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (seed >> 24) as u8;
+        }
+        for tick in 1..=3 {
+            stream.pixels_changed(&w, viewport, tick);
+        }
+        flow.budget(128_000);
+        let now = start + Duration::from_millis(600);
+        flow.refill(now);
+        let allowance = flow.background_tokens;
+        stream.media(std::slice::from_ref(&w), viewport, (0, 0), 3, &mut flow, now).unwrap();
+        let size = 16 + 17 + 64 * 32 * (2 + usize::from(alpha));
+        assert_eq!(flow.queued(), size, "alpha={alpha}");
+        assert_eq!(allowance - flow.background_tokens, size as f64);
+        assert!(stream.records[&1].dirty.is_empty());
+    }
 }
 
 #[test]

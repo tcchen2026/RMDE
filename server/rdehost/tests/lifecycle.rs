@@ -1117,6 +1117,7 @@ fn round2_cursor_callbacks_arrive_at_most_ten_hertz() {
 fn review_isolated_apps_and_bus_share_a_private_home() {
     let desktop = Desktop::with_spawn(Some(vec!["/bin/sh".into(), "-c".into(),
         "mkdir -p \"$HOME/.config\"; printf private > \"$HOME/.config/review-isolation\"; env > \"$XDG_RUNTIME_DIR/app-env.partial\"; mv \"$XDG_RUNTIME_DIR/app-env.partial\" \"$XDG_RUNTIME_DIR/app-env\"; exec sleep 30".into()]), |command, path| {
+        command.env("XDG_SESSION_TYPE", "tty");
         // Inherited XDG paths must not escape the isolated HOME either.
         command.env("XDG_CONFIG_HOME", path.join("must-not-use-config"));
         command.env("XDG_CACHE_HOME", path.join("must-not-use-cache"));
@@ -1140,9 +1141,16 @@ fn review_isolated_apps_and_bus_share_a_private_home() {
         .find_map(|s| s.strip_prefix("D-Bus started: "))
         .unwrap();
     let bus_env = fs::read(format!("/proc/{bus}/environ")).unwrap();
-    let expected = format!("HOME={}", home.display());
-    assert!(app.lines().any(|s| s == expected));
-    assert!(bus_env.split(|b| *b == 0).any(|s| s == expected.as_bytes()));
+    let home = format!("HOME={}", home.display());
+    let backend = if app.lines().any(|s| s.starts_with("DISPLAY=")) {
+        "GDK_BACKEND=wayland,x11"
+    } else {
+        "GDK_BACKEND=wayland"
+    };
+    for expected in [home.as_str(), "XDG_SESSION_TYPE=wayland", "WAYLAND_DISPLAY=wayland-0", backend] {
+        assert!(app.lines().any(|s| s == expected), "app missing {expected}");
+        assert!(bus_env.split(|b| *b == 0).any(|s| s == expected.as_bytes()), "bus missing {expected}");
+    }
     for key in [
         "XDG_CONFIG_HOME=",
         "XDG_CACHE_HOME=",
@@ -1989,6 +1997,22 @@ fn ungrabbed_popup_stays_above_the_taskbar_and_preserves_parent_focus() {
     click(&mut bridge, x+2, y+2, false);
     assert!(desktop.app_status()["scene"]["windows"].as_array().unwrap().iter()
         .any(|w| w["title"] == "ungrabbed" && w["focused"] == true));
+
+    // A browser context menu has no keyboard grab. Alt+F4 must dismiss
+    // that popup before a second Alt+F4 reaches its owner.
+    let alt_f4 = |bridge: &mut Bridge| {
+        for (key, state) in [(56, 1), (62, 1), (62, 0), (56, 0)] {
+            bridge.command(json!({"op":"key","key":key,"state":state}));
+        }
+        bridge.barrier();
+    };
+    alt_f4(&mut bridge);
+    app.wait_line("popup_done");
+    assert!(!app.text().contains("top_close"));
+    assert!(desktop.app_status()["scene"]["windows"].as_array().unwrap().iter()
+        .any(|w| menu(w) && w["minimized"] == true));
+    alt_f4(&mut bridge);
+    app.wait_line("top_close");
 }
 
 #[test]
@@ -2103,6 +2127,25 @@ fn orphaned_app_is_reaped_and_stop_kills_its_detached_child() {
     assert!(desktop.command("stop").status().unwrap().success());
     assert!(desktop.child.wait().unwrap().success());
     assert!(!Path::new(&format!("/proc/{pid}")).exists());
+}
+
+#[test]
+fn app_nonzero_status_is_reported_separately_from_a_crash() {
+    let desktop = Desktop::new(Some(vec![
+        support::fixture("wayland-client").to_string_lossy().into_owned(), "cancel".into(),
+    ]));
+    let mut bridge = desktop.bridge();
+    bridge.hello();
+    wait_status(&desktop, |s| !rect(s, "cancel").is_null());
+    for (key, state) in [(56, 1), (62, 1), (62, 0), (56, 0)] {
+        bridge.command(json!({"op":"key","key":key,"state":state}));
+    }
+    bridge.barrier();
+    wait_status(&desktop, |s| s["app_exit_codes"].as_array().unwrap().iter()
+        .any(|v| v["exit_code"] == 1 && v["app"] == "cancel"));
+    let log = fs::read_to_string(desktop.path.join("apps.log")).unwrap();
+    assert!(log.contains("cancel exited with status 1."), "{log}");
+    assert!(!log.contains("cancel quit unexpectedly"), "{log}");
 }
 
 #[test]
@@ -2315,6 +2358,83 @@ fn gtk_resize_and_window_churn_keep_host_memory_bounded() {
         );
         assert!(after.2 <= warm_maps.unwrap() + 1);
     }
+}
+
+#[test]
+fn vp8_playback_negotiates_and_repairs_on_idle_without_another_commit() {
+    use rdproto::video;
+    let desktop = Desktop::new(None);
+    // Take over an existing repaint storm. At 64 KB/s a lossless refresh of
+    // this surface takes longer than a sampling interval.
+    let mut previous = desktop.bridge();
+    previous.hello();
+    let mut app = WaylandApp::new(&desktop, "storm", 1);
+    app.wait_line("ready");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        previous.barrier();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(desktop.app_status()["scene"]["windows"].as_array().unwrap()
+        .iter().any(|w| w["storm"] == true));
+    let mut bridge = desktop.bridge();
+    let mut request = hello();
+    request["extensions"] = json!([wire::PROFILE_EXTENSION, video::EXTENSION]);
+    request["profile"] = json!("medium");
+    request["max_bps"] = json!(64_000);
+    let welcome = attach_with(&mut bridge, request);
+    previous.close();
+    assert_eq!(welcome["extensions"], json!([wire::PROFILE_EXTENSION, video::EXTENSION]));
+    let mut frame = Vec::new();
+    let mut decoded = 0;
+    let mut decoder = rdvp8::Decoder::new((128, 96)).unwrap();
+    let mut finished = None;
+    let mut repaired = std::collections::BTreeSet::new();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while repaired.len() < 6 {
+        assert!(Instant::now() < deadline, "{}", desktop.status()["window_stream"]);
+        let packet = bridge.recv().expect("VP8 client detached");
+        match packet.kind {
+            video::DATA => {
+                let f = video::Fragment::parse(&packet.payload).unwrap();
+                assert_eq!(f.region.coded, (128, 96));
+                assert_eq!(f.frame, decoded + 1);
+                assert_eq!(f.offset, frame.len());
+                frame.extend_from_slice(f.bytes);
+                if frame.len() == f.total {
+                    decoder.decode(&frame).unwrap();
+                    decoded += 1;
+                    frame.clear();
+                    if decoded == 4 {
+                        app.child.stdin.as_mut().unwrap().write_all(b"s").unwrap();
+                        app.wait_line("paused");
+                    }
+                }
+            }
+            video::END => {
+                assert!(decoded >= 4 && frame.is_empty());
+                finished = Some(video::Stream::parse(&packet.payload).unwrap());
+            }
+            wire::WINDOW_TILE => {
+                let p = &packet.payload;
+                if finished.is_some_and(|s| s.window == wire::u32_at(p, 0) && s.epoch == wire::u32_at(p, 4)) {
+                    assert_eq!(p[16] & 2, 0, "repair depends on the previous tile");
+                    repaired.insert((wire::u16_at(p, 8), wire::u16_at(p, 10)));
+                }
+            }
+            wire::SCENE => {}
+            _ => continue,
+        }
+        bridge.applied(packet.seq);
+    }
+    let stats = desktop.status()["window_stream"].clone();
+    assert_eq!(stats["vp8_frames"], decoded);
+    assert_eq!(stats["vp8_keyframes"], 1);
+    bridge.close();
+    let mut next = desktop.bridge();
+    let welcome = attach_with(&mut next, hello());
+    assert!(!welcome["extensions"].as_array().unwrap().contains(&json!(video::EXTENSION)));
+    assert_eq!(desktop.status()["window_stream"]["vp8"], false);
 }
 
 #[test]
@@ -2751,7 +2871,7 @@ fn resize_v1_reconfigures_output_and_windows_and_desktop_precedes_scene() {
     let maximized = epoch_at(&bridge.scene, (0, 0, 1600, (900 - dock) as u16)).expect("maximized window");
 
     // Shrink: DESKTOP comes before any SCENE. The normal window moves just
-    // inside and keeps its epoch; the maximized one is configured to fit.
+    // above the taskbar and keeps its epoch. The maximized one is configured to fit.
     bridge.command(json!({"op":"desktop_size","width":1280,"height":720,"scale":1}));
     let mut announced = false;
     loop {
@@ -2772,7 +2892,7 @@ fn resize_v1_reconfigures_output_and_windows_and_desktop_precedes_scene() {
             let scene = rdproto::scene::decode(&p.payload, wire::CACHE_BYTES, rdproto::tile::PixelFormat::Rgb332)
                 .unwrap()
                 .1;
-            assert_eq!(epoch_at(&scene, (1152, 624, 128, 96)), Some(normal));
+            assert_eq!(epoch_at(&scene, (1152, 624 - dock, 128, 96)), Some(normal));
             if let Some(epoch) = epoch_at(&scene, (0, 0, 1280, (720 - dock) as u16)) {
                 assert!(epoch > maximized);
                 break;

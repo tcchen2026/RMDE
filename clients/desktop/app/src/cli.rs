@@ -8,12 +8,13 @@ pub const HELP: &str = "[options] [destination]
   Without a destination, the connection dialog opens.
   Destination: [user@]server[:port] or [user@][IPv6]:port
   -p PORT  -i IDENTITY  -F SSH_CONFIG  --remote-command CMD  --ssh-program PATH
-  The GUI offers to install the bundled Linux x86-64 server in ~/.rmde/.
+  The GUI detects Linux x64, ARMv6 or ARM64 and offers to install the matching server in ~/.rmde/.
   Default remote command is ~/.rmde/rmde-server serve-stdio.
   --version                show the build version
   --subsystem              use the rdehost SSH subsystem (requires a destination)
   --speed auto|lan|128K|1M|... (bytes/s, K=1024, M=1048576; default auto)
   --profile low|medium|high|huge-latency (default medium)
+  --no-vp8                 disable VP8 animation and video encoding on the server
   --fullscreen | --window  full screen (the default) or a window
   --resolution auto|WxH    virtual desktop size, e.g. 1920x1080 (default auto)
   --scale auto|PERCENT     DPI for automatic resolution, e.g. 150% (default system)
@@ -85,6 +86,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
             }
             if flag == "--headless" {
                 headless = true;
+                continue;
+            }
+            if flag == "--no-vp8" {
+                connection.vp8 = false;
                 continue;
             }
             if flag == "--subsystem" {
@@ -228,6 +233,7 @@ mod tests {
                 "128K",
                 "--profile",
                 "huge-latency",
+                "--no-vp8",
                 "bear@localhost",
             ]
             .map(OsString::from),
@@ -239,6 +245,7 @@ mod tests {
         assert_eq!(target.port, Some(2222));
         assert_eq!(target.max_bps, 131072);
         assert_eq!(target.profile, Profile::HugeLatency);
+        assert!(!target.vp8);
         assert_eq!(
             target.remote_command.as_deref(),
             Some("rdehost serve-stdio")
@@ -254,6 +261,7 @@ mod tests {
             .unwrap();
         assert!(gui.connection.fullscreen && !gui.headless);
         assert_eq!(gui.connection.profile, Profile::Medium);
+        assert!(gui.connection.vp8);
         assert!(gui.connection.target(&gui.ssh).unwrap().bundled_server.is_some());
         assert_eq!(
             gui.connection.remote_command.as_deref(),

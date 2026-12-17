@@ -54,6 +54,10 @@ HELLO may list `"extensions": [...]`. WELCOME echoes the subset the host
 accepted. Each side uses an extension only if both list it. A host ignores
 names it doesn't know. Defined so far:
 
+- **`vp8-v1`.** A desktop client offers [software VP8](#vp8_data-22-and-vp8_end-23)
+  by default for animation and video. Omit this name to disable the
+  encoder. Without confirmation in WELCOME the session uses ordinary
+  lossless window updates only.
 - **`profile-v1`.** HELLO sends `"profile"`: `low`, `medium`, `high` or
   `huge-latency`. WELCOME echoes the negotiated profile, `pixel_format`
   and `max_bps`. The desktop client's default is medium.
@@ -256,7 +260,7 @@ names it doesn't know. Defined so far:
     A cursor update can precede the rest of a scroll by one pass.
     Switching lanes between them would cost a round trip.
     The active screen lane carries the
-    other WINDOW_TILE and DRAW frames, host to client only. Until the first
+    other WINDOW_TILE, DRAW and VP8 frames, host to client only. Until the first
     screen lane is up, everything goes on control.
   - **Order.** Each lane has its own media sequence from 1. APPLIED goes
     on the control lane; its JSON adds `"lane": n` for a screen lane's
@@ -446,9 +450,10 @@ does not change protocol version 1.
 
 Descriptor integers below use network byte order. RGB565 pixel and DRAW
 colour bytes are little-endian as specified above. RDH1 retains its 16-byte outer header.
-SCENE (12) and WINDOW_TILE (13) share a consecutive media sequence starting at 1.
-APPLIED cumulatively acknowledges both types. REPLY command correlation is separate.
-APPLIED means scene/canonical caches have been updated, not physical screen scanout.
+SCENE (12), WINDOW_TILE (13), DRAW (18) and negotiated VP8 messages
+share the consecutive media sequence on each lane, starting at 1.
+APPLIED cumulatively acknowledges committed state on that lane.
+Physical scanout and REPLY command correlation are independent.
 The client coalesces dirty output tiles between paints; it has no queue of rendered frames.
 
 ### SCENE (12)
@@ -585,6 +590,67 @@ quantization overshoot. Declared opaque source regions force A=255 before encodi
 Unknown cells have an opaque gray placeholder for display, but NO valid XOR base.
 This allows visible old/placeholder imagery; it does not claim pixel accuracy.
 
+### VP8_DATA (22) and VP8_END (23)
+
+Only an attachment that negotiated `vp8-v1` may carry these media messages.
+They follow the window's existing lane, sequence and flow control. The
+sender waits for APPLIED of the SCENE introducing the window and epoch
+before starting video. Moves keep window-local coordinates. Only one
+stream may be active per attachment.
+
+VP8_DATA has a 36-byte network-order header followed by at least one
+byte from one compressed frame.
+
+| Offset | Field | Type |
+| --- | --- | --- |
+| 0 | Window ID, content epoch, video generation | Three u32 |
+| 12 | Frame number in this generation, starting at 1 | u32 |
+| 16 | Window-local x, y, width, height | Four u16 |
+| 24 | Coded width, coded height | Two u16 |
+| 28 | Total frame bytes, fragment offset | Two u32 |
+
+The destination covers whole 64×32 cells clipped at window edges. Only
+opaque source pixels qualify. Both sizes have positive dimensions up to
+4096 and at most 4096×2160 pixels. Coded dimensions equal the destination
+dimensions divided by 1, 2 or 4, rounding up. Placement and both sizes
+remain constant within one generation. Each picture represents the full
+rectangle in window coordinates. The order of dirty cells never rearranges
+the pixels in the encoded picture. Frame size is at most 4 MiB.
+The first offset is zero. Each fragment starts where the previous one
+ended and repeats the same metadata. The final byte completes the frame.
+A gap, overlap, overflow, unexpected generation, or invalid bitstream
+fails the attachment. Old epochs and destroyed windows follow the
+normal screen-lane discard rule.
+
+One generation carries an ordinary [RFC 6386](https://www.rfc-editor.org/rfc/rfc6386.html)
+VP8 stream starting with a keyframe. The host uses visible frames only,
+without VP8 presentation scaling. Check the keyframe sync code and
+dimensions against the declared size before decoding. Stripping the
+RDH1 and fragment headers and preserving complete frames in decode
+order is sufficient for an independent decoder. No tile, palette, custom
+table, RMDE metadata or previous stream is a VP8 reference. For tools
+that require a file, IVF can supply packet lengths and timestamps without
+changing the VP8 bytes.
+
+A frame can exceed an entire credit window. APPLIED for a non-final
+fragment means its bytes have been validated and committed to the
+bounded assembly buffer. A final fragment is acknowledged only after
+the picture is decoded and installed, or discarded as stale. No later
+cumulative ACK may pass a pending decode. No partial picture is visible.
+
+VP8_END carries just the first three u32 fields. It retires the stream
+and any incomplete frame. A new stream uses a larger nonzero generation
+and a fresh keyframe. Lane loss or an obsolete SCENE also revokes the
+prediction chain. On lane loss, the sender repairs the complete video
+footprint even when individual fragments were already acknowledged.
+
+An overlay is drawn with its window, below windows above it. Video never
+writes the canonical tile bytes or their exact expanded cache. The host
+retires the affected delta bases and excludes them from scroll and
+pattern sources. On idle or refresh it sends exact replacements. The
+viewer keeps the last picture visible in each cell until that cell's
+replacement arrives. Hidden repairs wait for visibility.
+
 ## Server scheduling
 
 `WindowStream` keeps delivery-dirty bits separate from `surface['dirty']` (source
@@ -599,9 +665,12 @@ Partially visible edge cells are transmitted whole. Hidden dirty cells keep thei
 sent base. Reveal adds priority and compares newest source pixels against THAT base,
 never against a newer server-only frame. New clients have no hidden-cell bases.
 
-All changes run on one loop. Bases advance only after queue insertion succeeds.
-Old queued frames cannot be cancelled. Geometry is submitted before dependent pixels;
-if it cannot fit the credit/queue, no tiles for a newer layout are enqueued yet.
+The event loop owns all bases. Multiple changes to a pending cell share
+one dirty bit. The next attempt reads the latest acquired pixels. Bases
+advance only after queue insertion succeeds. Queued updates stay in order
+because later deltas may already depend on them. Geometry is submitted
+before dependent pixels. If it cannot fit the credit or queue, no tiles
+for a newer layout are enqueued yet.
 A bounded complete SCENE prevents a partly installed stack from being interpreted as
 an intentional intermediate layout.
 
@@ -613,17 +682,25 @@ rate and flight limit. Sustained traffic returns to the ordinary burst.
 One vectored write can carry up to 32 consecutive frames on a lane.
 Only a frame whose last byte was written becomes eligible for APPLIED.
 Credit defaults to 32768 B with a range of 8192..65536 B, extended by
-`pacing-v1` above. Busy background cells share a 10% bucket. The host
-checks an 8 ms thread CPU deadline between cells, including scroll detection.
-Hot cells retain the background limit. Sparse patches group only visible,
-source-ready cells. A patch fitting the minimum burst can wait for credit,
+`pacing-v1` above. Repeatedly changing background cells share a 10% bucket
+that can hold at least one raw cell with alpha and headers (6177 bytes).
+On a separate screen lane, the focused window uses ordinary credit and
+pacing even during keyboard scrolling. The host checks an 8 ms thread CPU
+deadline between cells, including scroll detection.
+
+The focused window gives the cell under the pointer and its patch
+priority within their budget. Each priority packet leaves the next turn
+to the ordinary scan when work remains. The scan resumes across patches
+so repeated changes at the top of a window cannot monopolize the link.
+Sparse patches group only visible, source-ready cells.
+A patch fitting the minimum burst can wait for credit,
 with changes coalesced until admission. Larger patches can use individual
 cells when admission fails. The host uses a 16 ms media interval under
 light load and 40 ms with adaptive pacing when tokens fall below 4096
 bytes or in-flight bytes reach the burst size. New damage to a focused
 window can shorten a pending 40 ms interval to 16 ms unless the window
-has been classified as a repaint storm. This preserves the minimum
-spacing between passes.
+has been classified as a repaint storm. While video is active, focused
+input can shorten that interval to 4 ms for a key echo.
 
 During typing, an adaptive host with a measured RTT and a screen lane
 gives foreground updates priority for two RTTs, clamped to 0.5 through

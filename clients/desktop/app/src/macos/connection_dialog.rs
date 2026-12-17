@@ -33,6 +33,7 @@ pub(super) struct Fields {
     resolution: Retained<NSPopUpButton>,
     scale: Retained<NSPopUpButton>,
     glass: Retained<NSButton>,
+    vp8: Retained<NSButton>,
     clipboard: Retained<NSButton>,
     selected: Cell<Option<usize>>,
 }
@@ -126,6 +127,7 @@ impl Fields {
         self.scale.selectItemAtIndex(scale as isize);
         self.scale.setEnabled(resolution == 0);
         self.glass.setState(isize::from(entry.glass));
+        self.vp8.setState(isize::from(entry.vp8));
         self.clipboard.setState(isize::from(entry.clipboard));
     }
 
@@ -164,13 +166,14 @@ impl Fields {
                 self.scale.indexOfSelectedItem() as usize,
             ),
             glass: self.glass.state() == NSControlStateValueOn,
+            vp8: self.vp8.state() == NSControlStateValueOn,
             clipboard: self.clipboard.state() == NSControlStateValueOn,
             ..entry.clone()
         })
     }
 
     fn panel(&self, mtm: MainThreadMarker, expanded: bool) -> Retained<NSView> {
-        let height = if expanded { 286.0 } else { 68.0 };
+        let height = if expanded { 360.0 } else { 68.0 };
         let panel = NSView::initWithFrame(
             NSView::alloc(mtm),
             NSRect::new(NSPoint::default(), NSSize::new(400.0, height)),
@@ -197,6 +200,14 @@ impl Fields {
             row(4, "Network profile", &self.profile);
             row(5, "Resolution", &self.resolution);
             row(6, "DPI scaling", &self.scale);
+            self.vp8.setFrame(NSRect::new(NSPoint::new(0.0, 104.0), NSSize::new(400.0, 24.0)));
+            panel.addSubview(&self.vp8);
+            let help = NSTextField::wrappingLabelWithString(
+                &NSString::from_str(connections::VP8_HELP),
+                mtm,
+            );
+            help.setFrame(NSRect::new(NSPoint::new(20.0, 62.0), NSSize::new(380.0, 38.0)));
+            panel.addSubview(&help);
             self.full.setFrameOrigin(NSPoint::new(0.0, 30.0));
             panel.addSubview(&self.full);
             self.clipboard.setFrameSize(NSSize::new(194.0, 24.0));
@@ -269,6 +280,7 @@ impl Center {
             resolution: popup(Display::resolution_names()),
             scale: popup(Display::scale_names()),
             clipboard: checkbox(mtm, "Share clipboard and files", 0.0, true),
+            vp8: checkbox(mtm, connections::VP8_LABEL, 0.0, true),
             glass: checkbox(mtm, "Enable glass effects", 204.0, false),
             selected: Cell::new(None),
         });
@@ -305,7 +317,7 @@ impl Center {
         let mtm = self.mtm();
         let f = self.ivars();
         f.expanded.set(expanded);
-        let height = if expanded { 396.0 } else { 178.0 };
+        let height = if expanded { 470.0 } else { 178.0 };
         let size = NSSize::new(444.0, height);
         let content =
             NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::default(), size));

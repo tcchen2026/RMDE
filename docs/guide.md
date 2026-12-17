@@ -4,14 +4,24 @@
 
 ## Connect to a Linux machine
 
-Download the client for your desktop. All three desktop clients include the
-same static Linux x86-64 server. Connect with an ordinary SSH account that
-can run shell commands and execute files in its home directory.
+Download the client for your desktop. Linux, Windows and macOS clients
+each include three static Linux servers. After SSH authentication, RMDE
+checks the remote machine and selects a server automatically.
+
+| Remote Linux machine | Bundled server |
+| --- | --- |
+| x86-64 (`x86_64`, `amd64`) | x64 |
+| Little-endian 32-bit ARM with hardware floating point (`armv6l`, `armv7l`, `armv8l`, `armhf`) | ARMv6 |
+| 64-bit ARM (`aarch64`, `arm64`) | ARM64 |
+
+Use an ordinary SSH account that can run shell commands and execute files
+in its home directory. On unsupported systems the installer stops before
+writing any files.
 
 After SSH signs you in, RMDE checks `~/.rmde/rmde-server` on the remote
-machine. If it is missing, choose **Install** to transfer the bundled copy
-over that SSH connection. Only your account's `~/.rmde/` directory is
-used for installation. You need no root access on the remote machine.
+machine. If it is missing, choose **Install** to transfer only the matching
+server over that SSH connection. RMDE installs it in your account's
+`~/.rmde/` directory. You need no root access on the remote machine.
 RMDE leaves other users, system services and SSH settings alone.
 
 Subsequent connections reuse the file. If it differs from the bundled
@@ -187,6 +197,22 @@ A custom profile survives removal from the ten most recent logins. To
 clear it, select **Medium** and connect. RMDE adapts its sending rate
 within the selected limit.
 
+**Use VP8 for smoother animations and video** is on by default. Find it
+under **Show Options → Experience** on Linux and Windows or **Show Options**
+on macOS. RMDE saves the choice with the connection. Software video
+encoding uses more CPU on the server. For office work you can turn it off
+before connecting, or pass `--no-vp8` on the command line.
+
+RMDE looks for sustained motion in one visible region of a window. It can
+also switch to VP8 after several slow, large updates that take a substantial
+part of the available bandwidth. It starts at the region's original
+resolution and can reduce the video frame rate or resolution under load.
+The window and desktop keep their size.
+Motion can temporarily look softer. When playback pauses, RMDE restores
+sharp pixels at the selected colour depth. A slow animation can take a
+few seconds to settle. Text and ordinary desktop updates keep using the
+normal lossless paths.
+
 **Remote command** is optional. Leave it empty to use
 `~/.rmde/rmde-server serve-stdio` and the normal installation prompt.
 A custom command bypasses bundled server installation.
@@ -328,7 +354,7 @@ sysctl --system
 See [Development](development.md) for dependencies, safe test setup and
 the code map, and [Release](release.md) for packaging and signing.
 
-Building needs Rust (stable), a C compiler, make, `pkg-config`, and the
+Building needs Rust (stable), a C compiler, NASM, make, `pkg-config`, and the
 development files for Wayland, libxkbcommon and GTK 4. The tests also use
 Python 3, GTK 3 and `xvfb-run`. Run these commands from the repository root.
 
@@ -344,7 +370,7 @@ make stop       # Log off and end the desktop and its apps
 ```
 
 The build tree uses the internal names `rdehost` and `rdeclient`.
-Desktop builds prepare the embedded Linux server with `make client-payload`,
+Desktop builds prepare all three embedded Linux servers with `make client-payload`,
 using Clang, LLVM, LLD, Ninja and gzip on Linux. Run this target before
 invoking Cargo directly. The two Linux packages use one executable built
 with `dpkg-deb`, APT, Git and a pinned glibc package for linking.
@@ -355,10 +381,11 @@ For a local Debian or Ubuntu installation with a menu entry, run
 The Linux download on GitHub is the AppImage.
 
 For a manual installation, put `rdehost` on the remote machine, for example
-in `/usr/local/bin`. `make host-static` builds static binaries for x86_64 and
-32-bit ARM (Raspberry Pi Zero and later), in
-`server/rdehost/target/{x86_64-unknown-linux-musl,arm-unknown-linux-musleabihf}/release/`.
-The binary carries the theme and fonts, so no other RMDE files are needed.
+in `/usr/local/bin`. `make host-static` builds all three binaries under
+`server/rdehost/target/<target>/release/rdehost`. The Rust targets are
+`x86_64-unknown-linux-musl`, `arm-unknown-linux-musleabihf` and
+`aarch64-unknown-linux-musl`.
+The binary carries the theme, fonts and software VP8 encoder.
 Xwayland and D-Bus are used when installed.
 Connect using the installed path.
 
@@ -447,7 +474,7 @@ Hosts range from a Raspberry Pi Zero to a 512 MB VPS without a GPU. The host
 needs no GPU and little memory. Heavy apps such as VS Code still need their own
 300–500 MB (see the [host design](../server/docs/HOST.md), "Small hosts").
 
-The protocol sends 16-bit colour (RGB565), or 256 colours (RGB332) on
+Lossless updates use 16-bit colour (RGB565), or 256 colours (RGB332) on
 the low profile. RMDE detects vertical scrolling in ordinary Linux
 windows and reuses the matching pixels on the client. On a repaint,
 RMDE can send a repeated shape once and reuse it at many locations.

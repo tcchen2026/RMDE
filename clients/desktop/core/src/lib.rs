@@ -15,7 +15,7 @@ mod transport;
 
 pub use clipboard::ClipboardAction;
 pub use lanes::LaneStatus;
-pub use install::BundledServer;
+pub use install::{BundledServer, ServerArch, ServerImage};
 pub use model::{Field, Frame, Purpose, Rect};
 pub use rdproto::desktop::DesktopSize;
 pub use rdproto::keyboard::Keyboard;

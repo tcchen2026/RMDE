@@ -484,7 +484,7 @@ fn control_authentication_exclusivity_reconnect_and_file_ownership() {
 
 #[test]
 fn headless_requires_explicit_consent_for_takeover_and_never_installs_the_server() {
-    for mode in ["install-test", "update-test", "occupied", "occupied-again"] {
+    for mode in ["install-test", "install-arm64", "update-test", "occupied", "occupied-again"] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rdeclient"));
         if mode == "occupied-again" {
             cmd.arg("--takeover");

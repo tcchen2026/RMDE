@@ -77,8 +77,10 @@ the app environment below fixes it (0.15–0.19 s).
 
 ## Processes and files
 
-Each desktop client carries the static Linux amd64 host and offers to
-install it over SSH as `~/.rmde/rmde-server` with mode 0700. It runs
+Each desktop client carries static Linux x64, ARMv6 and ARM64 hosts.
+The [SSH installer](../../clients/desktop/docs/ARCHITECTURE.md#per-user-installation)
+detects the remote machine and offers to install just the matching host as
+`~/.rmde/rmde-server` with mode 0700. It runs
 `serve-stdio` as the SSH user. Installation requires confirmation and
 leaves SSH settings and system services alone. Replacing the executable
 leaves existing desktops running until their owners log off. Use
@@ -123,8 +125,10 @@ before spawning a replacement. The child still takes its own exclusive lock.
   takes `--runtime DIR` for tests. (The retired Python host used
   `/tmp/rdhost-<uid>/`; `make stop-python` ends a desktop still running
   there.)
-- Apps get `XDG_RUNTIME_DIR=<runtime>/xdg` and `WAYLAND_DISPLAY=wayland-0`,
-  so they never meet a local desktop session of the same user.
+- The session bus and apps get `XDG_RUNTIME_DIR=<runtime>/xdg`,
+  `WAYLAND_DISPLAY=wayland-0` and `XDG_SESSION_TYPE=wayland`. This describes
+  the RMDE desktop even when SSH supplies `tty`. Applications that require
+  X11 can detect Wayland and select Xwayland themselves.
 - `HOME` is the passwd home. `XDG_CACHE_HOME` isn't set, so caches stay in
   `~/.cache` on disk, not in the runtime, which is often RAM.
 - With `--runtime` (tests and isolated runs), the session bus and the apps
@@ -134,10 +138,12 @@ before spawning a replacement. The child still takes its own exclusive lock.
   and file services (xfconfd, dconf-service, gvfsd) against the user's
   home, next to those of any local session. A setting changed in both
   sessions keeps the last write, as with two local logins.
-- They also get `GDK_BACKEND=wayland`, `QT_QPA_PLATFORM=wayland`,
-  `MOZ_ENABLE_WAYLAND=1`, `ELECTRON_OZONE_PLATFORM_HINT=wayland` and, once
-  Xwayland runs, `DISPLAY`. `LD_PRELOAD`, `LD_LIBRARY_PATH` and `SSH_*` are
-  removed.
+- Apps get `XDG_SESSION_TYPE=wayland`, `QT_QPA_PLATFORM=wayland`,
+  `MOZ_ENABLE_WAYLAND=1` and `ELECTRON_OZONE_PLATFORM_HINT=wayland`.
+  With a private X11 socket, the host sets `DISPLAY` and
+  `GDK_BACKEND=wayland,x11` so GTK apps that require X11 can use it.
+  Otherwise it sets `GDK_BACKEND=wayland`. It removes `LD_PRELOAD`,
+  `LD_LIBRARY_PATH` and `SSH_*`.
 - Apps start with a soft `RLIMIT_NOFILE` of 1024, keeping the hard limit,
   as systemd does by default. With this machine's 524288, GTK 3's uim input
   module loops `fcntl` over every possible fd and delays the first window
@@ -283,14 +289,16 @@ off software OpenGL, which is very slow on ARMv6.
 **Codec.** [`windows-v1`](WINDOW_PROTOCOL.md) uses RGB332 on low and
 RGB565 on other profiles. Compressed tiles and patches use independent LZ4 blocks.
 The host can also send palette indices and reuse exact window pixels.
+An optional [VP8 stream](#software-vp8) handles sustained motion.
 
 **Desktop size** defaults to 1280x720 on hosts with less than 1 GB of RAM,
 and a client's `resize-v1` request is capped at 1920x1080 there. When
 capping a request, preserve the aspect ratio within the protocol limits.
 
-**Builds.** `rdehost` is a static musl binary for `x86_64` and ARMv6 (Pi
-Zero, `arm-unknown-linux-musleabihf`), so it runs on any Linux with
-nothing installed. D-Bus (a session bus for apps) and Xwayland are optional
+**Builds.** `rdehost` links musl statically for x64
+(`x86_64-unknown-linux-musl`), ARMv6 hard-float
+(`arm-unknown-linux-musleabihf`, including the original Pi Zero)
+and ARM64 (`aarch64-unknown-linux-musl`). D-Bus (a session bus for apps) and Xwayland are optional
 companions: used when present, skipped with a log line when not.
 
 A Lead's prototype proved the recipe on 2026-10-27 (`tmp/static-arm/`, with
@@ -327,9 +335,9 @@ disk, not RAM: unused pages are never read in.
 executable image keeps ASLR. Use plain static (`relocation-model=static`)
 only for a target where static-pie fails, and say so in the build script.
 
-Job H1s brings the recipe into the repo and tests `rdehost` under
-`qemu-arm`. Real Pi measurements wait for the user's permission to use a
-device.
+The static test suite uses `qemu-arm` and `qemu-aarch64` for the ARM
+builds. See the [software VP8 measurements](../../docs/codec-eval.md#software-vp8-in-windows-v1-2026-12-17)
+for real Raspberry Pi 5 encoding times.
 
 **Apps:** on a Pi Zero, terminals, light editors and file managers are
 realistic. Chromium no longer supports ARMv6, and VS Code doesn't run
@@ -360,17 +368,18 @@ pgtk, Wine, xterm and older games.
   client starts it again. After three failed starts, the host waits 30 s
   before the next and says so; a missing Xwayland gets only the install
   notice, for each app.
+- A short-lived X11 probe can disconnect while the window manager is
+  starting. A valid display reply followed by a clean exit is normal.
+  A failed startup or timeout still produces an error.
 - There's no GPU, so X11 OpenGL apps render in software.
-- The experimental X11 server (`server/host/x11_server.py`, `arena.py` and
-  its tests) goes with the Python host in H1b.
 
 ## Compositor
 
-One calloop event loop, single-threaded, as the Python host. Encoding runs in
-it with a per-tick budget. It moves to a worker only if measurements demand
-it. Our logic runs on that one loop. Library helper threads
-are acceptable, for example Smithay's thread that unmaps destroyed shm
-pools; the pool-churn leak test bounds them.
+One calloop event loop owns the compositor, input, delivery queues and
+delta bases. Lossless encoding runs on that loop with a per-tick budget.
+The optional VP8 worker receives its own copy of the moving pixels.
+Smithay also uses helper threads to unmap destroyed shared memory pools.
+The pool churn test checks that their count stays bounded.
 
 **Advertised globals:**
 
@@ -413,12 +422,11 @@ callbacks fire after the copy, at most 60 Hz per surface. A fully hidden
 window gets at most 1 Hz, which saves app CPU; on reveal it gets a frame
 callback at once and repaints.
 
-A storm window (one that repaints most of itself many times a second) gets its frame callbacks no faster
-than its content is encoded and sent, at most 10 Hz. Pacing the app's
-frames bounds both the app's and the host's work; pacing the network alone
-wouldn't. Given the 60 fps noise app (`server/examples/storm.c`) through the
-shim, the Python host delivered only 9 of its cells in 8 s, starved by
-copying source pixels.
+A storm window repaints most of itself many times a second. Its callbacks
+wait for delivery and are limited to 10 Hz on the lossless path. A VP8
+region supplies its own adaptive interval during playback. When Xwayland
+has a new size to commit, the host lets the frame callback through at
+the scheduled time even if pixels from the old size are still pending.
 
 **Windows.** A SCENE window is one `xdg_toplevel` with its subsurfaces
 flattened, or one `xdg_popup` stacked above its parent. Its content is the
@@ -452,16 +460,36 @@ can use the same minimization policy on reattachment.
 
 **Window management:**
 
-- New toplevels cascade inside the work area. Dialogs stay above their
-  parent.
-- Click focuses and raises.
+- New toplevels cascade inside the work area. For server-side decorations,
+  the first Wayland configure reserves space for the title and borders.
+  Both client-drawn and host-drawn windows fit the work area on first
+  display and desktop resize, subject to the application's minimum size.
+- A parented Wayland toplevel or managed X11 transient has its own
+  controls. The taskbar and switcher list the family root. Raising a
+  window raises its family, keeping descendants above their parents.
+  Minimizing the group dismisses its Wayland popups. Restoring the group
+  focuses its topmost toplevel. When a Wayland owner unmaps, its dialogs
+  inherit its parent. Destroying the role removes the window even when
+  the client keeps the underlying surface.
+- A dialog can choose its natural initial size. If an application grows
+  after mapping, keep the top-right controls reachable without repeatedly
+  asking it to shrink.
+- A click focuses and raises its target. An application that holds a
+  pointer grab receives motion and button release even over the taskbar
+  or a different window's frame.
 - An xdg popup without an input grab leaves keyboard focus on the parent.
   Context menus fit within the work area when space permits. A fullscreen
   parent can use the whole output.
 - `move` and `resize` requests start pointer grabs.
-- Maximize fills the work area; fullscreen fills the output.
+- Maximize fills the work area. Fullscreen fills the output and preserves
+  the previous maximized state and the original restore bounds.
 - Minimize removes the window from SCENE.
-- Close sends `xdg_toplevel.close`.
+- Close sends `xdg_toplevel.close` to the selected Wayland toplevel or
+  uses the X11 window manager's close request. Alt+F4 dismisses open shell
+  menus and Wayland popups first. X11 override-redirect menus and overlays
+  leave keyboard focus on the owner. For a recognized X11 menu, the host
+  sends Escape after Alt is released only if the same owner and menu are
+  still active and no other keys are held.
 
 **Input.** Key commands take an evdev code and add 8 for xkb. The seat's
 keymap comes from the client (`keymap-v1`, US by default), and wheel input
@@ -609,6 +637,56 @@ frame callbacks for busy windows. The end-to-end tests compare the
 desktop client's pixels with the Python reference client's replay.
 Continue improving [`windows-v1`](../../docs/development.md#graphics-protocol)
 on both ends.
+
+### Software VP8
+
+The desktop client offers [`vp8-v1`](WINDOW_PROTOCOL.md#vp8_data-22-and-vp8_end-23)
+by default. With no agreement, no video worker or codec context starts.
+In `delivery/video/motion.rs`, sample ready, visible, opaque cells after
+native drawing and scroll detection. Require repeated changes across
+several samples and check the actual tile cost. Select a rectangle of
+moving cells, with priority given to the focused window. Built-in drawing,
+static sidebars and isolated edits stay on the exact path. A window that
+was already a repaint storm before attachment can request samples at its
+ordinary 10 Hz ceiling for up to three seconds while exact delivery is
+still catching up. This lets motion detection start even on a narrow link.
+
+For slow motion, require two comparable intervals between 200 ms and
+four seconds in the focused window, with no recent typing. During each
+interval the window's actual tile traffic must cost at least 150 ms of
+link capacity and at least a quarter of the interval. At least half of
+the window must show repeated changes. Reject a region when two thirds
+of sampled pixels share a colour, as often happens with scrolling text.
+
+One worker accepts one owned RGB565 crop at a time. It converts the
+crop to I420 and encodes with one libvpx thread, zero lookahead and
+no invisible pictures. The event loop never waits for a frame. A pipe
+signals completion. Later source damage coalesces until the previous
+picture has been queued. If a larger moving region persists outside the
+current stream in the same window, the host ends that stream and samples
+the whole window again. A new region starts with a keyframe. Video
+fragments use the existing Flow and yield
+to ordinary updates. During typing they reserve 1 KiB for key echoes.
+When the first screen lane joins during playback, keep the region and
+its pacing. After the old reader acknowledges the end of its stream,
+send a new keyframe on the screen lane. Losing a reference forces a
+new prediction chain.
+
+Begin at the original region size. The host adjusts search effort, frame
+interval and bitrate using measured work, queueing and link capacity.
+Sustained overload can halve each dimension, twice at most. A size change
+starts a fresh generation and keyframe. Sparse activity or refresh ends
+the stream. The idle timeout is normally 400 ms. For slow animation it
+can extend to 1.5 observed frame intervals, at most six seconds. Exact
+replacement cells restore the last image. Lane loss also invalidates the
+encoder and its outstanding work.
+
+In `window_stream`, `vp8` reports negotiation. During playback
+`vp8_region` gives the window, destination rectangle, coded dimensions and
+generation. Compare successive `vp8_frames` counts to see complete frames
+admitted to the send queue. `window_tile_bytes` and `vp8_bytes` count
+tile and video data packets including RMDE framing. Other counters track
+keyframes, encode time, errors and cells still awaiting exact repair.
 
 ### Raster scrolls and palettes (H5s)
 

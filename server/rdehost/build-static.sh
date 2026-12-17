@@ -7,7 +7,7 @@ export TMPDIR="$repo/tmp"
 build="$TMPDIR/host-static"
 mkdir -p "$build"
 mode=${1:-build}
-case "$mode" in build|test|amd64) ;; *) echo 'usage: build-static.sh [build|test|amd64]' >&2; exit 2;; esac
+case "$mode" in build|test|amd64|armv6|arm64) ;; *) echo 'usage: build-static.sh [build|test|amd64|armv6|arm64]' >&2; exit 2;; esac
 fetch() {
     file="$build/$1"
     if [ ! -f "$file" ]; then
@@ -22,8 +22,6 @@ fetch meson-1.8.5.tar.gz https://github.com/mesonbuild/meson/releases/download/1
 if [ ! -d "$build/musl-1.2.6" ]; then tar -xzf "$build/musl-1.2.6.tar.gz" -C "$build"; fi
 if [ ! -d "$build/libxkbcommon-1.7.0" ]; then tar -xJf "$build/libxkbcommon-1.7.0.tar.xz" -C "$build"; fi
 if [ ! -d "$build/meson-1.8.5" ]; then tar -xzf "$build/meson-1.8.5.tar.gz" -C "$build"; fi
-rustup target add x86_64-unknown-linux-musl
-
 build_target() { # rust target, clang target, C flags, CPU family, CPU
     target=$1
     out="$build/$target"
@@ -85,7 +83,10 @@ CROSS
     printf '%s: %s bytes\n' "$target" "$(stat -c %s "$binary")"
     if [ "$mode" = test ]; then
         test_runner=
-        if [ "$4" = arm ]; then test_runner=--qemu-arm; fi
+        case "$4" in
+            arm) test_runner=--qemu-arm ;;
+            aarch64) test_runner=--qemu-aarch64 ;;
+        esac
         env "CARGO_TARGET_${linker_key}_LINKER=$out/linker" RUSTFLAGS="$flags" \
             python3 -B server/rdehost/tests/bear_tests.py $test_runner cargo \
             --locked --manifest-path server/rdehost/Cargo.toml \
@@ -97,10 +98,21 @@ CROSS
         fi
     fi
 }
-build_target x86_64-unknown-linux-musl x86_64-linux-musl '' x86_64 x86_64
-if [ "$mode" = amd64 ]; then exit 0; fi
-rustup target add arm-unknown-linux-musleabihf
-build_target arm-unknown-linux-musleabihf arm-linux-musleabihf '-march=armv6 -mfpu=vfp -mfloat-abi=hard' arm armv6
+case "$mode" in
+    build|test|amd64)
+        rustup target add x86_64-unknown-linux-musl
+        build_target x86_64-unknown-linux-musl x86_64-linux-musl '' x86_64 x86_64 ;;
+esac
+case "$mode" in
+    build|test|armv6)
+        rustup target add arm-unknown-linux-musleabihf
+        build_target arm-unknown-linux-musleabihf arm-linux-musleabihf '-march=armv6 -mfpu=vfp -mfloat-abi=hard' arm armv6 ;;
+esac
+case "$mode" in
+    build|test|arm64)
+        rustup target add aarch64-unknown-linux-musl
+        build_target aarch64-unknown-linux-musl aarch64-linux-musl '' aarch64 armv8-a ;;
+esac
 if [ "$mode" = test ]; then
     python3 -B server/rdehost/tests/bear_tests.py exec python3 -B server/rdehost/tests/qemu.py
 fi
