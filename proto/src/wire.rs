@@ -3,6 +3,8 @@ use serde_json::Value;
 
 /// Increment only when a change breaks interoperability.
 pub const PROTOCOL_VERSION: u64 = 1;
+/// The only window render mode accepted in attach HELLO and WELCOME.
+pub const RENDER_MODE: &str = "windows-v1";
 pub const MAX_PAYLOAD: usize = 131_072;
 pub const CACHE_BYTES: usize = 192 * 1024 * 1024;
 pub const PROFILE_EXTENSION: &str = "profile-v1";

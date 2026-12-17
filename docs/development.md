@@ -16,9 +16,23 @@ checks. A local `build/verification.md`, when present, applies only to
 the revision printed in that report.
 
 Keep one client and bundled Linux server generation. Check their version
-strings after packaging. Protocol 1 changes only for incompatible wire
-changes. The active desktop uses the Rust `windows-v1` renderer. The
-`windows-v2` documents describe a separate experiment.
+strings after packaging. The RDH1 protocol version stays at 1 unless
+an incompatible wire change requires a bump.
+
+### Graphics protocol
+
+RMDE maintains [`windows-v1`](../server/docs/WINDOW_PROTOCOL.md) as its
+only render mode. Keep the Rust client and host on the same mode and
+negotiate optional features through HELLO and WELCOME. Preserve native
+TEXT commands, per-window delta bases and independent LZ4 blocks.
+The [`windows-v2` design](../server/docs/WINDOW_PROTOCOL_V2.md) and its
+continuous Zstandard stream are archived experiments.
+
+Evaluate changes against the [interaction targets](guide.md#goal).
+Include first paints, unfamiliar web content and motion alongside
+repeated text. Measure input latency under load and count any final
+sharp refresh in the traffic total. The November codec lab's `v1`
+baseline predates scroll copies, palettes and pattern reuse.
 
 ## First build
 

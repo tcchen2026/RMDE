@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""windows-v2 pixels: a reference encoder and decoder for UPDATE, as
-server/docs/WINDOW_PROTOCOL_V2.md specifies it. Slow and plain: the lab
-measures with it, and the Rust implementations are checked against it.
-Windows with alpha are not in it yet.
+"""Archived windows-v2 experiment for the codec lab.
+
+This prototype implements UPDATE from server/docs/WINDOW_PROTOCOL_V2.md
+for opaque windows. The Rust host and desktop client use windows-v1.
 
 A window is an array of RGB565 pixels. An UPDATE is a list of operations
 that rebuild part of it from what the viewer already has:

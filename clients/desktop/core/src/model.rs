@@ -278,7 +278,7 @@ impl Model {
                 };
                 if generation == 0
                     || !canvas(width, height)
-                    || v["render_mode"] != "windows-v1"
+                    || v["render_mode"] != wire::RENDER_MODE
                     || v["pixel_format"] != profile.pixel_format().name()
                     || v["window_tile"] != serde_json::json!([64, 32])
                     || !(16 * 1024 * 1024..=512 * 1024 * 1024).contains(&cache)

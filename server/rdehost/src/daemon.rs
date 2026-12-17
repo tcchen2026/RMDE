@@ -372,7 +372,7 @@ impl Host {
             "app_pids":app_pids,"app_exit_codes":self.apps.exits,"input_keys":self.compositor.keys,"input_buttons":self.compositor.buttons,
             "transitions":self.generation,"synthetic_releases":self.compositor.releases,"bytes_sent":self.bytes,"tiles_sent":self.tiles,
             "max_queue":self.max_queue,"max_unapplied_bytes":self.max_flight,"active_cap":active.map(|a|a.flow.cap),
-            "render_mode":active.map(|_|"windows-v1"),"window_stream":active.and_then(|a|a.stream.as_ref().map(WindowStream::summary)),
+            "render_mode":active.map(|_|wire::RENDER_MODE),"window_stream":active.and_then(|a|a.stream.as_ref().map(WindowStream::summary)),
             "scene":{"window_count":self.compositor.windows.iter().filter(|w|w.mapped).count(),
                 "windows":self.compositor.windows.iter().rev().filter(|w|w.mapped).take(128).map(|w|json!({"id":w.key,"title":lifecycle::label(&w.title,256),"app_id":lifecycle::label(&w.app_id,128),"parent":w.parent,
                 "rect":[w.x,w.y,w.signature.width,w.signature.height],"focused":w.focused,"minimized":w.minimized,"maximized":w.maximized,"fullscreen":w.fullscreen,
@@ -1403,8 +1403,8 @@ impl Host {
             16 * 1024 * 1024,
             512 * 1024 * 1024,
         )? as usize;
-        if value["render_mode"] != "windows-v1" {
-            return Err("windows-v1 required".into());
+        if value["render_mode"] != wire::RENDER_MODE {
+            return Err(format!("{} required", wire::RENDER_MODE).into());
         }
         let entries: Vec<_> = crate::window::scene_windows(&self.compositor.windows)
             .enumerate()
@@ -1562,7 +1562,7 @@ impl Host {
             None
         };
         let mut welcome = json!({"uid":self.user.uid,"session_id":self.session_id,"generation":self.generation,"width":self.compositor.viewport.w,"height":self.compositor.viewport.h,
-            "pixel_format":profile.pixel_format().name(),"max_bps":c.flow.cap,"credit_bytes":credit,"backend":"smithay-shm","render_mode":"windows-v1","window_cache_bytes":cache,"window_tile":[64,32],"extensions":extensions});
+            "pixel_format":profile.pixel_format().name(),"max_bps":c.flow.cap,"credit_bytes":credit,"backend":"smithay-shm","render_mode":wire::RENDER_MODE,"window_cache_bytes":cache,"window_tile":[64,32],"extensions":extensions});
         if profiles {
             welcome["profile"] = json!(profile.name());
         }

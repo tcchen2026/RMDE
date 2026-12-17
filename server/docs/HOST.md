@@ -1,10 +1,8 @@
 # Rust host design (`rdehost`)
 
-Lead's design, 2026-10-26; not implemented yet. The host runs arbitrary Linux
-desktop apps in one persistent desktop per user and streams them over SSH
-with RDH1 windows-v1. It ships as one binary with no Python. The Python host
-is retired once the Rust host passes H1 (job H1b). A Python reference decoder
-stays as a test-only oracle.
+The Rust host runs Linux applications in one persistent desktop per user
+and streams their windows over SSH using [RDH1 `windows-v1`](WINDOW_PROTOCOL.md).
+It ships as a single binary. Tests use a separate Python reference decoder.
 
 Target apps: GTK 3 and 4, Qt 5 and 6 (KDE apps such as Kate, KWrite, KStars
 and Kolf), Electron and Chromium (VS Code), Firefox, LibreOffice, AbiWord,
@@ -282,10 +280,9 @@ mapped):
 **No GPU.** The app environment in the defaults layer above keeps toolkits
 off software OpenGL, which is very slow on ARMv6.
 
-**Codec.** windows-v1 uses RGB332 on low and RGB565 on other profiles,
-with per-cell LZ4 and optional palettes. windows-v2 (`WINDOW_PROTOCOL_V2.md`) is designed but not
-built; on a Pi it would run zstd at level 1 with a 1 MiB window, and its
-CPU cost there is not measured yet.
+**Codec.** [`windows-v1`](WINDOW_PROTOCOL.md) uses RGB332 on low and
+RGB565 on other profiles. Compressed tiles and patches use independent LZ4 blocks.
+The host can also send palette indices and reuse exact window pixels.
 
 **Desktop size** defaults to 1280x720 on hosts with less than 1 GB of RAM,
 and a client's `resize-v1` request is capped at 1920x1080 there. When
@@ -607,11 +604,11 @@ attachment logic in its `daemon.py`:
 - credit and APPLIED, the token buckets, visibility culling, priorities;
 - the per-tick encoding budget.
 
-There are no protocol changes in H1. Two host-only changes are allowed: the
-smaller of XOR and replace per cell, and storm frame-callback pacing. The R3
-end-to-end test, run against this host, is the conformance test: pixels must
-equal the Python reference client's replay. Codec v2 and transport v2 were
-deferred then; the codec is now job H5 (windows-v2).
+The host compares XOR and replacement costs for each cell and paces
+frame callbacks for busy windows. The end-to-end tests compare the
+desktop client's pixels with the Python reference client's replay.
+Continue improving [`windows-v1`](../../docs/development.md#graphics-protocol)
+on both ends.
 
 ### Raster scrolls and palettes (H5s)
 

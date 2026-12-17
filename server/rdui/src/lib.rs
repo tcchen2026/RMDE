@@ -459,6 +459,7 @@ pub trait App {
     }
     /// A descriptor the host watches for the app, such as a terminal's PTY;
     /// `Event::Readable` follows when it has data.
+    #[cfg(unix)]
     fn fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         None
     }

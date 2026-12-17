@@ -7,8 +7,9 @@
 A scenario (tmp/codec-lab/corpus/<name>.npz, from capture.py) is a list of
 RGB565 frames of one window. Each candidate sends the first frame whole and
 then every change, and the table gives its mean bytes per step, by the
-step's label. `v1` is today's codec; `v2` is codec2's reference encoder,
-whose every update is decoded again and compared with the frame.
+step's label. `v1` models the November baseline before scroll copies,
+palettes and pattern reuse. `v2` runs the archived Python prototype.
+Use the Rust host to measure the production windows-v1 encoder.
 """
 import argparse
 import ctypes
@@ -54,7 +55,7 @@ def raw(a):
     return np.ascontiguousarray(a, '<u2').tobytes()
 
 
-# --- today's codec -------------------------------------------------------
+# --- historical cell baseline -------------------------------------------
 
 def v1(old, new, state):
     """windows-v1: a message per cell, LZ4, the smaller of XOR and replacement."""

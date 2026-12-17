@@ -453,6 +453,7 @@ fn welcome_validation_and_media_before_welcome() {
         ("height", json!(199)),
         ("height", json!(2161)),
         ("render_mode", json!("desktop-v1")),
+        ("render_mode", json!("windows-v2")),
         ("pixel_format", json!("BGRA")),
         ("window_tile", json!([64, 64])),
         ("window_cache_bytes", json!(0)),

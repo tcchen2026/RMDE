@@ -1502,6 +1502,7 @@ fn attachment_validation_precedes_takeover_and_bridge_death_releases_input() {
     }
     assert_eq!(desktop.app_status()["input_keys"], json!([42]));
     for (field, value) in [
+        ("render_mode", json!("windows-v2")),
         ("credit_bytes", json!(true)),
         ("window_cache_bytes", json!(3)),
         ("keyboard", json!({"layout":"../bad"})),
@@ -2483,7 +2484,7 @@ fn attach_with(bridge: &mut Bridge, mut value: Value) -> Value {
     }
     assert_eq!(welcome.kind, wire::WELCOME);
     let welcome = wire::object(&welcome.payload).unwrap();
-    // Without lanes-v1, WELCOME is exactly windows-v1's.
+    assert_eq!(welcome["render_mode"], "windows-v1");
     assert_eq!(welcome.get("lane_token").is_some(), lanes);
     bridge.generation = welcome["generation"].as_u64().unwrap();
     welcome

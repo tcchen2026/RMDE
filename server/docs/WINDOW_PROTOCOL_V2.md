@@ -1,16 +1,13 @@
-# RDH1 windows-v2 (design, not implemented)
+# RDH1 windows-v2 (archived experiment)
 
-The Lead's design, 2026-11-14, from the user's request the same day: redesign
-the codec, with no need to stay compatible. It replaces windows-v1's pixel
-transport and the earlier v2 draft. The measurements behind it are in
-`docs/codec-eval.md`, "windows-v2 lab"; the reference encoder and decoder
-are `server/tools/codec_lab/codec2.py`. This file is the specification;
-`WINDOW_PROTOCOL.md` describes what runs today.
+RMDE maintains [`windows-v1`](WINDOW_PROTOCOL.md) as its only render
+mode. This November 2026 proposal describes the [Python prototype](../tools/codec_lab/codec2.py).
+See [Development](../../docs/development.md#graphics-protocol) for the
+current direction.
 
 The v1 numbers in this November comparison predate raster COPY and
 palette tiles. See [the December measurements](../../docs/codec-eval.md)
-for the current implementation. The v2 design remains a reference for
-future changes to the same host and desktop client.
+for the current implementation.
 
 ## The idea
 
