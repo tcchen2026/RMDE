@@ -262,7 +262,8 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            child.stdin.take().unwrap().write_all(send).unwrap();
+            // An unsupported machine's shell can exit before it reads this.
+            let _ = child.stdin.take().unwrap().write_all(send);
             child.wait_with_output().unwrap()
         };
         let dir = home.join(".rmde");

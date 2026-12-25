@@ -1,19 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Client-side owned window caches and incremental software composition.
+"""Client-side owned window caches and the desktop composed from them.
 
 Canonical RGB332 or RGB565[/A8] bytes are immutable with respect to composition; XOR
 never references the desktop or the expanded BGRA image. No font/GDI engine.
 """
-import ctypes as C
 import struct
-from pathlib import Path
-from . import scene_wire as S
-
-class Rect(C.Structure):_fields_=[(n,C.c_int32) for n in ('x','y','w','h')]
-class Layer(C.Structure):
-    _fields_=[('pixels',C.POINTER(C.c_uint8))]+[(n,C.c_int32) for n in ('x','y','width','height','stride')]+[('format',C.c_uint32),('opaque',Rect*8),('nopaque',C.c_uint32)]
-class Counters(C.Structure):
-    _fields_=[(n,C.c_uint64) for n in ('pixels_written','source_bytes','destination_read_bytes','opaque_pixels','blended_pixels','transparent_pixels','layers_skipped')]
+from . import look, scene_wire as S
 
 def palette_pixels(data, pixels, step, compressed, codec):
     if not data or not 1 <= data[0] <= 16 or len(data) < 1+data[0]*step:
@@ -170,162 +162,112 @@ def patch_cells(encoded, width, height, step, codec, source=None):
         indices = b''.join(pixels[j*width+x:j*width+x+w] for j in range(y, y+h))
         yield x, y, w, h, b''.join(colors[c] for c in indices)
 
-def frosted_surface(pixels, window, area, background, pixel_format):
-    """Independent glass-v2 replay using prefix sums on the visible material."""
-    import numpy as np
-    x, y, width, height = area
-    left, top = x - window['x'], y - window['y']
-    samples = background[y:y+height, x:x+width, :3].astype(np.int32)
-    for axis in (1, 0, 1, 0):
-        length = samples.shape[axis]
-        low = np.maximum(np.arange(length)-6, 0)
-        high = np.minimum(np.arange(length)+7, length)
-        size = (high-low).reshape((-1,1,1) if axis == 0 else (1,-1,1))
-        sums = np.insert(samples.cumsum(axis=axis), 0, 0, axis=axis)
-        samples = (sums.take(high, axis=axis)-sums.take(low, axis=axis)+size//2)//size
-    rows = np.arange(top-1, top-1+height).reshape(-1,1,1)
-    cols = np.arange(left-1, left-1+width).reshape(1,-1,1)
-    luma = (samples @ np.array([[1],[2],[1]]))//4
-    tint = 100 - 2*rows//3 + np.maximum(112-luma, 0)*3//8
-    base = (samples*(256-tint) + np.array([255,244,221])*tint + 128)//256
-    rim = np.choose(np.minimum(rows, 3), [136,24,10,0])
-    u = 256*cols//(window['w']-2)
-    distance = u - 72 + 2*rows
-    falloff = np.maximum(0, 128**2 - distance**2)//64
-    light = rim + np.maximum(u-160,0)*(rows+4)//88 + (82-2*rows)*falloff**2//65536
-    result = (base*(256-light) + 255*light + 128)//256
-    title = np.frombuffer(pixels, dtype=np.uint8).reshape(-1,window['w'],4)[top:top+height,left:left+width,:3]
-    marker = [255,219,181] if pixel_format == 'RGB565' else [255,218,182]
-    body = rows >= S.TITLE_HEIGHT
-    dark = window['glass'] == S.DARK
-    if dark:
-        ink = [82,0,33] if pixel_format == 'RGB565' else [85,0,36]
-        marker = np.where(body, ink, marker)
-    weight, tint = (44, [13,8,6]) if dark else (94, [255,249,240])
-    result = np.where(body, (samples*weight+np.array(tint)*(256-weight)+128)//256, result)
-    mask = (title == marker).all(axis=2)
-    title[mask] = result[mask]
-
 class WindowCanvas:
-    def __init__(self,width,height,codec,cache_limit=S.DEFAULT_CACHE,pixel_format="RGB332"):
-        self.pixel_format=pixel_format;self.color_bytes=S.color_bytes(pixel_format)
-        self.width=width;self.height=height;self.codec=codec;self.limit=cache_limit
-        self.windows={};self.order=[];self.revision=0;self.dirty=set()
-        self.desktop=bytearray(bytes((92,58,30,255))*width*height)
-        lib=Path(__file__).resolve().parents[2]/'build/liblms-compose.so'
-        self.lib=C.CDLL(str(lib));self.lib.lms_compose.argtypes=[C.POINTER(C.c_uint8),C.c_int32,C.c_int32,C.c_int32,Rect,C.POINTER(Layer),C.c_size_t,C.c_uint32,C.c_int,C.POINTER(Counters)];self.lib.lms_compose.restype=C.c_int
-        self.stats=dict(composed_tiles=0,scene_messages=0,window_tiles=0,cache_bytes=0,source_bytes=0,destination_read_bytes=0)
-    def damage(self,r):
-        r=S.rect_intersection(r,(0,0,self.width,self.height))
-        if r:
-            x,y,w,h=r;cols=(self.width+63)//64
-            for ty in range(y//64,(y+h-1)//64+1):
-                for tx in range(x//64,(x+w-1)//64+1):self.dirty.add(ty*cols+tx)
-    @staticmethod
-    def bounds(v):
-        """The window and its shadow (shadow-v1), which reaches SHADOW_REACH past the outline."""
-        if not v['shadow']:return (v['x'],v['y'],v['w'],v['h'])
-        l,t,r,b=v['shadow'];x=min(v['x'],l);y=min(v['y'],t)
-        return (x,y,max(v['x']+v['w'],r+S.SHADOW_REACH)-x,max(v['y']+v['h'],b+S.SHADOW_REACH)-y)
-    def apply_scene(self,raw):
-        revision,entries=S.decode_scene(raw,self.limit,self.pixel_format)
-        if revision!=self.revision+1:raise ValueError('scene revision')
-        # Validate every entry BEFORE mutating live state or allocating caches.
-        for ident,epoch,x,y,w,h,flags in entries:
-            old=self.windows.get(ident)
-            if old and (epoch<old['epoch'] or (epoch==old['epoch'] and (w,h,flags&S.ALPHA)!=(old['w'],old['h'],old['alpha']))):raise ValueError('window epoch')
-        # A window's shadow outlines it and its frame entries, under them all.
-        shadows=[None]*len(entries);first=0;box=None
-        for i,(ident,epoch,x,y,w,h,flags) in enumerate(entries):
-            box=(x,y,x+w,y+h) if box is None else (min(box[0],x),min(box[1],y),max(box[2],x+w),max(box[3],y+h))
-            if not flags&S.FRAME:shadows[first]=box if flags&S.SHADOW else None;first=i+1;box=None
-        old_order=self.order;new={};order=[]
-        for (ident,epoch,x,y,w,h,flags),shadow in zip(entries,shadows):
-            v=self.windows.get(ident);fresh=v is None or v['epoch']!=epoch;alpha=flags&S.ALPHA
-            if fresh:
-                if v:self.damage(self.bounds(v))
-                v=dict(id=ident,epoch=epoch,w=w,h=h,alpha=alpha,shadow=None,
-                    raw=bytearray(w*h*(self.color_bytes+alpha)),bgra=bytearray(bytes((224,224,224,255))*w*h),seen=set(),x=x,y=y)
-            if flags&S.GLASS != v.get('glass', 0):self.damage(self.bounds(v))
-            v['glass']=flags&S.GLASS
-            before=self.bounds(v);v['x']=x;v['y']=y;v['shadow']=shadow
-            if fresh or self.bounds(v)!=before:self.damage(before);self.damage(self.bounds(v))
-            new[ident]=v;order.append(ident)
-        for ident,v in self.windows.items():
-            if ident not in new:self.damage(self.bounds(v))
-        if order!=old_order:
-            # Only on a stack change. Content updates don't traverse this path.
-            for v in self.windows.values():self.damage(self.bounds(v))
-            for v in new.values():self.damage(self.bounds(v))
-        self.windows=new;self.order=order;self.revision=revision;self.stats['scene_messages']+=1
-        self.stats['cache_bytes']=sum(len(v['raw'])+len(v['bgra']) for v in new.values())
-    def apply_tile(self,raw):
-        if len(raw)<S.TILE_HEAD.size:raise ValueError('short window tile')
-        ident,epoch,x,y,w,h,fmt=S.TILE_HEAD.unpack_from(raw)
-        v=self.windows.get(ident)
-        if not v or epoch!=v['epoch']:raise ValueError('unknown window/epoch')
+    def __init__(self, width, height, codec, cache_limit=S.DEFAULT_CACHE, pixel_format='RGB332'):
+        S.color_bytes(pixel_format)
+        self.pixel_format, self.codec, self.limit = pixel_format, codec, cache_limit
+        self.windows, self.order, self.revision = {}, [], 0
+        self.resize(width, height)
+
+    def resize(self, width, height):
+        """A new desktop over the same window caches (resize-v1)."""
+        self.width, self.height, self.dirty = width, height, True
+
+    def apply_scene(self, raw):
+        revision, entries = S.decode_scene(raw, self.limit, self.pixel_format)
+        if revision != self.revision+1:
+            raise ValueError('scene revision')
+        shape = lambda w, h, flags: (w, h, flags & (S.ALPHA | S.DEEP))
+        # Validate every entry before changing anything.
+        for ident, epoch, x, y, w, h, flags in entries:
+            old = self.windows.get(ident)
+            if old and (epoch < old['epoch'] or epoch == old['epoch'] and shape(w, h, flags) != old['shape']):
+                raise ValueError('window epoch')
+        windows = {}
+        for ident, epoch, x, y, w, h, flags in entries:
+            window = self.windows.get(ident)
+            if window is None or window['epoch'] != epoch:
+                alpha = flags & S.ALPHA
+                form = 'RGB565' if flags & S.DEEP else self.pixel_format
+                step = S.color_bytes(form)+alpha
+                # An opaque window waits in grey, a translucent one unseen.
+                waiting = bytes(4) if alpha else bytes((224, 224, 224, 255))
+                window = dict(id=ident, epoch=epoch, w=w, h=h, alpha=alpha, shape=shape(w, h, flags),
+                              format=form, step=step, raw=bytearray(w*h*step), bgra=bytearray(waiting*(w*h)), seen=set())
+            glass = {S.LIGHT: 'light', S.DARK: 'dark'}.get(flags & S.GLASS)
+            window.update(x=x, y=y, flags=flags, glass=glass)
+            windows[ident] = window
+        self.windows, self.order = windows, [entry[0] for entry in entries]
+        self.revision, self.dirty = revision, True
+
+    def layers(self):
+        """The windows from the bottom up with (outline, active, lowest) of the floating ones: a window's outline
+        takes in the frame entries just below it, and its lowest entry casts the shadow."""
+        out, below = [], []
+        for ident in self.order:
+            window = self.windows[ident]
+            below.append(window)
+            if window['flags'] & S.FRAME:
+                continue
+            chrome = None
+            if window['flags'] & S.FLOATING:
+                outline = (min(w['x'] for w in below), min(w['y'] for w in below),
+                           max(w['x']+w['w'] for w in below), max(w['y']+w['h'] for w in below))
+                chrome = outline, bool(window['flags'] & S.ACTIVE)
+            out += [(w, chrome and (*chrome, i == 0)) for i, w in enumerate(below)]
+            below = []
+        return out
+
+    def expand(self, window, x, y, w, h):
+        """The BGRA of a rectangle, again from the canonical bytes."""
+        step, stride = window['step'], window['w']*window['step']
+        data = b''.join(window['raw'][(y+j)*stride+x*step:(y+j)*stride+(x+w)*step] for j in range(h))
+        self.codec.window_expand(data, w, h, window['alpha'], window['bgra'], window['w'], window['h'], x, y, window['format'])
+        self.dirty = True
+
+    def apply_tile(self, raw):
+        if len(raw) < S.TILE_HEAD.size:
+            raise ValueError('short window tile')
+        ident, epoch, x, y, w, h, fmt = S.TILE_HEAD.unpack_from(raw)
+        v = self.windows.get(ident)
+        if not v or epoch != v['epoch']:
+            raise ValueError('unknown window/epoch')
+        step = v['step']
         if fmt in (8, 9):
             if (x%64 or y%32 or x+w > v['w'] or y+h > v['h']
                     or w%64 and x+w != v['w'] or h%32 and y+h != v['h']):
                 raise ValueError('invalid patch bounds')
             source = v if fmt == 9 else None
-            for dx, dy, cw, ch, pixels in patch_cells(raw[S.TILE_HEAD.size:], w, h, self.color_bytes+v['alpha'], self.codec, source):
+            for dx, dy, cw, ch, pixels in patch_cells(raw[S.TILE_HEAD.size:], w, h, step, self.codec, source):
                 self.apply_tile(S.TILE_HEAD.pack(ident, epoch, x+dx, y+dy, cw, ch, 0) + pixels)
             return
-        if fmt>7 or x%S.TW or y%S.TH or not 0<=x<v['w'] or not 0<=y<v['h'] or w!=min(S.TW,v['w']-x) or h!=min(S.TH,v['h']-y):raise ValueError('window tile bounds')
-        stride=v['w']*(self.color_bytes+v['alpha']);n=w*h*(self.color_bytes+v['alpha']);rowbytes=w*(self.color_bytes+v['alpha']);tile=(x,y)
-        if fmt&2 and tile not in v['seen']:raise ValueError('missing window delta base')
-        data=raw[S.TILE_HEAD.size:]
-        if fmt&4:data=palette_pixels(data,w*h,self.color_bytes+v['alpha'],fmt&1,self.codec)
-        elif fmt&1:data=self.codec.decompress(data,n)
-        if len(data)!=n:raise ValueError('window tile length')
+        if (fmt > 7 or x%S.TW or y%S.TH or not 0 <= x < v['w'] or not 0 <= y < v['h']
+                or w != min(S.TW, v['w']-x) or h != min(S.TH, v['h']-y)):
+            raise ValueError('window tile bounds')
+        size, row, stride = w*h*step, w*step, v['w']*step
+        if fmt&2 and (x, y) not in v['seen']:
+            raise ValueError('missing window delta base')
+        data = raw[S.TILE_HEAD.size:]
+        if fmt&4:
+            data = palette_pixels(data, w*h, step, fmt&1, self.codec)
+        elif fmt&1:
+            data = self.codec.decompress(data, size)
+        if len(data) != size:
+            raise ValueError('window tile length')
+        starts = [(y+j)*stride+x*step for j in range(h)]
         if fmt&2:
-            base=b''.join(v['raw'][(y+j)*stride+x*(self.color_bytes+v['alpha']):(y+j)*stride+x*(self.color_bytes+v['alpha'])+rowbytes] for j in range(h))
-            data=self.codec.xor(data,base)
-        for j in range(h):
-            off=(y+j)*stride+x*(self.color_bytes+v['alpha']);v['raw'][off:off+rowbytes]=data[j*rowbytes:(j+1)*rowbytes]
-        self.codec.window_expand(data,w,h,v['alpha'],v['bgra'],v['w'],v['h'],x,y,self.pixel_format)
-        v['seen'].add(tile);self.damage((v['x']+x,v['y']+y,w,h));self.stats['window_tiles']+=1
-    def bands(self,v):
-        """shadow-v1: the window's shadow as premultiplied black layers right of and below its outline, on the canvas."""
-        key=(v['shadow'],self.width,self.height)
-        if v.get('bands',(None,))[0]!=key:
-            l,t,r,b=o=v['shadow'];n=S.SHADOW_REACH;bands=[]
-            for band in ((r,t,n,b-t+n),(l,b,r-l,n)):
-                if c:=S.rect_intersection(band,(0,0,self.width,self.height)):
-                    x,y,w,h=c;bands.append((x,y,w,h,bytearray(b''.join(bytes((0,0,0,S.shadow(o,i,j))) for j in range(y,y+h) for i in range(x,x+w)))))
-            v['bands']=(key,bands)
-        return v['bands'][1]
+            data = self.codec.xor(data, b''.join(v['raw'][at:at+row] for at in starts))
+        for j, at in enumerate(starts):
+            v['raw'][at:at+row] = data[j*row:(j+1)*row]
+        self.expand(v, x, y, w, h)
+        v['seen'].add((x, y))
+
     def compose(self):
-        if not self.dirty:return 0
-        refs=[];layers=[];captions={}
-        for ident in self.order:
-            v=self.windows[ident]
-            if v['shadow']:layers+=[(x,y,w,h,pixels,0) for x,y,w,h,pixels in self.bands(v)]
-            if v['glass']:captions[len(layers)]=v
-            layers.append((v['x'],v['y'],v['w'],v['h'],v['bgra'],0 if v['alpha'] else 1))
-        arr=(Layer*len(layers))()
-        for i,(x,y,w,h,pixels,fmt) in enumerate(layers):
-            if i in captions:
-                material=captions[i]['glass']
-                extent={S.TITLE:S.TITLE_HEIGHT,S.TOOLBAR:S.TITLE_HEIGHT+S.TOOLBAR_HEIGHT,S.DARK:h-2}[material]
-                area=S.rect_intersection((x+1,y+1,w-2,min(h-2,extent)),(0,0,self.width,self.height))
-                if area:
-                    import numpy as np
-                    backdrop=np.empty((self.height,self.width,4),dtype=np.uint8)
-                    ptr=backdrop.ctypes.data_as(C.POINTER(C.c_uint8))
-                    rc=self.lib.lms_compose(ptr,self.width,self.height,self.width*4,Rect(*area),arr,i,S.BACKGROUND,0,C.byref(Counters()))
-                    if rc:raise ValueError('caption composition bounds')
-                    pixels=bytearray(pixels)
-                    frosted_surface(pixels,captions[i],area,backdrop,self.pixel_format)
-                    self.damage(area)
-            ref=(C.c_uint8*len(pixels)).from_buffer(pixels);refs.append(ref)
-            arr[i].pixels=C.cast(ref,C.POINTER(C.c_uint8));arr[i].x=x;arr[i].y=y;arr[i].width=w;arr[i].height=h;arr[i].stride=w*4;arr[i].format=fmt;arr[i].nopaque=0
-        dst=(C.c_uint8*len(self.desktop)).from_buffer(self.desktop);cols=(self.width+63)//64;st=Counters()
-        for t in sorted(self.dirty):
-            rc=self.lib.lms_compose(dst,self.width,self.height,self.width*4,Rect(t%cols*64,t//cols*64,64,64),arr,len(arr),S.BACKGROUND,0,C.byref(st))
-            if rc:raise ValueError('client composition bounds')
-        n=len(self.dirty);self.dirty.clear();self.stats['composed_tiles']+=n;self.stats['source_bytes']+=st.source_bytes;self.stats['destination_read_bytes']+=st.destination_read_bytes;return n
+        """Leaves the desktop's BGRA bytes in `desktop`."""
+        if self.dirty:
+            self.desktop, self.dirty = look.compose(self.width, self.height, self.layers()), False
+
     def image(self):
         from PIL import Image
-        self.compose();return Image.frombytes('RGB',(self.width,self.height),bytes(self.desktop),'raw','BGRX')
+        self.compose()
+        return Image.frombytes('RGB', (self.width, self.height), bytes(self.desktop), 'raw', 'BGRX')

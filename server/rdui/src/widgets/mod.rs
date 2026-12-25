@@ -1,58 +1,89 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Widgets. Each one owns its rectangle, repaints itself only when its
 //! state changed (`dirty`), and turns events into a small action enum for
-//! the app. Hover shows only where Windows makes it matter, on the caption
-//! buttons: anything more would cost bytes for nothing remote.
+//! the app. Buttons light up under the pointer, for some 30 bytes each time;
+//! rows don't, since a pointer crosses many of them on its way.
 mod chooser;
 mod dialog;
 mod editor;
 mod field;
-pub mod icon;
 mod list;
 mod menu;
+mod scrollbar;
+mod toolbar;
 
-pub use chooser::{resolve, ChooserAction, FileChooser};
+pub use chooser::{file_kind, places, resolve, ChooserAction, FileChooser};
 pub use dialog::{wrap, Dialog, DialogAction};
-pub use editor::{Editor, EditorAction};
+pub use editor::{Editor, EditorAction, Find};
 pub use field::{Field, FieldAction};
-pub use icon::Icon;
-pub use list::{Column, List, ListAction};
-pub use menu::{Menu, MenuAction};
+pub use list::{Column, List, ListAction, Row, LARGE};
+pub use menu::{Menu, MenuAction, MenuItem};
+pub use scrollbar::{Scrollbar, SCROLLBAR};
+pub use toolbar::Toolbar;
 
-use crate::{cell, fit, theme, width, Button as MouseButton, Canvas, Color, Event, Rect};
+use crate::{cell, fit, theme, width, Button as MouseButton, Canvas, Color, Event, Icon, Rect};
 
-/// Padding around text, in pixels.
-pub const PAD: i32 = 4;
+/// The space between neighbours, in pixels.
+pub const GAP: i32 = 8;
+/// A row of a list or a menu.
+pub const ROW: i32 = 28;
+/// A button's or a field's height, and a row of them with its margins.
+pub const CONTROL: i32 = 28;
+pub const TOOLS: i32 = 38;
+pub const STATUS: i32 = 26;
+/// The corner radius of controls and lit rows, of cards, and of dialogs.
+pub const CURVE: i32 = 5;
+pub const CARD: i32 = 8;
+pub const PANEL: i32 = 10;
 
-/// The height of a bar, a row or a button: one cell of text with room
-/// around it (27 px with RMDE Mono's 17 px cell).
-pub fn bar_height() -> i32 {
-    cell().1 + 10
-}
-
-/// The title bar's height: 30 px, as Windows 10's.
+/// The title bar's height.
 pub fn title_height() -> i32 {
-    rdproto::scene::TITLE_HEIGHT
+    32
 }
 
-/// A thin border drawn with four fills.
-pub fn frame(c: &mut Canvas, r: Rect, thickness: i32, color: Color) {
-    let t = thickness;
-    c.fill(Rect::new(r.x, r.y, r.w, t), color);
-    c.fill(Rect::new(r.x, r.y + r.h - t, r.w, t), color);
-    c.fill(Rect::new(r.x, r.y + t, t, r.h - 2 * t), color);
-    c.fill(Rect::new(r.x + r.w - t, r.y + t, t, r.h - 2 * t), color);
+/// The colours of a frame or a menu: on a light ground or on the shell's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub ground: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub faint: Color,
+    pub line: Color,
+    /// Laid over what the pointer is on, and over what it presses.
+    pub hover: (Color, u8),
+    pub press: (Color, u8),
+    /// A text field's inside, its edge and its selected text.
+    pub field: Color,
+    pub edge: Color,
+    pub select: Color,
 }
 
-/// A dialog's frame, as a window's: a white body in the accent's
-/// one-pixel border, with the heading at the top left.
-pub fn window(c: &mut Canvas, r: Rect, heading: &str) {
-    let (cw, ch) = cell();
-    c.fill(r, theme::BACKGROUND);
-    frame(c, r, BORDER, theme::ACCENT);
-    let strip = Rect::new(r.x + 3 * PAD, r.y + BORDER, r.w - 6 * PAD, title_height());
-    c.text(strip.x, strip.y + (strip.h - ch) / 2, theme::TEXT, fit(heading, strip.w / cw).0);
-}
+pub const LIGHT: Look = Look {
+    ground: theme::CHROME,
+    text: theme::TEXT,
+    muted: theme::MUTED,
+    faint: theme::FAINT,
+    line: theme::LINE,
+    hover: (theme::TEXT, 20),
+    press: (theme::TEXT, 40),
+    field: theme::BACKGROUND,
+    edge: theme::STRONG,
+    select: theme::SELECTION,
+};
+/// Menus and content, on white.
+pub const PAPER: Look = Look { ground: theme::BACKGROUND, ..LIGHT };
+pub const DARK: Look = Look {
+    ground: theme::SHELL,
+    text: theme::LIGHT,
+    muted: theme::SHELL_MUTED,
+    faint: theme::SHELL_LIT,
+    line: theme::SHELL_LIT,
+    hover: (theme::LIGHT, 30),
+    press: (theme::LIGHT, 52),
+    field: theme::SHELL_FIELD,
+    edge: theme::SHELL_LIT,
+    select: theme::SHELL_SELECTION,
+};
 
 /// Text centred in `r`, cut to fit.
 pub fn centred(c: &mut Canvas, r: Rect, color: Color, text: &str) {
@@ -61,29 +92,17 @@ pub fn centred(c: &mut Canvas, r: Rect, color: Color, text: &str) {
     c.text(r.x + (r.w - cells * cw) / 2, r.y + (r.h - ch) / 2, color, shown);
 }
 
-/// The window frame's visible border. Resizing takes a wider band, mostly
-/// outside it, as on Windows.
-pub const BORDER: i32 = 1;
-
-/// A caption button's width, as Windows 10's.
-pub const CAPTION: i32 = 46;
-
-/// A rectangular frame with a frosted title bar. The viewer draws the
-/// backdrop under the caption, keeping the foreground sharp. It has
-/// the app's icon and title at the left, wide flat caption buttons with
-/// thin glyphs at the right, and a one-pixel border in the accent while
-/// the window is active, grey otherwise. The close button turns red under
-/// the pointer, the others grey.
-pub struct TitleBar {
-    pub rect: Rect,
-    size: (i32, i32),
-    title: String,
-    icon: Option<Icon>,
-    active: bool,
-    /// The caption button under the pointer.
-    hover: Option<usize>,
-    dirty: bool,
+/// `text`, cut with "…" when it takes more than `cells`.
+pub fn cut(text: &str, cells: i32) -> String {
+    if width(text) <= cells {
+        text.into()
+    } else {
+        format!("{}…", fit(text, cells - 1).0)
+    }
 }
+
+/// A caption button's width.
+pub const CAPTION: i32 = 44;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TitleAction {
@@ -95,9 +114,23 @@ pub enum TitleAction {
 
 const TITLE_BUTTONS: [TitleAction; 3] = [TitleAction::Minimize, TitleAction::Maximize, TitleAction::Close];
 
+/// The title bar: the app's icon and title at the left, and the caption
+/// buttons at the right. The window's border and shadow are the viewer's.
+pub struct TitleBar {
+    pub rect: Rect,
+    title: String,
+    icon: Option<Icon>,
+    look: Look,
+    active: bool,
+    maximized: bool,
+    /// The caption button under the pointer.
+    hover: Option<usize>,
+    dirty: bool,
+}
+
 impl TitleBar {
     pub fn new(title: &str) -> Self {
-        Self { rect: Rect::default(), size: (0, 0), title: title.into(), icon: None, active: true, hover: None, dirty: true }
+        Self { rect: Rect::default(), title: title.into(), icon: None, look: LIGHT, active: true, maximized: false, hover: None, dirty: true }
     }
 
     /// The app's icon, before the title.
@@ -106,22 +139,25 @@ impl TitleBar {
         self
     }
 
-    /// The window gained or lost the keyboard focus.
-    pub fn set_active(&mut self, active: bool) {
-        if self.active != active {
-            self.active = active;
-            self.dirty = true;
-        }
+    pub fn with_look(mut self, look: Look) -> Self {
+        self.look = look;
+        self
     }
 
-    /// Places the frame for a window of this size; returns the room for
-    /// the app inside it, under the title.
-    pub fn layout(&mut self, width: i32, height: i32) -> Rect {
-        self.size = (width, height);
-        self.rect = Rect::new(BORDER, BORDER, width - 2 * BORDER, title_height());
-        self.dirty = true;
-        let top = BORDER + title_height();
-        Rect::new(BORDER, top, width - 2 * BORDER, height - top - BORDER)
+    pub fn set_icon(&mut self, icon: Option<Icon>) {
+        self.dirty |= self.icon != icon;
+        self.icon = icon;
+    }
+
+    /// The window gained or lost the keyboard focus.
+    pub fn set_active(&mut self, active: bool) {
+        self.dirty |= self.active != active;
+        self.active = active;
+    }
+
+    pub fn set_maximized(&mut self, maximized: bool) {
+        self.dirty |= self.maximized != maximized;
+        self.maximized = maximized;
     }
 
     pub fn set_title(&mut self, title: &str) {
@@ -131,103 +167,103 @@ impl TitleBar {
         }
     }
 
-    /// Minimize, maximize and close, side by side at the right.
-    fn button(&self, i: usize) -> Rect {
-        let right = self.rect.x + self.rect.w;
-        Rect::new(right - (3 - i as i32) * CAPTION, self.rect.y, CAPTION, self.rect.h)
+    /// Places the bar for a window of this size; returns the room for the
+    /// app under it.
+    pub fn layout(&mut self, width: i32, height: i32) -> Rect {
+        self.rect = Rect::new(0, 0, width, title_height());
+        self.dirty = true;
+        Rect::new(0, self.rect.h, width, (height - self.rect.h).max(0))
     }
 
-    pub fn paint(&mut self, c: &mut Canvas) {
-        if !std::mem::take(&mut self.dirty) && c.title_bar {
-            return;
+    /// Between the icon and the caption buttons: the title, or an app's tabs.
+    pub fn room(&self) -> Rect {
+        let left = if self.icon.is_some() { 12 + 16 + GAP } else { 12 };
+        Rect::new(left, 0, (self.button(0).x - GAP - left).max(0), self.rect.h)
+    }
+
+    /// Minimize, maximize and close, side by side at the right.
+    fn button(&self, i: usize) -> Rect {
+        Rect::new(self.rect.w - (3 - i as i32) * CAPTION, 0, CAPTION, self.rect.h)
+    }
+
+    /// True when it painted, so what shares its row must too.
+    pub fn paint(&mut self, c: &mut Canvas) -> bool {
+        if !std::mem::take(&mut self.dirty) {
+            return false;
         }
-        let (w, h) = self.size;
-        let (cw, ch) = cell();
-        frame(c, Rect::new(0, 0, w, h), BORDER, if self.active { theme::ACCENT } else { theme::STRONG });
         let r = self.rect;
-        c.title_bar = true;
-        c.fill(r, if c.glass { rdproto::scene::TITLE_FILL } else { theme::BACKGROUND });
-        let mut x = r.x + 2 * PAD;
+        let (cw, ch) = cell();
+        c.surface(r, self.look.ground);
         if let Some(icon) = self.icon {
-            icon.paint(c, x, r.y + (r.h - 16) / 2, 16);
-            x += 16 + 2 * PAD;
+            c.icon(12, (r.h - 16) / 2, 16, icon, self.look.text);
         }
-        let ink = if self.active { theme::TEXT } else if c.glass { theme::SHELL_LIT } else { theme::MUTED };
-        let room = (self.button(0).x - x - PAD) / cw;
-        c.text(x, r.y + (r.h - ch) / 2, ink, fit(&self.title, room.max(0)).0);
+        let ink = if self.active { self.look.text } else { self.look.muted };
+        let room = self.room();
+        c.text(room.x, (r.h - ch) / 2, ink, &cut(&self.title, (room.w / cw).max(0)));
         for (i, action) in TITLE_BUTTONS.iter().enumerate() {
             let b = self.button(i);
             let hover = self.hover == Some(i);
             let close = *action == TitleAction::Close;
-            if hover {
-                c.fill(b, if close { theme::DANGER } else { theme::LINE });
+            if hover && close {
+                c.fill(b, theme::DANGER);
+            } else if hover {
+                c.tint(b, 0, self.look.hover.0, self.look.hover.1);
             }
-            let ink = if hover && close { theme::LIGHT } else if self.active { theme::TEXT }
-                else if c.glass { theme::SHELL_LIT } else { theme::STRONG };
-            // Thin glyphs, 10 px: a bar, a box, a cross.
-            let (gx, gy) = (b.x + (b.w - 10) / 2, b.y + (b.h - 10) / 2);
-            match action {
-                TitleAction::Minimize => c.fill(Rect::new(gx, gy + 5, 10, 1), ink),
-                TitleAction::Maximize => frame(c, Rect::new(gx, gy, 10, 10), 1, ink),
-                _ => {
-                    for d in 0..10 {
-                        c.fill(Rect::new(gx + d, gy + d, 1, 1), ink);
-                        c.fill(Rect::new(gx + 9 - d, gy + d, 1, 1), ink);
-                    }
-                }
-            }
+            let icon = match action {
+                TitleAction::Minimize => Icon::Minimize,
+                TitleAction::Maximize if self.maximized => Icon::Restore,
+                TitleAction::Maximize => Icon::Maximize,
+                _ => Icon::Close,
+            };
+            c.icon(b.x + (b.w - 16) / 2, b.y + (b.h - 16) / 2, 16, icon, if hover && close { theme::LIGHT } else { ink });
         }
-    }
-
-    /// The compositor handles resize edges first. On a maximized window
-    /// the painted border belongs to the caption, even at the screen corner.
-    fn caption(&self) -> Rect {
-        Rect::new(0, 0, self.size.0, self.rect.y + self.rect.h)
-    }
-
-    fn button_at(&self, x: i32, y: i32) -> Option<usize> {
-        if !self.caption().contains(x, y) { return None; }
-        let x = x.min(self.rect.x + self.rect.w - 1);
-        (0..TITLE_BUTTONS.len()).find(|&i| self.button(i).contains(x, self.rect.y))
+        true
     }
 
     pub fn event(&mut self, e: &Event) -> Option<TitleAction> {
-        match *e {
-            Event::Move { x, y } => {
-                let hover = self.button_at(x, y);
-                if hover != self.hover {
-                    self.hover = hover;
-                    self.dirty = true;
-                }
-                None
+        let over = |x, y| (0..TITLE_BUTTONS.len()).find(|&i| self.button(i).contains(x, y));
+        let hover = match *e {
+            Event::Move { x, y } => over(x, y),
+            Event::Leave => None,
+            Event::Focus(active) => {
+                self.set_active(active);
+                return None;
             }
-            Event::Down { x, y, button: MouseButton::Left, clicks } if self.caption().contains(x, y) => {
-                Some(match self.button_at(x, y) {
+            Event::Maximized(on) => {
+                self.set_maximized(on);
+                return None;
+            }
+            Event::Down { x, y, button: MouseButton::Left, clicks, .. } if self.rect.contains(x, y) => {
+                return Some(match over(x, y) {
                     Some(i) => TITLE_BUTTONS[i],
                     None if clicks == 2 => TitleAction::Maximize,
                     None => TitleAction::Move,
-                })
+                });
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        self.dirty |= hover != self.hover;
+        self.hover = hover;
+        None
     }
 }
 
-/// A flat push button: a pale face in a grey line; the default one has an
-/// accent line, the focused one a thicker one, and a pressed one fills
-/// with the selection colour.
+/// A push button. The default one is filled with the accent.
 pub struct Button {
     pub rect: Rect,
     pub label: String,
     pub default: bool,
+    /// For what can't be undone: filled with red.
+    pub danger: bool,
     pub focused: bool,
+    hover: bool,
     pressed: bool,
     dirty: bool,
 }
 
 impl Button {
     pub fn new(label: &str, default: bool) -> Self {
-        Self { rect: Rect::default(), label: label.into(), default, focused: false, pressed: false, dirty: true }
+        Self { rect: Rect::default(), label: label.into(), default, danger: false, focused: false, hover: false, pressed: false, dirty: true }
     }
 
     /// The width that fits the label, with two cells of margin each side.
@@ -241,10 +277,8 @@ impl Button {
     }
 
     pub fn set_focused(&mut self, focused: bool) {
-        if self.focused != focused {
-            self.focused = focused;
-            self.dirty = true;
-        }
+        self.dirty |= self.focused != focused;
+        self.focused = focused;
     }
 
     pub fn invalidate(&mut self) {
@@ -256,15 +290,39 @@ impl Button {
             return;
         }
         let r = self.rect;
-        c.fill(r, if self.pressed { theme::SELECTION } else { theme::PANEL });
-        let line = if self.default || self.focused || self.pressed { theme::ACCENT } else { theme::STRONG };
-        frame(c, r, if self.focused { 2 } else { 1 }, line);
-        centred(c, r, theme::TEXT, &self.label);
+        let filled = self.danger || self.default;
+        let face = match (self.danger, self.default) {
+            (true, _) => theme::DANGER,
+            (_, true) => theme::ACCENT,
+            _ => theme::PANEL,
+        };
+        c.fill(r, theme::BACKGROUND);
+        match (filled, self.focused) {
+            (true, true) => c.bordered(r, CURVE, 2, theme::TEXT, face),
+            (true, false) => c.round(r, CURVE, face),
+            (false, true) => c.bordered(r, CURVE, 2, theme::ACCENT, face),
+            (false, false) => c.bordered(r, CURVE, 1, theme::STRONG, face),
+        }
+        if self.pressed || self.hover {
+            let (color, alpha) = if self.pressed { LIGHT.press } else { LIGHT.hover };
+            c.tint(r, CURVE, color, alpha);
+        }
+        centred(c, r, if filled { theme::LIGHT } else { theme::TEXT }, &self.label);
     }
 
     /// True when clicked, or activated from the keyboard while focused.
     pub fn event(&mut self, e: &Event) -> bool {
         match *e {
+            Event::Move { x, y } => {
+                let hover = self.rect.contains(x, y);
+                self.dirty |= hover != self.hover;
+                self.hover = hover;
+                false
+            }
+            Event::Leave => {
+                self.dirty |= std::mem::take(&mut self.hover);
+                false
+            }
             Event::Down { x, y, button: MouseButton::Left, .. } if self.rect.contains(x, y) => {
                 self.pressed = true;
                 self.dirty = true;
@@ -281,18 +339,20 @@ impl Button {
     }
 }
 
-/// A one-line bar of text, for status or a path.
+/// A line along the bottom of a window: text at the left, facts at the
+/// right, and a progress bar beside them.
 pub struct StatusBar {
     pub rect: Rect,
     text: String,
-    /// A progress bar at the right, from 0 to 1.
+    right: String,
+    /// From 0 to 1.
     progress: Option<f64>,
     dirty: bool,
 }
 
 impl StatusBar {
     pub fn new() -> Self {
-        Self { rect: Rect::default(), text: String::new(), progress: None, dirty: true }
+        Self { rect: Rect::default(), text: String::new(), right: String::new(), progress: None, dirty: true }
     }
 
     pub fn place(&mut self, r: Rect) {
@@ -307,40 +367,48 @@ impl StatusBar {
         }
     }
 
+    pub fn set_right(&mut self, text: &str) {
+        if self.right != text {
+            self.right = text.into();
+            self.dirty = true;
+        }
+    }
+
     /// Shows or hides the progress bar. Repaints only when its fill moves
     /// by a pixel, so a fast job doesn't flood the link.
     pub fn set_progress(&mut self, progress: Option<f64>) {
         let progress = progress.map(|p| p.clamp(0.0, 1.0));
-        let filled = |p: Option<f64>| p.map(|p| self.bar().map_or(0, |b| (f64::from(b.w - 4) * p) as i32));
-        if filled(progress) != filled(self.progress) {
-            self.dirty = true;
-        }
+        let filled = |p: Option<f64>| p.map(|p| (f64::from(self.bar().w) * p) as i32);
+        self.dirty |= filled(progress) != filled(self.progress);
         self.progress = progress;
     }
 
-    /// Up to 24 cells, a third of the bar at most.
-    fn bar(&self) -> Option<Rect> {
-        self.progress?;
-        let w = (24 * cell().0).min(self.rect.w / 3);
-        Some(Rect::new(self.rect.x + self.rect.w - 2 * PAD - w, self.rect.y + PAD, w, self.rect.h - 2 * PAD))
+    /// Up to 24 cells, a quarter of the bar at most, before the facts.
+    fn bar(&self) -> Rect {
+        let w = (24 * cell().0).min(self.rect.w / 4);
+        let right = self.rect.x + self.rect.w - 12 - width(&self.right) * cell().0;
+        Rect::new(right - GAP - w, self.rect.y + (self.rect.h - 6) / 2, w, 6)
     }
 
     pub fn paint(&mut self, c: &mut Canvas) {
         if !std::mem::take(&mut self.dirty) {
             return;
         }
-        c.fill(self.rect, theme::BACKGROUND);
-        c.fill(Rect::new(self.rect.x, self.rect.y, self.rect.w, 1), theme::LINE);
-        let mut room = self.rect.w - 4 * PAD;
-        if let (Some(bar), Some(p)) = (self.bar(), self.progress) {
-            room = bar.x - self.rect.x - 4 * PAD;
-            c.fill(bar, theme::PANEL);
-            frame(c, bar, 1, theme::STRONG);
-            let filled = (f64::from(bar.w - 4) * p) as i32;
-            c.fill(Rect::new(bar.x + 2, bar.y + 2, filled, bar.h - 4), theme::ACCENT);
+        let (r, (cw, ch)) = (self.rect, cell());
+        c.surface(r, LIGHT.ground);
+        let y = r.y + (r.h - ch) / 2;
+        let mut end = r.x + r.w - 12 - width(&self.right) * cw;
+        c.text(end, y, theme::MUTED, &self.right);
+        if let Some(progress) = self.progress {
+            let bar = self.bar();
+            end = bar.x;
+            c.tint(bar, 3, theme::TEXT, 40);
+            let filled = (f64::from(bar.w) * progress) as i32;
+            if filled > 0 {
+                c.round(Rect::new(bar.x, bar.y, filled.max(6), bar.h), 3, theme::ACCENT);
+            }
         }
-        let (cw, ch) = cell();
-        c.text(self.rect.x + 3 * PAD, self.rect.y + (self.rect.h - ch) / 2, theme::MUTED, fit(&self.text, room / cw).0);
+        c.text(r.x + 12, y, theme::MUTED, &cut(&self.text, ((end - r.x - 12) / cw - 2).max(0)));
     }
 }
 
@@ -350,85 +418,38 @@ impl Default for StatusBar {
     }
 }
 
-/// A row of flat text buttons, for the app's commands.
-pub struct Toolbar {
-    pub rect: Rect,
-    items: Vec<String>,
-    pressed: Option<usize>,
-    dirty: bool,
-    glass: bool,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Toolbar {
-    pub fn new(items: &[&str]) -> Self {
-        Self { rect: Rect::default(), items: items.iter().map(|s| s.to_string()).collect(), pressed: None, dirty: true, glass: false }
+    #[test]
+    fn caption_buttons_light_up_and_let_go_when_the_pointer_leaves() {
+        let mut bar = TitleBar::new("Title").with_icon(Icon::Folder);
+        assert_eq!(bar.layout(400, 300), Rect::new(0, 32, 400, 268));
+        let mut c = Canvas::new(400, 300);
+        bar.paint(&mut c);
+        let idle = c.raw().to_vec();
+        let down = |x, clicks| Event::Down { x, y: 0, button: MouseButton::Left, clicks, mods: Default::default() };
+        assert_eq!(bar.event(&Event::Move { x: 399, y: 0 }), None);
+        bar.paint(&mut c);
+        assert!(c.raw() != idle);
+        bar.event(&Event::Leave);
+        bar.paint(&mut c);
+        assert!(c.raw() == idle);
+        // The top right corner closes, even at the screen's edge.
+        assert_eq!(bar.event(&down(399, 1)), Some(TitleAction::Close));
+        assert_eq!(bar.event(&down(399 - CAPTION, 1)), Some(TitleAction::Maximize));
+        assert_eq!(bar.event(&down(100, 1)), Some(TitleAction::Move));
+        assert_eq!(bar.event(&down(100, 2)), Some(TitleAction::Maximize));
+        bar.event(&Event::Maximized(true));
+        bar.paint(&mut c);
+        assert!(c.raw() != idle);
     }
 
-    pub fn place(&mut self, r: Rect) {
-        self.rect = r;
-        self.dirty = true;
-    }
-
-    fn item(&self, i: usize) -> Rect {
-        let cw = cell().0;
-        let x = self.items[..i].iter().map(|s| (width(s) + 4) * cw).sum::<i32>();
-        Rect::new(self.rect.x + x, self.rect.y, (width(&self.items[i]) + 4) * cw, self.rect.h)
-    }
-
-    pub fn paint(&mut self, c: &mut Canvas) {
-        let glass = c.glass && self.rect.y == BORDER + title_height()
-            && self.rect.h == rdproto::scene::TOOLBAR_HEIGHT;
-        if !std::mem::take(&mut self.dirty) && self.glass == glass {
-            return;
-        }
-        self.glass = glass;
-        if glass {
-            c.material = rdproto::scene::Glass::Toolbar;
-        }
-        c.fill(self.rect, if glass { rdproto::scene::TITLE_FILL } else { theme::BACKGROUND });
-        let bottom = self.rect.y + self.rect.h;
-        c.fill(Rect::new(self.rect.x, bottom - 1, self.rect.w, 1), theme::LINE);
-        for i in 0..self.items.len() {
-            let r = self.item(i);
-            if self.pressed == Some(i) {
-                let r = Rect::new(r.x, r.y + 1, r.w, r.h - 3);
-                c.fill(r, theme::SELECTION);
-                frame(c, r, 1, theme::ACCENT);
-            }
-            centred(c, r, theme::TEXT, &self.items[i]);
-        }
-    }
-
-    /// The index of a clicked item.
-    pub fn event(&mut self, e: &Event) -> Option<usize> {
-        match *e {
-            Event::Down { x, y, button: MouseButton::Left, .. } if self.rect.contains(x, y) => {
-                self.pressed = (0..self.items.len()).find(|&i| self.item(i).contains(x, y));
-                self.dirty = true;
-                None
-            }
-            Event::Up { x, y, button: MouseButton::Left } => {
-                let pressed = self.pressed.take()?;
-                self.dirty = true;
-                self.item(pressed).contains(x, y).then_some(pressed)
-            }
-            _ => None,
-        }
+    #[test]
+    fn long_text_is_cut_with_an_ellipsis() {
+        assert_eq!(cut("中文文件", 8), "中文文件");
+        assert_eq!(cut("中文文件", 7), "中文文…");
+        assert_eq!(cut("abc", 1), "…");
     }
 }
-
-/// A vertical scroll bar's thumb for `first` of `total` rows, `visible` at
-/// a time, drawn into `track`.
-pub fn scrollbar(c: &mut Canvas, track: Rect, first: usize, visible: usize, total: usize) {
-    c.fill(track, theme::BACKGROUND);
-    if total <= visible || track.h <= 0 {
-        return;
-    }
-    let h = ((track.h as usize * visible / total) as i32).max(cell().1 / 2);
-    let y = track.y + ((track.h - h) as usize * first / (total - visible)) as i32;
-    // A flat grey thumb, as Windows 10's.
-    c.fill(Rect::new(track.x + 2, y, track.w - 4, h), rdproto::color::rgb(198, 199, 198));
-}
-
-/// The width of a scroll bar's track.
-pub const SCROLLBAR: i32 = 8;

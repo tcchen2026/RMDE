@@ -5,6 +5,8 @@ MAGIC=b'RDH1'; VERSION=1
 HEADER=struct.Struct('!4sBBHII')
 HELLO,WELCOME,TILE,APPLIED,COMMAND,REPLY,REVOKED,PING,PONG,CLIPBOARD,ERROR=range(1,12)
 SCENE,WINDOW_TILE=12,13
+DESKTOP,DRAW=17,18
+LAST=23
 MAX_PAYLOAD=131072
 TILE_HEAD=struct.Struct('!HHHHB')
 def frame(kind,payload=b'',seq=0,flags=0):
@@ -24,7 +26,7 @@ class Parser:
         self.buf.extend(data);out=[]
         while len(self.buf)>=HEADER.size:
             magic,version,kind,flags,seq,n=HEADER.unpack_from(self.buf)
-            if magic!=MAGIC or version!=VERSION or flags or not 1<=kind<=13 or n>MAX_PAYLOAD:raise ValueError('invalid protocol header')
+            if magic!=MAGIC or version!=VERSION or flags or not 1<=kind<=LAST or n>MAX_PAYLOAD:raise ValueError('invalid protocol header')
             if len(self.buf)<HEADER.size+n:break
             out.append((kind,seq,bytes(self.buf[HEADER.size:HEADER.size+n])))
             del self.buf[:HEADER.size+n]

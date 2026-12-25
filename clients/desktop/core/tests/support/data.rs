@@ -3,10 +3,8 @@ pub const GOLDEN: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../apple/Tests/RDCoreTests/Fixtures/golden.rdh"
 ));
-pub const BGRA: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../apple/Tests/RDCoreTests/Fixtures/golden.bgra"
-));
+/// The reference's picture of it (`clients/desktop/tests/test_draw_reference.py`).
+pub const BGRA: &[u8] = include_bytes!("golden.bgra");
 pub type Entry = (u32, u32, i32, i32, u16, u16, u8);
 pub const ENTRIES: [Entry; 3] = [
     (2, 1, 74, 44, 70, 48, 1),

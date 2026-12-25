@@ -48,7 +48,7 @@ SERVERS = {
 def check(platform, smoke_servers=False):
     bundle = Path('build/payload')
     strike = Path('build/fonts/rmde-mono-14.rdf').read_bytes()
-    assert strike.startswith(b'RDF1'), 'invalid shared font'
+    assert strike.startswith(b'RDF2'), 'invalid shared font'
     notice = (bundle / 'NOTICE').read_bytes()
     for name in (b'RMDE Mono', b'Droid Sans Mono', b'Droid Sans Fallback', b'libvpx'):
         assert name in notice, f'missing attribution for {name!r}'

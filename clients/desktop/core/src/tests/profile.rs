@@ -20,6 +20,12 @@ fn apply(model: &mut Model, value: &Value) -> wire::Result<Applied> {
     })
 }
 
+fn apply_fresh(value: &Value) -> Model {
+    let mut model = Model::default();
+    apply(&mut model, value).unwrap();
+    model
+}
+
 #[test]
 fn hello_sends_the_selected_profile_and_keeps_the_client_ceiling() {
     for profile in [Profile::Low, Profile::Medium, Profile::High, Profile::HugeLatency] {
@@ -134,12 +140,13 @@ fn rgb565_alpha_tiles_draw_and_xor_share_the_canonical_base() {
     let (format, bytes) = tile::encode(&raw, None, 3).unwrap();
     feed(&mut model, &mut parser, &packet(2, format, &bytes)).unwrap();
     model.snapshot(|f| {
-        let expected = rdproto::scene::DESKTOP_BGRA.map(|v| 128 + ((u16::from(v) * 127 + 127) / 255) as u8);
-        assert_eq!(&f.bgra[..4], &expected);
+        let below = apply_fresh(&value).snapshot(|f| f.bgra[..4].to_vec()).unwrap();
+        let expected: Vec<u8> = below.iter().map(|&v| 128 + ((u16::from(v) * 127 + 127) / 255) as u8).collect();
+        assert_eq!(f.bgra[..4], expected);
     }).unwrap();
     assert_eq!(model.windows[&1].raw, raw, "composition preserves the alpha base");
 
-    let draw = Draw { window: 1, epoch: 1, ops: vec![
+    let draw = Draw { window: 1, epoch: 1, more: false, ops: vec![
         Op::Fill { x: 0, y: 0, w: 64, h: 32, color: 0xF800, alpha: 255 },
     ] }.encode(PixelFormat::Rgb565).unwrap();
     for end in 0..draw.len() {

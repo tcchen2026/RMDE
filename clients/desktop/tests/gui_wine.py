@@ -23,8 +23,8 @@ import time
 import traceback
 
 from control_client import Control
-from gui_common import (cancel_save_as, capture as window_capture, experience_profiles, find_window, login_config, region,
-                        save_screenshot as window_screenshot, wait_for, xdotool)
+from gui_common import (GOLDEN, cancel_save_as, capture as window_capture, experience_profiles, find_window,
+                        login_config, region, save_screenshot as window_screenshot, shows_golden, wait_for, xdotool)
 
 # Wine can resize its child drawable between xwd's size query and GetImage.
 # Read its visible rectangle through the fixed Xvfb root instead.
@@ -37,8 +37,6 @@ CLIENT = ROOT / 'build/windows/rmde-client.exe'
 FAKE = TARGET / 'rdcore-fake-ssh.exe'
 SHOTS = ROOT / 'build/ui-windows'
 SCREEN = (1920, 1200)
-GOLDEN = (ROOT / 'clients/apple/Tests/RDCoreTests/Fixtures/golden.bgra').read_bytes()
-GOLDEN_RGB = bytes(b for i, b in enumerate(GOLDEN) if i % 4 != 3)
 
 # Windows 10 system DLLs used by Rust and the Win32 client. No third-party
 # runtimes, nor a blanket api-ms-* exception that could hide a new dependency.
@@ -536,10 +534,10 @@ def check_system_ssh(wine):
     return dict(prompt=True, headless=True, retry=True)
 
 
-def golden(window, x=4, y=30):
+def golden(window, x=4, y=30, **options):
     # The private prefix uses Wine's default 96 DPI: 4 px frame, 26 px caption.
     raise_window(window)
-    wait_for(lambda: region(capture(window), x, y, 320, 200) == GOLDEN_RGB,
+    wait_for(lambda: shows_golden(capture(window), x, y, **options),
              'canvas differs from golden.bgra at the client origin')
 
 
@@ -556,7 +554,7 @@ def fullscreen_pixels(window):
                 for x in range(320):
                     i = (row * 320 + x) * 4
                     j = (y * width + x * 6) * 4
-                    color = GOLDEN[i:i+3]
+                    color = GOLDEN[2][i:i+3]
                     if pixels[j:j+3] != color or pixels[j+20:j+23] != color:
                         return False
         return True
@@ -688,7 +686,7 @@ def check_fullscreen_bar(wine):
         assert not any(c['op'] == 'desktop_size' for c in client.commands())
         status = control.request('status')
         assert (status['width'], status['height']) == (1280, 800)
-        golden(window)
+        golden(window, resized=True)
         shot(window, 'bar-restored')
     finally:
         client.close()

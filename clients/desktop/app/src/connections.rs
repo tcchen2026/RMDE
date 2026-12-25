@@ -546,11 +546,11 @@ mod tests {
         };
         remember(&path, &second).unwrap();
         let disabled = crate::login::Logins::load(
-            Some(&path), Some(Path::new("none")), Connection { vp8: false, ..Connection::default() }
+            Some(&path), Some(Path::new("none")), Connection { vp8: false, glass: true, ..Connection::default() }
         );
-        assert!(!disabled.initial.vp8);
-        assert!(disabled.entries.iter().all(|c| !c.vp8));
-        assert!(read_recent()[0].vp8);
+        assert!(!disabled.initial.vp8 && disabled.initial.glass);
+        assert!(disabled.entries.iter().all(|c| !c.vp8 && c.glass));
+        assert!(read_recent()[0].vp8 && !read_recent()[0].glass);
         remember(&path, &first).unwrap();
         assert_eq!(
             read_recent(),

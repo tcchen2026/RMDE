@@ -142,11 +142,32 @@ replace local text. Disable sharing in **Show Options** before connecting
 if your clipboard contains sensitive information. The limit is 64 KiB of
 UTF-8 text. File lists use the separate confirmation flow below.
 
+## Built-in apps
+
+Files, Notepad and Terminal come with RMDE and stay quick on slow links.
+Right-click almost anything for its menu.
+
+**Files** keeps a list of places, your bookmarks, the trash and mounted
+disks on the left. **Backspace** or **Alt+Left** goes back. Type a few letters
+to jump to a name, or press **Ctrl+F** to search below the folder. **Ctrl+L**
+takes a typed path. **F2** renames, **Delete** moves to the trash and
+**Shift+Delete** deletes for good. The menu can compress and extract
+archives, and **Open with…** offers the installed apps for a file.
+
+**Notepad** finds and replaces with **Ctrl+F** and **Ctrl+H**, goes to a line
+with **Ctrl+G**, and keeps the file's encoding and line endings. **View** has
+line wrap and line numbers.
+
+**Terminal** opens tabs with **Ctrl+Shift+T**. **Ctrl+Shift+F** searches the
+scrollback. Hold **Ctrl** and click a web address to open it. Hold **Alt**
+while you select to take a block.
+
 ## Terminal clipboard
 
 Select text and right-click to copy it and clear the selection. Right-click
-again to paste. You can also use **Ctrl+Shift+C** and **Ctrl+Shift+V**.
-If a program captures mouse events, it receives right-clicks directly.
+again to paste. **Ctrl** and right-click opens the menu instead. You can
+also use **Ctrl+Shift+C** and **Ctrl+Shift+V**. If a program captures mouse
+events, it receives right-clicks directly.
 
 Line breaks, including a trailing newline, and pastes over 4 KiB bring up a
 read-only preview. Use the wheel, arrow keys or Page Up and Page Down to
@@ -220,10 +241,10 @@ A custom command bypasses bundled server installation.
 **Enable glass effects** is off by default. Find it under
 **Show Options → Display** on Linux and Windows or **Show Options** on
 macOS. RMDE remembers the choice for each successful connection. The
-client blurs the backdrop of rectangular RMDE title bars, the Notepad
-and Files toolbars, and the dark Terminal background. Text and controls
-remain sharp. Apps that draw their own header bars keep their own style.
-On a slow link, leave glass off to avoid receiving updates from windows
+client frosts what is behind title bars, tool bars, menus, the taskbar and
+the background of Terminal. Text, controls and documents remain sharp.
+Apps that draw their own header bars keep their own style. On the command
+line, pass `--glass`. On a slow link, leave glass off to avoid receiving updates from windows
 behind the translucent areas.
 
 RMDE uses the user name in the address first. If you enter just a server,

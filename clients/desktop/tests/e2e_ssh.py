@@ -145,10 +145,6 @@ def png_pixels(data):
     return width, height, pixels
 
 
-DESKTOP = 17  # resize-v1; the reference parser predates it
-DRAW = 18
-
-
 def frames(source):
     buffer = bytearray()
     while data := source.read(65536):
@@ -162,13 +158,6 @@ def frames(source):
             del buffer[:W.HEADER.size + size]
 
 
-def resize(canvas, width, height):
-    """DESKTOP: a new canvas over the same window caches."""
-    canvas.width, canvas.height = width, height
-    canvas.desktop = bytearray(bytes((92, 58, 30, 255)) * width * height)
-    canvas.dirty = set(range(((width + 63) // 64) * ((height + 63) // 64)))
-
-
 def replay(directory, media_frames, size, sequences):
     """Replay the accepted prefix of every lane against the reference decoder."""
     canvas = None
@@ -179,7 +168,7 @@ def replay(directory, media_frames, size, sequences):
         ident, epoch = struct.unpack_from('!II', payload)
         window = canvas.windows.get(ident)
         if window and window['epoch'] == epoch:
-            if kind == DRAW:
+            if kind == W.DRAW:
                 apply_draw(canvas, payload)
             else:
                 canvas.apply_tile(payload)
@@ -191,9 +180,9 @@ def replay(directory, media_frames, size, sequences):
         if kind == W.WELCOME and lane == 0:
             welcome = W.obj(payload)
             canvas = WindowCanvas(welcome['width'], welcome['height'], Codec(), welcome['window_cache_bytes'], welcome['pixel_format'])
-        elif kind == DESKTOP:
+        elif kind == W.DESKTOP:
             desktop = W.obj(payload)
-            resize(canvas, desktop['width'], desktop['height'])
+            canvas.resize(desktop['width'], desktop['height'])
         elif kind in MEDIA:
             assert sequence == accepted.get(lane, 0) + 1
             accepted[lane] = sequence
@@ -209,7 +198,7 @@ def replay(directory, media_frames, size, sequences):
                     update(pending_kind, data)
             elif lane:
                 update(kind, payload)
-            elif kind == DRAW:
+            elif kind == W.DRAW:
                 apply_draw(canvas, payload)
             else:
                 canvas.apply_tile(payload)
@@ -223,7 +212,7 @@ def replay(directory, media_frames, size, sequences):
 
 
 class Viewer:
-    def __init__(self, harness, name, config=None, mode='--headless', resolution=None, vp8=True):
+    def __init__(self, harness, name, config=None, mode='--headless', resolution=None, vp8=True, glass=False):
         self.directory = harness.directory / name
         self.directory.mkdir()
         self.control_path = self.directory / 'control.json'
@@ -236,7 +225,8 @@ class Viewer:
         self.log = (self.directory / 'client.log').open('wb')
         self.started = time.monotonic()
         self.process = subprocess.Popen([str(CLIENT_BINARY),
-            mode, *([] if vp8 else ['--no-vp8']), *(['--resolution', resolution] if resolution else []), '--profile', CLIENT_PROFILE,
+            mode, *([] if vp8 else ['--no-vp8']), *(['--glass'] if glass else []),
+            *(['--resolution', resolution] if resolution else []), '--profile', CLIENT_PROFILE,
             '--control-file', str(self.control_path), '-F', str(config or harness.config),
             '--remote-command', harness.remote('serve-stdio'), '--ssh-program', str(wrapper), harness.destination],
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
@@ -330,8 +320,8 @@ class Harness:
         path.chmod(0o600)
         return path
 
-    def remote(self, action):
-        return shlex.join([str(HOST_BINARY), action])
+    def remote(self, *action):
+        return shlex.join([str(HOST_BINARY), *action])
 
     def argv(self, command):
         return ['ssh', '-T', '-a', '-x', '-S', 'none', '-o', 'Compression=no', '-F', str(self.config), '--', self.destination, command]
@@ -461,15 +451,14 @@ class Terminal:
 
     def follow(self, width, height, timeout=15):
         """Waits until the desktop has this size and the terminal fills the
-        space above the taskbar, inside the frame the host draws for it."""
+        space above the taskbar, below the title bar the host draws for it."""
         end = time.monotonic() + timeout
         while True:
             status = self.harness.status()
             bar = next(w['rect'] for w in status['scene']['windows'] if w['app_id'] == 'shell:taskbar')
             rect = self.rect(status)
-            # The frame's sides and bottom are as wide as its left edge.
-            if ((status['width'], status['height']) == (width, height) and rect and rect[1] > rect[0] > 0
-                    and 2 * rect[0] + rect[2] == width and rect[0] + rect[1] + rect[3] == bar[1]):
+            if ((status['width'], status['height']) == (width, height) and rect and rect[1] > 0
+                    and rect[0] == 0 and rect[2] == width and rect[1] + rect[3] == bar[1]):
                 return status
             assert time.monotonic() < end, f'terminal did not follow {width}x{height}: {self.rect(status)}'
             time.sleep(.05)
@@ -572,6 +561,24 @@ def check_resize(harness, viewer, control):
         time.sleep(.05)
 
 
+def check_glass(harness):
+    """Built-in windows on glass: the host paints them with alpha, and the
+    client frosts what is behind them as the reference does."""
+    for app in ('files', 'notepad'):
+        started = harness.ssh(harness.remote('launch', f'builtin:{app}'))
+        assert started.returncode == 0, started.stderr
+    viewer = Viewer(harness, 'glass', glass=True)
+    control = viewer.connect()
+    control.request('wait', media_frames=1)
+    control.request('wait', idle_ms=2000)
+    windows = viewer.snapshot('glass').windows.values()
+    materials = [w['glass'] for w in windows]
+    assert materials.count('light') >= 2 and materials.count('dark') >= 1, materials
+    harness.record('glass', windows=len(windows), materials=materials,
+                   bytes_received=control.request('status')['bytes_received'])
+    viewer.close()
+
+
 def run(harness):
     preflight = harness.status(missing=True)
     assert preflight is None or not preflight['attached'], 'test desktop already has a viewer; refusing takeover'
@@ -596,13 +603,13 @@ def run(harness):
     control.request('wait', idle_ms=2000)
     idle_ms = (time.monotonic() - viewer.started) * 1000
     status = control.request('status')
-    initial = viewer.snapshot('attached')
+    viewer.snapshot('attached')
     check_xterm(harness, viewer)
     baseline = harness.status()
     assert baseline['attached'] and baseline['app_pids']
     write_json(harness.directory / f'{harness.account.name}-baseline.json', baseline)
     harness.record('attach', first_frame_ms=round(first_frame_ms, 2), idle_ms=round(idle_ms, 2),
-                   bytes_received=status['bytes_received'], media_frames=initial.stats['scene_messages'] + initial.stats['window_tiles'])
+                   bytes_received=status['bytes_received'], media_frames=status['media_frames'])
     lanes = viewer.lanes_ready()
     assert len(viewer.spawns()) == 3, viewer.spawns()
     host_lanes = harness.status()['lanes']
@@ -716,6 +723,7 @@ def run(harness):
     assert persistence(final) == persistence(baseline)
     write_json(harness.directory / f'{harness.account.name}-after.json', final)
     harness.record('persistence', **persistence(final))
+    check_glass(harness)
 
 
 def main():

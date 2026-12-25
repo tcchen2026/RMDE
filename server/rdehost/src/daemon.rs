@@ -279,6 +279,7 @@ pub fn run(options: Options, user: Identity) -> Result<()> {
         catalog_roots.extend(std::env::split_paths(dirs));
     }
     let catalog = Catalog::load(&catalog_roots);
+    rdapps::files::set_apps(catalog.file_apps());
     let config_home = env.iter().find(|(k, _)| k == "XDG_CONFIG_HOME")
         .map(|(_, v)| v.into()).unwrap_or_else(|| apps.home().join(".config"));
     compositor.enable_shell(catalog.launchers(), Some(config_home.join("rdehost/taskbar.json")));
@@ -903,6 +904,7 @@ impl Host {
                 let catalog = Catalog::load(&self.catalog_roots);
                 if catalog != self.catalog {
                     self.catalog = catalog;
+                    rdapps::files::set_apps(self.catalog.file_apps());
                     self.compositor.shell_catalog(self.catalog.launchers());
                 }
             }
@@ -989,12 +991,25 @@ impl Host {
             }
         }
     }
-    /// A built-in app's `open`: another built-in app, or `xdg-open`.
+    /// A built-in app's `open`: another built-in app, the app the user chose
+    /// for a file, or whatever the desktop opens the file or address with.
     fn open(&mut self, argv: Vec<String>) {
         let [app, path] = &argv[..] else {
             return;
         };
-        if app != "default" {
+        if let Some(id) = app.strip_prefix("app:") {
+            let Some(entry) = self.catalog.get(id).cloned() else {
+                return self.apps.notice("warning", "The application is no longer available", Some(id));
+            };
+            let argv = entry.opening(path);
+            if !entry.terminal {
+                self.apps.spawn_in(argv, &self.user, &self.config, entry.directory.as_deref());
+            } else if let Err(error) = self.start_terminal(&argv) {
+                self.apps.notice("error", &error, Some(id));
+            }
+            return;
+        }
+        if !matches!(app.as_str(), "default" | "url") {
             // Each window is its own instance, all in this process; an empty
             // path starts one with nothing open.
             let mut argv = vec![format!("{}{app}", crate::builtin::PREFIX)];
@@ -1007,7 +1022,7 @@ impl Host {
         if found {
             self.apps.spawn(vec!["xdg-open".into(), path.clone()], &self.user, &self.config);
         } else if !std::mem::replace(&mut self.xdg_open_missing, true) {
-            self.apps.notice("warning", "xdg-open isn't installed; files open only in built-in apps", None);
+            self.apps.notice("warning", "xdg-open isn't installed. Use Open with in Files to choose an app.", None);
         }
     }
     fn signal(&mut self) -> Result<()> {
@@ -1445,7 +1460,7 @@ impl Host {
                 }
                 // Both sides must draw text from the same strike.
                 if name == rdproto::draw::EXTENSION
-                    && value["draw_font"] == rddraw::STRIKE_SHA256
+                    && value["draw_font"] == rddraw::ART_SHA256
                     && !extensions.contains(&name)
                 {
                     extensions.push(name);
@@ -1545,7 +1560,7 @@ impl Host {
         let mut stream = WindowStream::new(cache);
         stream.pixel_format = profile.pixel_format();
         stream.draw = extensions.contains(&rdproto::draw::EXTENSION);
-        stream.shadow = extensions.contains(&rdproto::scene::EXTENSION);
+        stream.chrome = extensions.contains(&rdproto::scene::EXTENSION);
         if extensions.contains(&rdproto::video::EXTENSION) {
             stream.enable_video();
         }
@@ -1760,9 +1775,10 @@ impl Host {
         let stream = c.stream.as_mut().unwrap();
         stream.poll_video(now);
         // Before the damage, so a batch starts only from cells in sync.
-        for (&key, b) in &mut self.compositor.builtins {
+        for window in &self.compositor.windows {
+            let Some(b) = self.compositor.builtins.get_mut(&window.key) else { continue };
             if !b.ops.is_empty() || b.unrecorded {
-                stream.drawn(key, std::mem::take(&mut b.ops), std::mem::take(&mut b.unrecorded));
+                stream.drawn(window, std::mem::take(&mut b.ops), std::mem::take(&mut b.unrecorded));
             }
         }
         let mut interval = c.flow.media_interval();

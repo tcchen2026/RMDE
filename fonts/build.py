@@ -8,12 +8,13 @@ rest. Writes to build/fonts/:
 
   rmde-mono.ttf      Droid Sans Mono, renamed with hinting preserved
   rmde-mono-cjk.ttf  Droid Sans Fallback, excluding characters in the first face
-  rmde-mono-14.rdf   shared 14 px bitmap strike for the host and client
+  rmde-mono-14.rdf   shared 14 px smoothed strike for the host and client
 
   make fonts    (a venv under tmp/ with the pinned fontTools and freetype-py)
 """
 import hashlib
 import io
+import math
 import os
 import struct
 import sys
@@ -41,6 +42,8 @@ PACKAGES = {
 }
 FAMILY = 'RMDE Mono'
 PX = 14
+# Thin strokes at 14 px look pale at their plain coverage. Lift the middle.
+CONTRAST = 0.8
 
 
 def sha256(data):
@@ -165,12 +168,31 @@ class Box:
                         if 0 <= x < w and 0 <= y < h:
                             g[y][x] = 0
 
+    def arc(self, g, down, right):
+        """A rounded corner: a quarter circle between two straight ends."""
+        radius = self.w - 1 - self.cx
+        ox = self.cx + (radius if right else -radius)
+        oy = self.cy + (radius if down else -radius)
+        for y in range(self.h):
+            for x in range(self.w):
+                dx, dy = (ox - x if right else x - ox), (oy - y if down else y - oy)
+                if dy <= 0:
+                    distance = abs(dx - radius)
+                elif dx <= 0:
+                    distance = abs(dy - radius)
+                else:
+                    distance = abs(math.hypot(dx, dy) - radius)
+                g[y][x] = max(0.0, 1.0 - distance)
+        return g
+
     def glyph(self, c):
         name = unicodedata.name(chr(c), '')
         g = self.grid()
         if 0x2580 <= c <= 0x259F:
             return self.block(c, g)
         words = name.replace('BOX DRAWINGS ', '').split()
+        if 'ARC' in words:
+            return self.arc(g, 'DOWN' in words, 'RIGHT' in words)
         if 'DIAGONAL' in words:
             for i in range(max(self.w, self.h) * 4):
                 t = i / (max(self.w, self.h) * 4 - 1)
@@ -236,6 +258,24 @@ class Box:
         return [[int(bool(v)) for v in row] for row in g]
 
 
+def outline(face, c, w, ascent):
+    """One glyph's coverage from 0 to 1 in a cell `w` pixels wide. Light
+    hinting snaps the horizontals to the grid and keeps the shapes. A glyph
+    wider than its cell is squeezed into it."""
+    face.set_transform(freetype.Matrix(0x10000, 0, 0, 0x10000), freetype.Vector(0, 0))
+    face.load_char(chr(c), freetype.FT_LOAD_NO_BITMAP | freetype.FT_LOAD_NO_HINTING)
+    advance = face.glyph.linearHoriAdvance / 0x10000
+    if advance > w:
+        face.set_transform(freetype.Matrix(int(0x10000 * w / advance), 0, 0, 0x10000), freetype.Vector(0, 0))
+        advance = w
+    face.load_char(chr(c), freetype.FT_LOAD_RENDER | freetype.FT_LOAD_TARGET_LIGHT)
+    bitmap = face.glyph.bitmap
+    left = face.glyph.bitmap_left + int((w - advance) / 2)
+    top = ascent - face.glyph.bitmap_top
+    return {(left + x, top + y): (bitmap.buffer[y * bitmap.pitch + x] / 255) ** CONTRAST
+            for y in range(bitmap.rows) for x in range(bitmap.width)}
+
+
 def strike(paths):
     mono, cjk = (freetype.Face(p) for p in paths)
     for face in (mono, cjk):
@@ -247,7 +287,6 @@ def strike(paths):
     box = Box(cw, ch)
     own = {c for c, _ in mono.get_chars()}
     chars = sorted(own | {c for c, _ in cjk.get_chars()} | set(range(0x2500, 0x25A0)))
-    flags = freetype.FT_LOAD_RENDER | freetype.FT_LOAD_TARGET_MONO
     index, bitmaps = [], bytearray()
     for c in chars:
         if c < 0x20 or 0x7F <= c < 0xA0:
@@ -255,33 +294,18 @@ def strike(paths):
         n = cells(c)
         w = n * cw
         if 0x2500 <= c < 0x25A0:
-            g = box.glyph(c)
+            g = {(x, y): v for y, row in enumerate(box.glyph(c)) for x, v in enumerate(row)}
         else:
-            face = mono if c in own else cjk
-            face.set_transform(freetype.Matrix(0x10000, 0, 0, 0x10000), freetype.Vector(0, 0))
-            face.load_char(chr(c), freetype.FT_LOAD_NO_BITMAP)
-            advance = face.glyph.advance.x >> 6
-            if advance > w:
-                # A narrow character from the CJK font: squeeze it into its cell.
-                face.set_transform(freetype.Matrix(0x10000 * w // advance, 0, 0, 0x10000), freetype.Vector(0, 0))
-                advance = w
-            face.load_char(chr(c), flags)
-            bm = face.glyph.bitmap
-            ox = face.glyph.bitmap_left + (w - advance) // 2
-            oy = asc - face.glyph.bitmap_top
-            g = [[0] * w for _ in range(ch)]
-            for y in range(bm.rows):
-                for x in range(bm.width):
-                    if bm.buffer[y * bm.pitch + x // 8] & (0x80 >> (x % 8)):
-                        if 0 <= ox + x < w and 0 <= oy + y < ch:
-                            g[oy + y][ox + x] = 1
-        index.append((c | (n - 1) << 24, len(bitmaps)))
-        for row in g:
-            for b in range(0, w, 8):
-                byte = 0
-                for x in range(b, min(b + 8, w)):
-                    byte |= row[x] << (7 - (x - b))
-                bitmaps.append(byte)
+            g = outline(mono if c in own else cjk, c, w, asc)
+        # Sixteen levels for the scripts of code and interfaces. Four do
+        # for the dense wide ones, which are most of the file.
+        bits = 4 if n == 1 else 2
+        index.append((c | (n - 1) << 24 | (bits == 4) << 28, len(bitmaps)))
+        for y in range(ch):
+            row = 0
+            for x in range(w):
+                row = row << bits | round(g.get((x, y), 0) * ((1 << bits) - 1))
+            bitmaps += row.to_bytes(w * bits // 8, 'big')
     # Wide characters the strike lacks still take two cells.
     wide = []
     for c in range(0x110000):
@@ -290,7 +314,7 @@ def strike(paths):
                 wide[-1][1] = c
             else:
                 wide.append([c, c])
-    header = struct.pack('<4sHHHHII', b'RDF1', cw, ch, asc, PX, len(index), len(wide))
+    header = struct.pack('<4sHHHHII', b'RDF2', cw, ch, asc, PX, len(index), len(wide))
     body = b''.join(struct.pack('<II', key, offset) for key, offset in index)
     ranges = b''.join(struct.pack('<II', a, b) for a, b in wide)
     path = os.path.join(OUT, f'rmde-mono-{PX}.rdf')

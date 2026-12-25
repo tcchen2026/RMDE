@@ -15,6 +15,7 @@ pub const HELP: &str = "[options] [destination]
   --speed auto|lan|128K|1M|... (bytes/s, K=1024, M=1048576; default auto)
   --profile low|medium|high|huge-latency (default medium)
   --no-vp8                 disable VP8 animation and video encoding on the server
+  --glass                  frost what is behind title bars, menus and the terminal
   --fullscreen | --window  full screen (the default) or a window
   --resolution auto|WxH    virtual desktop size, e.g. 1920x1080 (default auto)
   --scale auto|PERCENT     DPI for automatic resolution, e.g. 150% (default system)
@@ -90,6 +91,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
             }
             if flag == "--no-vp8" {
                 connection.vp8 = false;
+                continue;
+            }
+            if flag == "--glass" {
+                connection.glass = true;
                 continue;
             }
             if flag == "--subsystem" {
@@ -234,6 +239,7 @@ mod tests {
                 "--profile",
                 "huge-latency",
                 "--no-vp8",
+                "--glass",
                 "bear@localhost",
             ]
             .map(OsString::from),
@@ -245,7 +251,7 @@ mod tests {
         assert_eq!(target.port, Some(2222));
         assert_eq!(target.max_bps, 131072);
         assert_eq!(target.profile, Profile::HugeLatency);
-        assert!(!target.vp8);
+        assert!(!target.vp8 && target.glass);
         assert_eq!(
             target.remote_command.as_deref(),
             Some("rdehost serve-stdio")
@@ -261,7 +267,7 @@ mod tests {
             .unwrap();
         assert!(gui.connection.fullscreen && !gui.headless);
         assert_eq!(gui.connection.profile, Profile::Medium);
-        assert!(gui.connection.vp8);
+        assert!(gui.connection.vp8 && !gui.connection.glass);
         assert!(gui.connection.target(&gui.ssh).unwrap().bundled_server.is_some());
         assert_eq!(
             gui.connection.remote_command.as_deref(),

@@ -1,34 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
+use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
+use rdproto::color::rgb;
 
-/// The terminal is dark (the user, 2026-10-27), with Windows Terminal's
-/// Campbell colours, which stay readable on black.
+/// The terminal is dark (the user, 2026-10-27): clear colours of an even
+/// brightness on the shell's deep slate, blue included.
 const ANSI: [[u8; 3]; 16] = [
-    [12, 12, 12],
-    [197, 15, 31],
-    [19, 161, 14],
-    [193, 156, 0],
-    [0, 55, 218],
-    [136, 23, 152],
-    [58, 150, 221],
-    [204, 204, 204],
-    [118, 118, 118],
-    [231, 72, 86],
-    [22, 198, 12],
-    [249, 241, 165],
-    [59, 120, 255],
-    [180, 0, 158],
-    [97, 214, 214],
-    [242, 242, 242],
+    [41, 48, 66],
+    [240, 100, 107],
+    [126, 201, 124],
+    [230, 193, 107],
+    [102, 161, 255],
+    [199, 135, 232],
+    [84, 197, 209],
+    [206, 213, 224],
+    [115, 125, 148],
+    [255, 131, 135],
+    [159, 227, 152],
+    [250, 217, 141],
+    [143, 187, 255],
+    [222, 166, 250],
+    [131, 223, 233],
+    [245, 248, 252],
 ];
 
-/// Campbell's default text on its near-black background.
-pub(super) const FOREGROUND: rdui::Color = rgb(204, 204, 204);
-pub(super) const BACKGROUND: rdui::Color = rgb(8, 8, 8);
+pub(super) const FOREGROUND: rdui::Color = rgb(216, 222, 233);
+pub(super) const BACKGROUND: rdui::Color = rgb(16, 18, 27);
+/// The cursor, and the text under it.
+pub(super) const CURSOR: rdui::Color = rgb(230, 236, 245);
 /// Selected cells, under their own text.
-pub(super) const SELECTED: rdui::Color = rgb(38, 79, 120);
-
-use rdproto::color::rgb;
+pub(super) const SELECTED: rdui::Color = rgb(50, 82, 140);
+/// The matches of a search, but for the selected one.
+pub(super) const MATCH: rdui::Color = rgb(99, 81, 24);
 
 /// The 8-bit channels of a colour, for OSC colour queries.
 pub(super) fn expand(color: rdui::Color) -> Rgb {
@@ -36,7 +39,11 @@ pub(super) fn expand(color: rdui::Color) -> Rgb {
     Rgb { r, g, b }
 }
 
-pub(super) fn indexed(index: usize) -> rdui::Color {
+/// A colour a program set (OSC 4, 10 and 11), or the palette's.
+pub(super) fn indexed(index: usize, colors: &Colors) -> rdui::Color {
+    if let Some(Rgb { r, g, b }) = colors[index] {
+        return rgb(r, g, b);
+    }
     match index {
         0..=15 => {
             let [r, g, b] = ANSI[index];
@@ -51,22 +58,31 @@ pub(super) fn indexed(index: usize) -> rdui::Color {
             let v = 8 + (index as u8 - 232) * 10;
             rgb(v, v, v)
         }
-        257 => BACKGROUND,
+        _ if index == NamedColor::Background as usize => BACKGROUND,
         _ => FOREGROUND,
     }
 }
 
-pub(super) fn color(color: Color, bold: bool) -> rdui::Color {
+/// Bold brightens the eight basic colours.
+pub(super) fn color(color: Color, bold: bool, colors: &Colors) -> rdui::Color {
+    let bright = |i: usize| indexed(i + if bold && i < 8 { 8 } else { 0 }, colors);
     match color {
         Color::Spec(Rgb { r, g, b }) => rgb(r, g, b),
-        Color::Indexed(i) => indexed(i as usize + if bold && i < 8 { 8 } else { 0 }),
+        Color::Indexed(i) => bright(i as usize),
         Color::Named(c) => {
             let i = c as usize;
             if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&i) {
-                indexed(i - NamedColor::DimBlack as usize)
+                dim(indexed(i - NamedColor::DimBlack as usize, colors))
             } else {
-                indexed(i + if bold && i < 8 { 8 } else { 0 })
+                bright(i)
             }
         }
     }
+}
+
+/// Faint text: two thirds of the way from the background.
+pub(super) fn dim(color: rdui::Color) -> rdui::Color {
+    let ([r, g, b], [x, y, z]) = (rdproto::color::expand(color), rdproto::color::expand(BACKGROUND));
+    let mix = |a: u8, b: u8| ((u16::from(a) * 2 + u16::from(b)) / 3) as u8;
+    rgb(mix(r, x), mix(g, y), mix(b, z))
 }

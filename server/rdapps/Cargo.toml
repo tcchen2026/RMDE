@@ -3,12 +3,14 @@ name = "rdapps"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "RemoteDE's built-in apps: terminal, notepad and file manager"
+description = "RMDE's built-in apps: terminal, notepad and file manager"
 
 [dependencies]
 alacritty_terminal = { version = "0.26.0", default-features = false }
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
+encoding_rs = "0.8.35"
+chardetng = "0.1.17"
 tempfile = { version = "3", default-features = false }
 rddraw = { path = "../../draw" }
 rdproto = { path = "../../proto" }

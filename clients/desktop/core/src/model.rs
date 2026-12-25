@@ -5,11 +5,12 @@ use crate::tile;
 use crate::cursor::Cursors;
 use rdproto::{cursor, patch};
 use rdproto::draw::{self, Draw};
-use rdproto::scene::{self, SHADOW};
+use rdproto::scene::{self, Glass};
+use compose::{intersect, paint, reach, union, Bounds, Chrome, Field as Wallpaper, Layer, Target};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-#[path = "glass.rs"]
-mod glass;
+#[path = "compose.rs"]
+mod compose;
 #[path = "model/video.rs"]
 pub(crate) mod video;
 
@@ -73,13 +74,14 @@ pub(crate) struct Window {
     pub height: usize,
     pub alpha: bool,
     pub format: tile::PixelFormat,
-    /// shadow-v1: the outline (left, top, right, bottom) whose shadow is
-    /// drawn just under this entry, the lowest of its window's.
-    pub shadow: Option<(i32, i32, i32, i32)>,
-    glass: scene::Glass,
+    /// chrome-v1: the floating shape this entry is part of.
+    chrome: Option<Chrome>,
+    glass: Glass,
     pub raw: Vec<u8>,
     bgra: Vec<u8>,
     seen: Vec<bool>,
+    /// The area of a DRAW whose rest is still to come.
+    held: Option<Bounds>,
     overlay: Option<video::Overlay>,
 }
 
@@ -121,17 +123,6 @@ impl Window {
         self.seen[y / 32 * self.width.div_ceil(64) + x / 64] = true;
     }
 
-    /// What the window and the shadow under it cover.
-    fn footprint(&self) -> (i32, i32, usize, usize) {
-        let Some((l, t, r, b)) = self.shadow else {
-            return (self.x, self.y, self.width, self.height);
-        };
-        let (left, top) = (self.x.min(l), self.y.min(t));
-        let right = (self.x + self.width as i32).max(r + SHADOW);
-        let bottom = (self.y + self.height as i32).max(b + SHADOW);
-        (left, top, (right - left) as usize, (bottom - top) as usize)
-    }
-
     /// Refreshes the BGRA cache from the canonical bytes in a rectangle.
     fn expand(&mut self, x: usize, y: usize, w: usize, h: usize) {
         let step = self.format.bytes_per_pixel(self.alpha);
@@ -144,6 +135,12 @@ impl Window {
                 &mut self.bgra[start * 4..(start + w) * 4],
             );
         }
+    }
+
+    /// The area on the desktop of what a DRAW left to its next part.
+    fn release(&mut self) -> Option<Bounds> {
+        let (left, top, right, bottom) = self.held.take()?;
+        Some((self.x + left, self.y + top, self.x + right, self.y + bottom))
     }
 
     /// Cells a drawing op wrote whole are now valid XOR bases; partly
@@ -167,6 +164,29 @@ impl Window {
     }
 }
 
+impl Layer for Window {
+    fn bounds(&self) -> Bounds {
+        (self.x, self.y, self.x + self.width as i32, self.y + self.height as i32)
+    }
+    fn alpha(&self) -> bool {
+        self.alpha
+    }
+    fn glass(&self) -> Glass {
+        self.glass
+    }
+    fn chrome(&self) -> Option<Chrome> {
+        self.chrome
+    }
+    fn pixels(&self) -> &[u8] {
+        &self.bgra
+    }
+    fn overlay(&self, target: &mut Target, area: Bounds) {
+        if let Some(overlay) = &self.overlay {
+            overlay.paint((self.x, self.y), target, area);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Model {
     pub generation: u64,
@@ -184,8 +204,8 @@ pub(crate) struct Model {
     pub draw: bool,
     /// ime-v1: IME may arrive, and COMMAND `text` may go.
     pub ime: bool,
-    /// shadow-v1: SCENE entries may cast shadows and join frames.
-    pub shadow: bool,
+    /// chrome-v1: SCENE entries may float and join frames.
+    pub chrome: bool,
     /// Requested at connect time, then intersected with WELCOME.
     pub glass: bool,
     pub vp8: bool,
@@ -214,6 +234,7 @@ pub(crate) struct Model {
     acked: BTreeMap<u32, u32>,
     max_window_id: u32,
     order: Vec<u32>,
+    wallpaper: Wallpaper,
     desktop: Vec<u8>,
     /// 64x64 blocks still to compose.
     stale: BTreeSet<usize>,
@@ -325,7 +346,7 @@ impl Model {
                 self.resize = extensions.contains(&rdproto::desktop::EXTENSION);
                 self.draw = extensions.contains(&draw::EXTENSION);
                 self.ime = extensions.contains(&"ime-v1");
-                self.shadow = extensions.contains(&scene::EXTENSION);
+                self.chrome = extensions.contains(&scene::EXTENSION);
                 self.glass &= extensions.contains(&scene::GLASS_EXTENSION);
                 self.vp8 &= extensions.contains(&rdproto::video::EXTENSION);
                 self.files &= extensions.contains(&rdproto::files::EXTENSION);
@@ -335,11 +356,9 @@ impl Model {
                 self.cursor = extensions.contains(&cursor::EXTENSION).then(Cursors::default);
                 self.lane_token = lane_token;
                 self.tcp_congestion = tcp_congestion;
-                self.width = width as u32;
-                self.height = height as u32;
+                self.resize_canvas(width as u32, height as u32);
                 self.cache_limit = (cache as usize).min(wire::CACHE_BYTES);
                 self.lanes.insert(0, 0);
-                self.damage(0, 0, width as usize, height as usize);
                 Ok(Applied::Welcome)
             }
             wire::REPLY if self.generation == 0 && packet.seq == 0 => {
@@ -456,39 +475,38 @@ impl Model {
         if self.scene_revision.checked_add(1) != Some(revision) {
             return Err("scene revision gap".into());
         }
-        if !self.shadow && entries.iter().any(|e| e.shadow || e.frame) {
-            return Err("SCENE flags without shadow-v1".into());
+        if !self.chrome && entries.iter().any(|e| e.floating || e.frame || e.active) {
+            return Err("SCENE flags without chrome-v1".into());
         }
-        if !self.glass && entries.iter().any(|e| e.glass != scene::Glass::None) {
-            return Err("SCENE flags without glass-v2".into());
+        if !self.glass && entries.iter().any(|e| e.glass != Glass::None) {
+            return Err("SCENE flags without glass-v3".into());
         }
         for e in &entries {
             let (w, h) = (usize::from(e.width), usize::from(e.height));
             if let Some(old) = self.windows.get(&e.id) {
+                let format = e.format(self.profile.pixel_format());
                 if e.epoch < old.epoch
-                    || (e.epoch == old.epoch && (w, h, e.alpha) != (old.width, old.height, old.alpha))
+                    || (e.epoch == old.epoch
+                        && (w, h, e.alpha, format) != (old.width, old.height, old.alpha, old.format))
                 {
                     return Err("invalid window epoch".into());
                 }
             }
         }
-        // A window's shadow outlines it and its frame entries, under them all.
-        let mut shadows = vec![None; entries.len()];
+        // A window and the frame entries under it are one shape. The lowest
+        // of them draws its shadow.
+        let mut shapes = vec![None; entries.len()];
         let mut first = 0;
-        let mut outline = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        for (i, e) in entries.iter().enumerate() {
-            let (x, y) = (e.x, e.y);
-            outline = (
-                outline.0.min(x),
-                outline.1.min(y),
-                outline.2.max(x + i32::from(e.width)),
-                outline.3.max(y + i32::from(e.height)),
-            );
-            if !e.frame {
-                shadows[first] = e.shadow.then_some(outline);
-                first = i + 1;
-                outline = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for (i, e) in entries.iter().enumerate().filter(|(_, e)| !e.frame) {
+            let outline = entries[first..=i].iter()
+                .map(|e| (e.x, e.y, e.x + i32::from(e.width), e.y + i32::from(e.height)))
+                .reduce(union);
+            if let Some(outline) = outline.filter(|_| e.floating) {
+                for (j, shape) in shapes[first..=i].iter_mut().enumerate() {
+                    *shape = Some(Chrome { outline, active: e.active, base: j == 0 });
+                }
             }
+            first = i + 1;
         }
         // Allocation and mutation start only after the entire scene validates.
         let mut old = std::mem::take(&mut self.windows);
@@ -496,19 +514,18 @@ impl Model {
         let reordered = order != self.order;
         if reordered {
             for w in old.values() {
-                let (x, y, w, h) = w.footprint();
-                self.damage(x, y, w, h);
+                self.damage(w.footprint());
             }
         }
-        for (e, shadow) in entries.iter().zip(shadows) {
+        for (e, chrome) in entries.iter().zip(shapes) {
             let (width, height) = (usize::from(e.width), usize::from(e.height));
             let (mut window, fresh) = match old.remove(&e.id) {
                 Some(w) if w.epoch == e.epoch => (w, false),
                 other => {
                     if let Some(w) = other {
-                        let (x, y, w, h) = w.footprint();
-                        self.damage(x, y, w, h);
+                        self.damage(w.footprint());
                     }
+                    let format = e.format(self.profile.pixel_format());
                     let window = Window {
                         id: e.id,
                         epoch: e.epoch,
@@ -517,31 +534,31 @@ impl Model {
                         width,
                         height,
                         alpha: e.alpha,
-                        format: self.profile.pixel_format(),
-                        shadow: None,
+                        format,
+                        chrome,
                         glass: e.glass,
-                        raw: vec![0; width * height * self.profile.pixel_format().bytes_per_pixel(e.alpha)],
-                        bgra: [224, 224, 224, 255].repeat(width * height),
+                        raw: vec![0; width * height * format.bytes_per_pixel(e.alpha)],
+                        // An opaque window waits in grey. A translucent one
+                        // shows nothing until its pixels arrive.
+                        bgra: if e.alpha { vec![0; width * height * 4] } else { [224, 224, 224, 255].repeat(width * height) },
                         overlay: None,
+                        held: None,
                         seen: vec![false; width.div_ceil(64) * height.div_ceil(32)],
                     };
                     (window, true)
                 }
             };
-            let before = window.footprint();
-            let changed = window.glass != e.glass;
-            window.glass = e.glass;
-            (window.x, window.y, window.shadow) = (e.x, e.y, shadow);
-            let after = window.footprint();
-            if fresh || reordered || before != after || changed {
-                self.damage(before.0, before.1, before.2, before.3);
-                self.damage(after.0, after.1, after.2, after.3);
+            let state = |w: &Window| (w.x, w.y, w.chrome, w.glass);
+            let (before, footprint) = (state(&window), window.footprint());
+            (window.x, window.y, window.chrome, window.glass) = (e.x, e.y, chrome, e.glass);
+            if fresh || reordered || before != state(&window) {
+                self.damage(footprint);
+                self.damage(window.footprint());
             }
             self.windows.insert(e.id, window);
         }
         for window in old.values() {
-            let (x, y, w, h) = window.footprint();
-            self.damage(x, y, w, h);
+            self.damage(window.footprint());
         }
         self.order = order;
         self.scene_revision = revision;
@@ -580,7 +597,7 @@ impl Model {
         // Both start with the window and its epoch.
         let (header, name) = match frame.kind {
             wire::WINDOW_TILE => (17, "short WINDOW_TILE"),
-            _ => (10, "short DRAW"),
+            _ => (draw::HEADER, "short DRAW"),
         };
         if data.len() < header {
             return Err(name.into());
@@ -644,6 +661,10 @@ impl Model {
             u16_at(data, 12) as usize,
             u16_at(data, 14) as usize,
         );
+        // The host may go on with tiles instead of the rest of a DRAW.
+        if let Some(held) = self.windows.get_mut(&id).and_then(Window::release) {
+            self.damage(held);
+        }
         let window = self.windows.get_mut(&id).ok_or("unknown window")?;
         if window.epoch != epoch {
             return Err("unknown window epoch".into());
@@ -671,7 +692,7 @@ impl Model {
                 window.replace_cell(x + cell.x, y + cell.y, &cell.raw);
             }
             for cell in cells {
-                self.damage(position.0 + cell.x as i32, position.1 + cell.y as i32,
+                self.damage_at((position.0 + cell.x as i32, position.1 + cell.y as i32),
                     64.min(w - cell.x), 32.min(h - cell.y));
             }
             return Ok(());
@@ -692,16 +713,19 @@ impl Model {
         };
         let raw = tile::decode(data[16], &data[17..], w * h * step, base.as_deref(), step)?;
         window.replace_cell(x, y, &raw);
-        self.damage(position.0, position.1, w, h);
+        self.damage_at(position, w, h);
         Ok(())
     }
 
     /// DRAW (draw-v1): ops in order on the window's canonical bytes, which
     /// stay the XOR base of later tiles.
     fn commands(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() < draw::HEADER {
+            return Err("short DRAW".into());
+        }
         // Decoded and matched whole first, so a bad DRAW changes nothing.
-        let draw = Draw::decode(data, self.profile.pixel_format())?;
-        let window = self.windows.get_mut(&draw.window).ok_or("unknown window")?;
+        let window = self.windows.get_mut(&u32_at(data, 0)).ok_or("unknown window")?;
+        let draw = Draw::decode(data, window.format)?;
         if window.epoch != draw.epoch {
             return Err("unknown window epoch".into());
         }
@@ -719,9 +743,14 @@ impl Model {
             window.cover(*r);
             window.expand(r.x as usize, r.y as usize, r.w as usize, r.h as usize);
         }
-        let (x, y) = (window.x, window.y);
-        for r in changed {
-            self.damage(x + r.x, y + r.y, r.w as usize, r.h as usize);
+        let changed = changed.iter().map(|r| (r.x, r.y, r.x + r.w, r.y + r.h));
+        if draw.more {
+            window.held = changed.chain(window.held).reduce(union);
+            return Ok(());
+        }
+        let (x, y, held) = (window.x, window.y, window.release());
+        for area in changed.map(|(l, t, r, b)| (x + l, y + t, x + r, y + b)).chain(held) {
+            self.damage(area);
         }
         Ok(())
     }
@@ -732,21 +761,25 @@ impl Model {
             return;
         }
         (self.width, self.height) = (width, height);
+        self.wallpaper = compose::wallpaper(width as i32, height as i32);
         self.desktop = Vec::new();
         self.stale.clear();
         self.damage = None;
-        self.damage(0, 0, width as usize, height as usize);
+        self.damage(self.canvas());
     }
 
-    fn damage(&mut self, x: i32, y: i32, width: usize, height: usize) {
-        let (left, top) = (x.max(0), y.max(0));
-        let (right, bottom) = (
-            (x + width as i32).min(self.width as i32),
-            (y + height as i32).min(self.height as i32),
-        );
-        if left >= right || top >= bottom {
+    fn canvas(&self) -> Bounds {
+        (0, 0, self.width as i32, self.height as i32)
+    }
+
+    fn damage_at(&mut self, (x, y): (i32, i32), width: usize, height: usize) {
+        self.damage((x, y, x + width as i32, y + height as i32));
+    }
+
+    fn damage(&mut self, area: Bounds) {
+        let Some((left, top, right, bottom)) = intersect(area, self.canvas()) else {
             return;
-        }
+        };
         let cols = (self.width as usize).div_ceil(64);
         for row in top as usize / 64..=(bottom as usize - 1) / 64 {
             for col in left as usize / 64..=(right as usize - 1) / 64 {
@@ -789,21 +822,12 @@ impl Model {
         }
         // A small observer must not compose unrelated storm damage or consume UI damage.
         let (x, y) = (rect.x as i32, rect.y as i32);
-        let region = (x, y, right as i32, bottom as i32);
-        let area = if self.glass {
-            self.backdrop(region)
-        } else {
-            region
-        };
+        let layers: Vec<_> = self.order.iter().map(|id| &self.windows[id]).collect();
+        let area = reach((x, y, right as i32, bottom as i32), layers.iter().rev().copied());
+        let area = intersect(area, self.canvas()).unwrap_or(area);
         let stride = (area.2 - area.0) as usize * 4;
         let mut pixels = vec![0; stride * (area.3 - area.1) as usize];
-        paint(
-            &self.windows,
-            &self.order,
-            &mut pixels,
-            (area.0, area.1, stride),
-            area,
-        );
+        paint(&layers, &self.wallpaper, &mut Target { out: &mut pixels, x: area.0, y: area.1, stride }, area);
         let mut hash = 0xcbf29ce484222325u64;
         for row in y..bottom as i32 {
             let start = (row - area.1) as usize * stride + (x - area.0) as usize * 4;
@@ -836,7 +860,7 @@ impl Model {
         }
         // The caller owns composition; keep its large canvas out of transient reader arenas.
         if self.desktop.is_empty() {
-            self.desktop = rdproto::scene::DESKTOP_BGRA.repeat((self.width * self.height) as usize);
+            self.desktop = vec![0; (self.width * self.height * 4) as usize];
         }
         self.compose();
         let dirty = if consume_dirty {
@@ -860,23 +884,22 @@ impl Model {
         }))
     }
 
-    fn backdrop(&self, region: glass::Bounds) -> glass::Bounds {
-        let input = glass::sample(region, self.order.iter().rev().map(|id| &self.windows[id]));
-        glass::clip(input, self.width, self.height)
-    }
-
     fn compose(&mut self) {
         if self.stale.is_empty() {
             return;
         }
+        let canvas = self.canvas();
         let cols = (self.width as usize).div_ceil(64);
         let rows = (self.height as usize).div_ceil(64);
+        let stride = self.width as usize * 4;
+        let layers: Vec<_> = self.order.iter().map(|id| &self.windows[id]).collect();
+        let frosted = layers.iter().any(|w| w.glass != Glass::None);
         let mut bounds = self.damage;
         let mut scratch = Vec::new();
         while let Some(block) = self.stale.pop_first() {
             let (col, row) = (block % cols, block / cols);
             let (mut right, mut bottom) = (col + 1, row + 1);
-            if self.glass {
+            if frosted {
                 // Blur adjacent dirty blocks together. One keystroke should
                 // never require filtering an entire maximized terminal.
                 while right < cols && self.stale.remove(&(row * cols + right)) {
@@ -889,30 +912,25 @@ impl Model {
                     bottom += 1;
                 }
             }
-            let area = glass::clip(((col * 64) as i32, (row * 64) as i32,
-                (right * 64) as i32, (bottom * 64) as i32), self.width, self.height);
-            let (output, input) = if self.glass {
-                let blurred = glass::sample(area, self.order.iter().map(|id| &self.windows[id]));
-                let output = glass::clip(blurred, self.width, self.height);
-                (output, self.backdrop(output))
-            } else {
-                (area, area)
-            };
+            let block = ((col * 64) as i32, (row * 64) as i32, (right * 64) as i32, (bottom * 64) as i32);
+            let clip = |area| intersect(area, canvas).unwrap_or(canvas);
+            let output = clip(reach(clip(block), layers.iter().copied()));
+            let input = clip(reach(output, layers.iter().rev().copied()));
             let (left, top, right, bottom) = (output.0 as usize, output.1 as usize,
                                               output.2 as usize, output.3 as usize);
             bounds = Some(match bounds {
                 Some((l, t, r, b)) => (l.min(left), t.min(top), r.max(right), b.max(bottom)),
                 None => (left, top, right, bottom),
             });
-            let stride = self.width as usize * 4;
             if input == output {
-                paint(&self.windows, &self.order, &mut self.desktop, (0, 0, stride), output);
+                paint(&layers, &self.wallpaper, &mut Target { out: &mut self.desktop, x: 0, y: 0, stride }, output);
             } else {
                 // Pixels in the sampling margin depend on data outside it.
                 // Copy only the centre, where both passes had complete input.
                 let pitch = (input.2 - input.0) as usize * 4;
                 scratch.resize(pitch * (input.3 - input.1) as usize, 0);
-                paint(&self.windows, &self.order, &mut scratch, (input.0, input.1, pitch), input);
+                paint(&layers, &self.wallpaper,
+                    &mut Target { out: &mut scratch, x: input.0, y: input.1, stride: pitch }, input);
                 for y in top..bottom {
                     let src = (y - input.1 as usize) * pitch + (left - input.0 as usize) * 4;
                     self.desktop[y * stride + left * 4..y * stride + right * 4]
@@ -921,94 +939,6 @@ impl Model {
             }
         }
         self.damage = bounds;
-    }
-}
-
-/// Composes `area` of the desktop, (left, top, right, bottom), into `out`,
-/// whose first pixel is the desktop's (x, y) and whose rows are `stride`
-/// bytes apart: the desktop colour, then bottom to top each window's
-/// shadow and pixels.
-fn paint(
-    windows: &BTreeMap<u32, Window>,
-    order: &[u32],
-    out: &mut [u8],
-    (x0, y0, stride): (i32, i32, usize),
-    (left, top, right, bottom): (i32, i32, i32, i32),
-) {
-    let at = |x: i32, y: i32| (y - y0) as usize * stride + (x - x0) as usize * 4;
-    for y in top..bottom {
-        for pixel in out[at(left, y)..at(right, y)].chunks_exact_mut(4) {
-            pixel.copy_from_slice(&scene::DESKTOP_BGRA);
-        }
-    }
-    for id in order {
-        let window = &windows[id];
-        if let Some(outline @ (l, t, r, b)) = window.shadow {
-            for y in top.max(t)..bottom.min(b + SHADOW) {
-                for x in left.max(l)..right.min(r + SHADOW) {
-                    let alpha = scene::shadow(outline, x, y);
-                    if alpha > 0 {
-                        blend(&mut out[at(x, y)..at(x, y) + 4], &[0, 0, 0, alpha], true);
-                    }
-                }
-            }
-        }
-        let l = left.max(window.x);
-        let t = top.max(window.y);
-        let r = right.min(window.x + window.width as i32);
-        let b = bottom.min(window.y + window.height as i32);
-        if l >= r || t >= b {
-            continue;
-        }
-        let (gx, gy, gr, gb) = glass::strip(window);
-        let frosted = window.glass != scene::Glass::None && l < gr && gx < r && t < gb && gy < b;
-        if frosted {
-            let (x, y) = (l.max(gx), t.max(gy));
-            glass::frost(&mut out[at(x, y)..], stride, (r.min(gr) - x) as usize,
-                         (b.min(gb) - y) as usize, (x - gx, y - gy), gr - gx, window.glass);
-        }
-        for y in t..b {
-            let glass_row = frosted && (gy..gb).contains(&y);
-            if !window.alpha && !glass_row {
-                let source = ((y - window.y) as usize * window.width + (l - window.x) as usize) * 4;
-                out[at(l, y)..at(r, y)]
-                    .copy_from_slice(&window.bgra[source..source + (r - l) as usize * 4]);
-                continue;
-            }
-            let marker = if window.glass == scene::Glass::Dark && y >= gy + scene::TITLE_HEIGHT {
-                scene::DARK_FILL
-            } else {
-                scene::TITLE_FILL
-            };
-            let fill = glass::fill(window.format, marker);
-            for x in l..r {
-                let source = ((y - window.y) as usize * window.width + (x - window.x) as usize) * 4;
-                if glass_row && (gx..gr).contains(&x)
-                    && window.bgra[source..source + 4] == fill {
-                    continue;
-                }
-                blend(
-                    &mut out[at(x, y)..at(x, y) + 4],
-                    &window.bgra[source..source + 4],
-                    window.alpha,
-                );
-            }
-        }
-        if let Some(overlay) = &window.overlay {
-            overlay.paint(window, out, stride, (x0, y0), (l, t, r, b));
-        }
-    }
-}
-
-fn blend(dest: &mut [u8], source: &[u8], alpha: bool) {
-    if !alpha || source[3] == 255 {
-        dest.copy_from_slice(source);
-        dest[3] = 255;
-    } else if source[3] != 0 {
-        for channel in 0..3 {
-            let v = dest[channel] as u32 * (255 - source[3] as u32) + 128;
-            dest[channel] = (source[channel] as u32 + ((v + (v >> 8)) >> 8)).min(255) as u8;
-        }
     }
 }
 
@@ -1038,6 +968,18 @@ fn canvas(width: u64, height: u64) -> bool {
 }
 
 #[cfg(test)]
+impl Model {
+    pub fn scene_revision(&self) -> u32 {
+        self.scene_revision
+    }
+
+    /// The next frame composes every pixel again.
+    pub fn recompose(&mut self) {
+        self.damage(self.canvas());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::Rect;
 
@@ -1045,7 +987,7 @@ mod tests {
     fn rectangle_hash_matches_golden_rgb_without_allocating_a_canvas_or_consuming_damage() {
         let model = crate::tests::golden();
         let before = model.clone();
-        let expected = include_bytes!("../../../apple/Tests/RDCoreTests/Fixtures/golden.bgra");
+        let expected = include_bytes!("../tests/support/golden.bgra");
         for (x, y, width, height) in [
             (0, 0, 1, 1),
             (43, 17, 13, 11),
@@ -1109,7 +1051,7 @@ mod tests {
         };
         model.frame(|f| assert_eq!(f.dirty, Some(full))).unwrap();
         model.frame(|f| assert_eq!(f.dirty, None)).unwrap();
-        model.damage(70, 40, 10, 10);
+        model.damage((70, 40, 80, 50));
         model.snapshot(|_| ()).unwrap();
         let block = Rect {
             x: 64,

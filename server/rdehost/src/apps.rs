@@ -713,30 +713,30 @@ fn expire_force_quits(pending: &mut ForceQuits, now: Instant) -> Option<Instant>
 }
 
 /// The kit's colours as a KDE colour scheme, exact in RGB565 like the GTK theme:
-/// white views, pale buttons, a light blue selection and the frame's blue.
+/// a pale frame, white views and buttons, and one blue accent.
 /// Fusion is Qt's own style, so it is always there.
 fn kde_colors() -> String {
     let mut text = String::from(concat!(
         "[General]\nColorScheme=RMDE\nName=RMDE\n\n",
         "[KDE]\nwidgetStyle=Fusion\nAnimationDurationFactor=0\n\n",
-        "[WM]\nactiveBackground=255,255,255\nactiveBlend=0,101,189\nactiveForeground=24,24,24\n",
-        "inactiveBackground=255,255,255\ninactiveBlend=173,174,173\ninactiveForeground=99,97,99\n",
+        "[WM]\nactiveBackground=239,243,247\nactiveBlend=49,109,239\nactiveForeground=24,28,33\n",
+        "inactiveBackground=239,243,247\ninactiveBlend=189,199,206\ninactiveForeground=99,109,123\n",
     ));
     for (group, background, foreground) in [
-        ("Window", "255,255,255", "24,24,24"),
-        ("View", "255,255,255", "24,24,24"),
-        ("Button", "247,247,247", "24,24,24"),
-        ("Header", "255,255,255", "24,24,24"),
-        ("Selection", "206,227,247", "24,24,24"),
-        ("Tooltip", "255,255,255", "24,24,24"),
-        ("Complementary", "33,32,33", "255,255,255"),
+        ("Window", "239,243,247", "24,28,33"),
+        ("View", "255,255,255", "24,28,33"),
+        ("Button", "255,255,255", "24,28,33"),
+        ("Header", "239,243,247", "24,28,33"),
+        ("Selection", "206,227,255", "24,28,33"),
+        ("Tooltip", "255,255,255", "24,28,33"),
+        ("Complementary", "24,28,41", "255,255,255"),
     ] {
         text += &format!(
             "\n[Colors:{group}]\nBackgroundNormal={background}\nBackgroundAlternate={background}\n\
-             ForegroundNormal={foreground}\nForegroundInactive=99,97,99\nForegroundActive=0,101,189\n\
-             ForegroundLink=0,101,189\nForegroundVisited=107,65,165\nForegroundNegative=198,44,24\n\
-             ForegroundNeutral=231,162,33\nForegroundPositive=0,146,0\n\
-             DecorationFocus=0,101,189\nDecorationHover=0,101,189\n"
+             ForegroundNormal={foreground}\nForegroundInactive=99,109,123\nForegroundActive=49,109,239\n\
+             ForegroundLink=49,109,239\nForegroundVisited=107,65,165\nForegroundNegative=214,48,49\n\
+             ForegroundNeutral=231,154,33\nForegroundPositive=74,190,107\n\
+             DecorationFocus=49,109,239\nDecorationHover=189,199,206\n"
         );
     }
     text

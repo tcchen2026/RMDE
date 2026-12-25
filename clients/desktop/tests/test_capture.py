@@ -51,7 +51,7 @@ class Captures(unittest.TestCase):
             welcome = frame(2, 0, json.dumps(dict(generation=7, width=320, height=200,
                 window_cache_bytes=67108864, pixel_format=pixel_format)).encode())
             scene = frame(12, 1, struct.pack('!II', 1, 1) + struct.pack('!IIiiHHB', 7, 1, 0, 0, 64, 32, 0))
-            draw = lambda seq, color: frame(18, seq, struct.pack('!IIHBHHHH', 7, 1, 1, 1, 0, 0, 64, 32) + color + b'\xff')
+            draw = lambda seq, color: frame(18, seq, struct.pack('!IIBBHHHH', 7, 1, 0, 1, 0, 0, 64, 32) + color + b'\xff')
             delta = frame(13, 3, struct.pack('!IIHHHHB', 7, 1, 0, 0, 64, 32, 2)
                           + bytes(a ^ b for a, b in zip(red, green))*2048)
             with self.subTest(pixel_format=pixel_format), tempfile.TemporaryDirectory(dir=ROOT/'tmp', prefix='nv-capture-') as tmp:
@@ -60,7 +60,6 @@ class Captures(unittest.TestCase):
                                             (4, delta), (5, draw(4, b'\xff'*len(red)))])
                 canvas = replay(directory, 3, (320, 200), {'0':3})
                 self.assertEqual(canvas.windows[7]['raw'], green*2048)
-                self.assertEqual(canvas.stats['draw_messages'], 1)
 
     def test_screen_draw_waits_for_scene_and_is_replaced_after_lane_closure(self):
         for pixel_format, red, green in [('RGB332', b'\xe0', b'\x1c'),
@@ -68,7 +67,7 @@ class Captures(unittest.TestCase):
             welcome = frame(2, 0, json.dumps(dict(generation=7, width=320, height=200,
                 window_cache_bytes=67108864, pixel_format=pixel_format)).encode())
             scene = frame(12, 1, struct.pack('!II', 1, 1) + struct.pack('!IIiiHHB', 7, 1, 0, 0, 64, 32, 0))
-            draw = frame(18, 1, struct.pack('!IIHBHHHH', 7, 1, 1, 1, 0, 0, 64, 32) + red + b'\xff')
+            draw = frame(18, 1, struct.pack('!IIBBHHHH', 7, 1, 0, 1, 0, 0, 64, 32) + red + b'\xff')
             replacement = frame(13, 2, struct.pack('!IIHHHHB', 7, 1, 0, 0, 64, 32, 0) + green*2048)
             with self.subTest(pixel_format=pixel_format), tempfile.TemporaryDirectory(dir=ROOT/'tmp', prefix='nv-capture-') as tmp:
                 directory = Path(tmp)

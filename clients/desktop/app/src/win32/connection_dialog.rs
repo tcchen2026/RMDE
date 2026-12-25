@@ -330,7 +330,7 @@ impl State {
         }
         let buttons = fonts.px(if self.options.get() { OPTIONS_BOTTOM } else { COMPACT_BOTTOM });
         let banner = fonts.px(BANNER);
-        ui::fill(hdc, RECT { bottom: banner, ..client }, self.brushes.get(ui::ACCENT));
+        ui::fill(hdc, RECT { bottom: banner, ..client }, self.brushes.get(ui::SHELL));
         ui::fill(hdc, RECT { top: banner, bottom: buttons, ..client }, self.brushes.get(ui::WHITE));
         ui::fill(hdc, RECT { top: buttons, bottom: buttons + 1, ..client }, self.brushes.get(ui::LINE));
         ui::fill(hdc, RECT { top: buttons + 1, ..client }, self.brushes.get(ui::PANEL));

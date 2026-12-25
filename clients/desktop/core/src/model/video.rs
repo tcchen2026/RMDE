@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Each reader owns its native decoder. Only the active stream identity and
 //! fully decoded overlays live under the shared connection lock.
-use super::{Model, Window};
+use super::{Bounds, Model, Target};
 use rdproto::{
     video::{self, Fragment, Region, Stream},
     wire::{Packet, Result},
@@ -47,15 +47,12 @@ impl Overlay {
 
     pub(super) fn paint(
         &self,
-        window: &Window,
-        out: &mut [u8],
-        stride: usize,
-        origin: (i32, i32),
-        clip: (i32, i32, i32, i32),
+        (x, y): (i32, i32),
+        target: &mut Target,
+        (l, t, right, bottom): Bounds,
     ) {
         let r = self.region;
-        let (x, y) = (window.x + i32::from(r.x), window.y + i32::from(r.y));
-        let (l, t, right, bottom) = clip;
+        let (x, y) = (x + i32::from(r.x), y + i32::from(r.y));
         let left = l.max(x);
         let right = right.min(x + i32::from(r.width));
         if left >= right {
@@ -74,9 +71,9 @@ impl Overlay {
                 };
                 if full || self.covered[sy / 32 * usize::from(r.width.div_ceil(64)) + sx / 64] {
                     let src = (sy * r.width as usize + sx) * 4;
-                    let dst = (row - origin.1) as usize * stride + (col - origin.0) as usize * 4;
+                    let dst = target.at(col, row);
                     let n = (end - col) as usize * 4;
-                    out[dst..dst + n].copy_from_slice(&self.pixels[src..src + n]);
+                    target.out[dst..dst + n].copy_from_slice(&self.pixels[src..src + n]);
                 }
                 col = end;
             }
@@ -276,7 +273,7 @@ impl Model {
         let x = window.x + i32::from(region.x);
         let y = window.y + i32::from(region.y);
         window.overlay = Some(Overlay::new(region, pixels));
-        self.damage(x, y, region.width as usize, region.height as usize);
+        self.damage_at((x, y), region.width as usize, region.height as usize);
         Ok(())
     }
 }

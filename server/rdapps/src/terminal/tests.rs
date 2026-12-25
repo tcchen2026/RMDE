@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
+use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use rdproto::draw::{size, Op};
@@ -18,22 +19,25 @@ use std::{
     os::fd::AsRawFd,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
+    time::Instant,
 };
 
+fn blank(w: i32, h: i32) -> Terminal {
+    Terminal::with(Tab::empty(grid_size(w, h)), w, h)
+}
 fn empty(cols: i32, rows: i32) -> (Terminal, Canvas) {
-    let (cw, ch) = cell();
-    let (w, h) = (ox() + cols * cw + BORDER, rows * ch + oy() + BORDER);
-    (Terminal::empty(w, h), Canvas::new(w, h))
+    let (w, h) = window_size(cols, rows);
+    (blank(w, h), Canvas::new(w, h))
 }
 fn feed(app: &mut Terminal, bytes: &[u8]) {
-    app.feed(bytes, &mut Context::default());
+    app.tabs[0].feed(bytes, &mut Context::default());
 }
 fn text(app: &Terminal) -> String {
-    (0..app.term.screen_lines())
+    (0..app.tabs[0].term.screen_lines())
         .map(|y| {
-            (0..app.term.columns())
+            (0..app.tabs[0].term.columns())
                 .filter_map(|x| {
-                    let c = &app.term.grid()[Line(y as i32)][Column(x)];
+                    let c = &app.tabs[0].term.grid()[Line(y as i32)][Column(x)];
                     (!c.flags.contains(Flags::WIDE_CHAR_SPACER)).then_some(c.c)
                 })
                 .collect::<String>()
@@ -49,42 +53,36 @@ fn event(app: &mut Terminal, event: Event) -> Context {
     cx
 }
 fn pending(app: &mut Terminal) -> Vec<u8> {
-    app.pending.drain(..).collect()
+    app.tabs[0].pending.drain(..).collect()
 }
-fn fresh_matches(app: &Terminal, canvas: &Canvas) {
-    let mut fresh = Canvas::new(canvas.size().0, canvas.size().1);
-    let mut bar = TitleBar::new(&app.title).with_icon(rdui::widgets::Icon::Terminal);
-    bar.set_active(app.focused);
-    bar.layout(canvas.size().0, canvas.size().1);
-    bar.paint(&mut fresh);
-    render::Painter::default().paint(&app.term, app.focused, &mut fresh);
-    assert_eq!(
-        canvas.raw(),
-        fresh.raw(),
-        "incremental drawing differs from full repaint"
-    );
+fn fresh_matches(app: &mut Terminal, canvas: &Canvas) {
+    let (width, height) = canvas.size();
+    let mut fresh = Canvas::with_glass(width, height, canvas.glass());
+    event(app, Event::Resize { width, height });
+    app.paint(&mut fresh);
+    assert!(canvas.raw() == fresh.raw(), "incremental drawing differs from full repaint");
 }
 
 #[test]
-fn partial_cells_and_default_background_follow_glass_but_ansi_black_stays_solid() {
-    let (w, h) = (ox() + 30 * cell().0 + BORDER + 3, oy() + 9 * cell().1 + BORDER + 5);
-    let mut term = Terminal::empty(w, h);
-    let mut canvas = Canvas::new(w, h);
+fn the_default_ground_is_glass_to_the_edges_but_ansi_black_stays_solid() {
+    let (w, h) = window_size(30, 9);
+    let (w, h) = (w + 3, h + 5);
+    let mut term = blank(w, h);
     feed(&mut term, b"\x1b[48;2;0;0;0m \x1b[0m");
-    let pixel = |canvas: &Canvas, x: i32, y: i32| {
-        let start = ((y * w + x) * 2) as usize;
-        u16::from_le_bytes(canvas.raw()[start..start + 2].try_into().unwrap())
-    };
-    for enabled in [false, true, false] {
-        canvas.set_glass(enabled);
+    for glass in [Glass::None, Glass::Dark] {
+        let mut canvas = Canvas::with_glass(w, h, glass);
+        event(&mut term, Event::Resize { width: w, height: h });
         term.paint(&mut canvas);
-        let bg = if enabled { rdproto::scene::DARK_FILL } else { palette::BACKGROUND };
-        assert_eq!(pixel(&canvas, ox(), oy()), 0);
-        assert_eq!(pixel(&canvas, ox() + 3 * cell().0, oy()), bg);
-        assert_eq!(pixel(&canvas, w - 2, oy() + cell().1), bg);
-        assert_eq!(pixel(&canvas, ox(), h - 2), bg);
-        assert_eq!(pixel(&canvas, w - 2, h - 2), bg);
-        assert_eq!(canvas.material() == rdproto::scene::Glass::Dark, enabled);
+        let step = if canvas.alpha() { 3 } else { 2 };
+        let pixel = |x: i32, y: i32| {
+            let p = &canvas.raw()[(y * w + x) as usize * step..][..step];
+            (u16::from_le_bytes([p[0], p[1]]), p.get(2).copied().unwrap_or(255))
+        };
+        let ground = if glass == Glass::Dark { (0, 0) } else { (palette::BACKGROUND, 255) };
+        assert_eq!(pixel(ox(), oy()), (0, 255));
+        for (x, y) in [(ox() + 3 * cell().0, oy()), (w - 2, oy() + cell().1), (ox(), h - 2), (w - 2, h - 2), (1, oy())] {
+            assert_eq!(pixel(x, y), ground, "{x} {y}");
+        }
     }
 }
 
@@ -101,7 +99,7 @@ fn echo_costs_less_than_a_hundred_bytes_and_idle_paints_nothing() {
     println!("N1 echo: {bytes} bytes, {} ops", ops.len());
     assert!(bytes < 100, "{bytes}: {ops:?}");
     assert_eq!(dirty, None);
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
     app.paint(&mut canvas);
     assert_eq!(canvas.take(), (vec![], None));
 }
@@ -132,7 +130,7 @@ fn seq_1000_uses_copy_and_new_rows() {
     assert_eq!(copies, 977);
     assert!(bytes < 100_000);
     assert!(text(&app).contains("1000"));
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
 }
 
 #[test]
@@ -155,13 +153,13 @@ fn scroll_inside_a_region_preserves_outside_rows_and_cursor_pixels() {
     );
     assert_eq!(text(&app).lines().next(), Some("top"));
     assert_eq!(text(&app).lines().nth(6), Some("bottom"));
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
     event(&mut app, Event::Focus(false));
     app.paint(&mut canvas);
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
     feed(&mut app, b"\x1b[3;1H\x1bM");
     app.paint(&mut canvas);
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
 }
 
 #[test]
@@ -170,54 +168,55 @@ fn alternate_screen_dec_graphics_wide_cells_and_attributes() {
     feed(&mut app, "main 中文\x1b(0lqqk\x1b(B".as_bytes());
     let before = text(&app);
     assert!(before.contains("main 中文┌──┐"));
-    assert!(app.term.grid()[Line(0)][Column(5)]
+    assert!(app.tabs[0].term.grid()[Line(0)][Column(5)]
         .flags
         .contains(Flags::WIDE_CHAR));
     app.paint(&mut canvas);
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
     feed(&mut app, b"\x1b[?1049h\x1b[31;1;4mALT\x1b[7m inverse");
     app.paint(&mut canvas);
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
     assert!(!text(&app).contains("main"));
     feed(&mut app, b"\x1b[?1049l");
     app.paint(&mut canvas);
     assert_eq!(text(&app), before);
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
     feed(&mut app, "\x1b[1;6H\x1b[4m文\x1b[1;10H".as_bytes());
     app.paint(&mut canvas);
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
     feed(&mut app, b"\x1b[1;6H");
     app.paint(&mut canvas);
     feed(&mut app, b"\x1b[1;10H");
     app.paint(&mut canvas);
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
 }
 
 #[test]
-fn colors_round_to_rgb332_and_bold_brightens_only_basic_colors() {
+fn colors_keep_16_bits_and_bold_brightens_only_basic_ones() {
+    let none = alacritty_terminal::term::color::Colors::default();
     assert_eq!(
-        palette::color(Color::Named(NamedColor::Foreground), false),
+        palette::color(Color::Named(NamedColor::Foreground), false, &none),
         palette::FOREGROUND
     );
     assert_eq!(
-        palette::color(Color::Named(NamedColor::Background), false),
+        palette::color(Color::Named(NamedColor::Background), false, &none),
         palette::BACKGROUND
     );
     for i in 0..8 {
         assert_eq!(
-            palette::color(Color::Indexed(i), true),
-            palette::indexed(i as usize + 8)
+            palette::color(Color::Indexed(i), true, &none),
+            palette::indexed(i as usize + 8, &none)
         );
     }
     for i in 8..=255 {
         assert_eq!(
-            palette::color(Color::Indexed(i), true),
-            palette::indexed(i as usize)
+            palette::color(Color::Indexed(i), true, &none),
+            palette::indexed(i as usize, &none)
         );
     }
     // True colour keeps 16-bit precision: within a step of each channel.
     for (r, g, b) in (0..=255u8).map(|n| (n, 255 - n, n / 2)) {
-        let c = palette::expand(palette::color(Color::Spec(Rgb { r, g, b }), false));
+        let c = palette::expand(palette::color(Color::Spec(Rgb { r, g, b }), false, &none));
         assert!(c.r.abs_diff(r) <= 4 && c.g.abs_diff(g) <= 2 && c.b.abs_diff(b) <= 4, "{r} {g} {b}");
     }
 }
@@ -292,19 +291,18 @@ fn press(app: &mut Terminal, key: Key) {
 }
 
 fn confirm_paste(app: &mut Terminal) {
-    assert!(app.paste_dialog.is_some() && app.pending.is_empty());
+    assert!(app.dialog.is_some() && app.tabs[0].pending.is_empty());
     assert_eq!(app.ime(), None);
     press(app, Key::Tab);
     press(app, Key::Enter);
-    assert!(app.paste_dialog.is_none());
+    assert!(app.dialog.is_none());
 }
 
 #[test]
 fn paste_input_titles_queries_and_ime() {
     let (mut app, _) = empty(80, 24);
-    let mut cx = Context::default();
-    app.feed(b"\x1b]0;build\x07\x1b[2;4H\x1b[6n", &mut cx);
-    assert_eq!(cx.title.as_deref(), Some("build"));
+    feed(&mut app, b"\x1b]0;build\x07\x1b[2;4H\x1b[6n");
+    assert_eq!(event(&mut app, Event::Wake).title.as_deref(), Some("build"));
     assert_eq!(app.title(), "build");
     assert_eq!(pending(&mut app), b"\x1b[2;4R");
     assert_eq!(
@@ -347,9 +345,9 @@ fn paste_confirmation_checks_line_breaks_and_utf8_bytes_and_defaults_to_cancel()
     let (mut app, _) = empty(80, 24);
     for text in ["\n", "a\nb", "a\rb", "a\r\n", "a\u{85}b", "a\u{2028}b", "a\u{2029}b"] {
         event(&mut app, Event::Paste(text.into()));
-        assert!(app.paste_dialog.is_some(), "{text:?}");
+        assert!(app.dialog.is_some(), "{text:?}");
         press(&mut app, Key::Enter);
-        assert!(app.paste_dialog.is_none() && app.pending.is_empty());
+        assert!(app.dialog.is_none() && app.tabs[0].pending.is_empty());
     }
     let limit = "界".repeat(1365) + "x";
     assert_eq!(limit.len(), 4096);
@@ -357,9 +355,9 @@ fn paste_confirmation_checks_line_breaks_and_utf8_bytes_and_defaults_to_cancel()
     assert_eq!(pending(&mut app), limit.as_bytes());
     let big = limit + "y";
     event(&mut app, Event::Paste(big.clone()));
-    assert!(app.paste_dialog.is_some());
+    assert!(app.dialog.is_some());
     press(&mut app, Key::Escape);
-    assert!(app.paste_dialog.is_none() && app.pending.is_empty());
+    assert!(app.dialog.is_none() && app.tabs[0].pending.is_empty());
     event(&mut app, Event::Paste(big.clone()));
     event(&mut app, Event::Paste("different clipboard".into()));
     event(&mut app, Event::Input("unrelated input".into()));
@@ -377,29 +375,29 @@ fn pending_paste_survives_output_and_resize_but_not_focus_loss_or_detach() {
     feed(&mut app, &b"output\r\n".repeat(40));
     app.paint(&mut canvas);
     assert_eq!(canvas.raw(), visible);
-    let (width, height) = (40 * cell().0, 10 * cell().1);
-    canvas.resize(width, height);
+    let (width, height) = (40 * cell().0, 14 * cell().1);
+    canvas.restart(width, height, Glass::None);
     event(&mut app, Event::Resize { width, height });
     app.paint(&mut canvas);
-    let rect = app.paste_dialog.as_ref().unwrap().0.rect;
+    let rect = app.dialog.as_ref().unwrap().0.rect;
     assert_eq!(rect.intersect(app.content()), Some(rect));
     let (x, y) = (rect.x + rect.w - 6 * cell().0, rect.y + rect.h - 20);
     let button = Button::Left;
-    event(&mut app, Event::Down { x, y, button, clicks: 1 });
+    event(&mut app, Event::Down { x, y, button, clicks: 1, mods: Mods::default() });
     event(&mut app, Event::CancelPaste);
     event(&mut app, Event::Up { x, y, button });
-    assert!(app.paste_dialog.is_none() && app.pending.is_empty());
+    assert!(app.dialog.is_none() && app.tabs[0].pending.is_empty());
     app.paint(&mut canvas);
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
 
     event(&mut app, Event::Paste("a\nb".into()));
     event(&mut app, Event::Focus(false));
     event(&mut app, Event::Paste("late reply".into()));
-    assert!(app.paste_dialog.is_none() && app.pending.is_empty());
+    assert!(app.dialog.is_none() && app.tabs[0].pending.is_empty());
     event(&mut app, Event::Focus(true));
     event(&mut app, Event::Paste("a\nb".into()));
-    event(&mut app, Event::Down { x, y, button, clicks: 1 });
-    assert!(app.pending.is_empty());
+    event(&mut app, Event::Down { x, y, button, clicks: 1, mods: Mods::default() });
+    assert!(app.tabs[0].pending.is_empty());
     event(&mut app, Event::Up { x, y, button });
     assert_eq!(pending(&mut app), b"a\rb".to_vec());
     assert!(app.ime().is_some());
@@ -412,22 +410,22 @@ fn right_click_copies_once_then_pastes_through_the_terminal() {
     let (x, y) = (ox() + 1, oy() + 1);
     let right = |app: &mut Terminal| {
         let button = Button::Right;
-        let down = event(app, Event::Down { x, y, button, clicks: 1 });
+        let down = event(app, Event::Down { x, y, button, clicks: 1, mods: Mods::default() });
         let up = event(app, Event::Up { x, y, button });
         assert!(up.copy.is_none() && !up.paste);
         down
     };
     let button = Button::Left;
     let end = x + 10 * cell().0;
-    event(&mut app, Event::Down { x, y, button, clicks: 1 });
+    event(&mut app, Event::Down { x, y, button, clicks: 1, mods: Mods::default() });
     event(&mut app, Event::Move { x: end, y });
     event(&mut app, Event::Up { x: end, y, button });
     app.paint(&mut canvas);
     let copy = right(&mut app);
     assert_eq!(copy.copy.as_deref(), Some("hello 世界"));
-    assert!(!copy.paste && app.term.selection.is_none());
+    assert!(!copy.paste && app.tabs[0].term.selection.is_none());
     app.paint(&mut canvas);
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
 
     let paste = right(&mut app);
     assert!(paste.copy.is_none() && paste.paste);
@@ -435,10 +433,10 @@ fn right_click_copies_once_then_pastes_through_the_terminal() {
     event(&mut app, Event::Paste(copy.copy.unwrap()));
     assert_eq!(pending(&mut app), "\x1b[200~hello 世界\x1b[201~".as_bytes());
 
-    event(&mut app, Event::Down { x, y, button, clicks: 1 });
+    event(&mut app, Event::Down { x, y, button, clicks: 1, mods: Mods::default() });
     event(&mut app, Event::Up { x, y, button });
     assert!(right(&mut app).paste);
-    event(&mut app, Event::Down { x, y, button, clicks: 2 });
+    event(&mut app, Event::Down { x, y, button, clicks: 2, mods: Mods::default() });
     event(&mut app, Event::Up { x, y, button });
     assert_eq!(right(&mut app).copy.as_deref(), Some("hello"));
 }
@@ -448,11 +446,11 @@ fn right_click_respects_the_title_bar_and_application_mouse_reporting() {
     let (mut app, _) = empty(32, 4);
     let (x, y) = (ox() + 1, oy() + 1);
     let button = Button::Right;
-    let title = event(&mut app, Event::Down { x, y: oy() - 1, button, clicks: 1 });
+    let title = event(&mut app, Event::Down { x, y: oy() - 1, button, clicks: 1, mods: Mods::default() });
     assert!(title.copy.is_none() && !title.paste);
     feed(&mut app, b"\x1b[?1002h\x1b[?1006h");
     for input in [
-        Event::Down { x, y, button, clicks: 1 },
+        Event::Down { x, y, button, clicks: 1, mods: Mods::default() },
         Event::Move { x: x + cell().0, y },
         Event::Up { x: x + cell().0, y, button },
     ] {
@@ -461,7 +459,7 @@ fn right_click_respects_the_title_bar_and_application_mouse_reporting() {
     }
     assert_eq!(pending(&mut app), b"\x1b[<2;1;1M\x1b[<34;2;1M\x1b[<2;2;1m");
     feed(&mut app, b"\x1b[?1002l");
-    assert!(event(&mut app, Event::Down { x, y, button, clicks: 1 }).paste);
+    assert!(event(&mut app, Event::Down { x, y, button, clicks: 1, mods: Mods::default() }).paste);
 }
 
 #[test]
@@ -477,6 +475,7 @@ fn selection_copy_double_click_and_sgr_mouse_drag() {
             y,
             button: Button::Left,
             clicks: 2,
+            mods: Mods::default(),
         },
     );
     event(
@@ -510,6 +509,7 @@ fn selection_copy_double_click_and_sgr_mouse_drag() {
             y,
             button: Button::Left,
             clicks: 1,
+            mods: Mods::default(),
         },
     );
     event(&mut app, Event::Move { x: ox() + 3 * cw, y });
@@ -523,7 +523,7 @@ fn selection_copy_double_click_and_sgr_mouse_drag() {
     );
     assert_eq!(copy(&mut app).as_deref(), Some("hel"));
     app.paint(&mut canvas);
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
     feed(&mut app, b"\x1b[?1002h\x1b[?1006h");
     event(
         &mut app,
@@ -532,6 +532,7 @@ fn selection_copy_double_click_and_sgr_mouse_drag() {
             y,
             button: Button::Left,
             clicks: 1,
+            mods: Mods::default(),
         },
     );
     event(&mut app, Event::Move { x: ox() + 2 * cw, y });
@@ -552,7 +553,7 @@ fn history_is_bounded_and_typing_returns_to_the_bottom() {
     for i in 0..5_050 {
         feed(&mut app, format!("{i}\r\n").as_bytes());
     }
-    assert_eq!(app.term.grid().history_size(), 5_000);
+    assert_eq!(app.tabs[0].term.grid().history_size(), 5_000);
     println!(
         "N1 cell size: {} bytes",
         std::mem::size_of::<alacritty_terminal::term::cell::Cell>()
@@ -563,9 +564,10 @@ fn history_is_bounded_and_typing_returns_to_the_bottom() {
             x: 0,
             y: oy(),
             lines: -3,
+            mods: Mods::default(),
         },
     );
-    assert_eq!(app.term.grid().display_offset(), 3);
+    assert_eq!(app.tabs[0].term.grid().display_offset(), 3);
     event(
         &mut app,
         Event::Key {
@@ -577,7 +579,7 @@ fn history_is_bounded_and_typing_returns_to_the_bottom() {
             text: None,
         },
     );
-    assert_eq!(app.term.grid().display_offset(), 27);
+    assert_eq!(app.tabs[0].term.grid().display_offset(), 27);
     event(
         &mut app,
         Event::Key {
@@ -586,7 +588,7 @@ fn history_is_bounded_and_typing_returns_to_the_bottom() {
             text: Some("x".into()),
         },
     );
-    assert_eq!(app.term.grid().display_offset(), 0);
+    assert_eq!(app.tabs[0].term.grid().display_offset(), 0);
     assert_eq!(pending(&mut app), b"x");
     feed(&mut app, b"\x1b[?1049h\x1b[?1h");
     event(
@@ -594,7 +596,8 @@ fn history_is_bounded_and_typing_returns_to_the_bottom() {
         Event::Wheel {
             x: 0,
             y: oy(),
-            lines: 1,
+            lines: 3,
+            mods: Mods::default(),
         },
     );
     assert_eq!(pending(&mut app), b"\x1bOB\x1bOB\x1bOB");
@@ -609,13 +612,14 @@ fn mouse_reporting_receives_wheel_buttons_in_both_screens() {
         if alternate {
             feed(&mut app, b"\x1b[?1049h");
         }
-        for (lines, code) in [(-2, 64), (2, 65)] {
+        for (lines, code) in [(-6, 64), (6, 65)] {
             event(
                 &mut app,
                 Event::Wheel {
                     x: ox() + cw,
                     y: oy() + ch,
                     lines,
+                    mods: Mods::default(),
                 },
             );
             assert_eq!(
@@ -629,13 +633,14 @@ fn mouse_reporting_receives_wheel_buttons_in_both_screens() {
         if !alternate {
             feed(&mut app, b"\x1b[?1049l");
         }
-        for (lines, code) in [(-1, 64), (1, 65)] {
+        for (lines, code) in [(-3, 64), (3, 65)] {
             event(
                 &mut app,
                 Event::Wheel {
                     x: ox() + cw,
                     y: oy() + ch,
                     lines,
+                    mods: Mods::default(),
                 },
             );
             assert_eq!(pending(&mut app), [27, b'[', b'M', 32 + code, 34, 34]);
@@ -676,8 +681,8 @@ fn spawn(argv: &[&str], dir: &Path) -> Terminal {
         &argv.iter().map(OsString::from).collect::<Vec<_>>(),
         &environment(dir),
         dir,
-        ox() + cell().0 * 80 + BORDER,
-        oy() + cell().1 * 24 + BORDER,
+        window_size(80, 24).0,
+        window_size(80, 24).1,
     )
     .unwrap()
 }
@@ -688,7 +693,7 @@ fn pump_until(
 ) {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(fd) = app.fd() {
+        if let Some(fd) = app.fds().first() {
             let mut poll = libc::pollfd {
                 fd: fd.as_raw_fd(),
                 events: libc::POLLIN,
@@ -778,21 +783,21 @@ fn real_pty_has_a_controlling_terminal_resizes_and_closes_on_exit() {
     });
     assert!(text(&app).contains("red 中文"));
     assert_eq!(
-        app.term.grid()[Line(0)][Column(0)].fg,
+        app.tabs[0].term.grid()[Line(0)][Column(0)].fg,
         Color::Named(NamedColor::Red)
     );
     event(
         &mut app,
         Event::Resize {
-            width: ox() + 100 * cell().0 + BORDER,
-            height: oy() + 30 * cell().1 + BORDER,
+            width: window_size(100, 30).0,
+            height: window_size(100, 30).1,
         },
     );
     event(&mut app, Event::Input("\n".into()));
     pump_until(&mut app, Duration::from_secs(5), |app, cx| {
         cx.close && text(app).contains("30 100")
     });
-    assert!(app.fd().is_none());
+    assert!(app.fds().is_empty());
     let mut canvas = Canvas::new(app.size.0, app.size.1);
     app.paint(&mut canvas);
     fs::write(dir.join("colors-wide-resize.ppm"), canvas.to_ppm()).unwrap();
@@ -842,12 +847,12 @@ fn a_flood_is_bounded_per_read_event_and_does_not_paint() {
     canvas.take();
     let mut previous = 0;
     pump_until(&mut app, Duration::from_secs(10), |app, cx| {
-        let grid = app.term.grid();
+        let grid = app.tabs[0].term.grid();
         let printed = (grid.history_size() + grid.cursor.point.line.0 as usize) * grid.columns()
             + grid.cursor.point.column.0
             + usize::from(grid.cursor.input_needs_wrap);
         assert!(
-            printed - previous <= IO_BUDGET,
+            printed - previous <= tab::IO_BUDGET,
             "one event read {} bytes",
             printed - previous
         );
@@ -860,17 +865,17 @@ fn a_flood_is_bounded_per_read_event_and_does_not_paint() {
     assert_eq!(canvas.take(), (vec![], None));
     app.paint(&mut canvas);
     assert!(!canvas.take().0.is_empty());
-    fresh_matches(&app, &canvas);
+    fresh_matches(&mut app, &canvas);
 }
 
 #[test]
 fn synchronized_output_waits_for_its_end_and_schedules_a_deadline() {
     let (mut app, _) = empty(80, 24);
     let mut cx = Context::default();
-    app.feed(b"before\x1b[?2026h after", &mut cx);
+    app.tabs[0].feed(b"before\x1b[?2026h after", &mut cx);
     assert!(cx.wake_after.is_some());
     assert!(!text(&app).contains("after"));
-    app.feed(b"\x1b[?2026l", &mut cx);
+    app.tabs[0].feed(b"\x1b[?2026l", &mut cx);
     assert!(text(&app).contains("before after"));
 }
 
@@ -948,11 +953,11 @@ fn real_terminal_applications() {
             &args.iter().map(OsString::from).collect::<Vec<_>>(),
             &env,
             &dir,
-            ox() + cell().0 * 80 + BORDER,
-            oy() + cell().1 * 24 + BORDER,
+            window_size(80, 24).0,
+            window_size(80, 24).1,
         )
         .unwrap();
-        assert_eq!((app.term.columns(), app.term.screen_lines()), (80, 24));
+        assert_eq!((app.tabs[0].term.columns(), app.tabs[0].term.screen_lines()), (80, 24));
         pump_until(&mut app, Duration::from_secs(15), |app, _| {
             text(app).contains(expected)
         });
@@ -974,8 +979,201 @@ fn real_terminal_applications() {
         fs::write(dir.join(format!("{name}.ppm")), canvas.to_ppm()).unwrap();
         fs::write(dir.join(format!("{name}.txt")), text(&app)).unwrap();
         println!("N1 {name}: rendered; {}", dir.display());
-        app.input(quit.as_bytes());
-        app.flush(&mut Context::default());
+        app.tabs[0].input(quit.as_bytes());
+        app.tabs[0].flush(&mut Context::default());
         pump_until(&mut app, Duration::from_secs(10), |_, cx| cx.close);
     }
+}
+
+#[test]
+fn text_styles_cursor_shapes_and_program_colours_draw_the_same_in_parts() {
+    let (mut app, mut canvas) = empty(40, 8);
+    feed(&mut app, "\x1b[1mbold \x1b[3mboth\x1b[0m \x1b[4:3mcurl\x1b[0m \x1b[9mstruck\x1b[0m \x1b[2mdim\x1b[0m\r\n".as_bytes());
+    feed(&mut app, "\x1b[21mdouble\x1b[0m \x1b[4m\x1b[58;2;255;0;0mred line\x1b[0m \x1b]8;;https://example.org\x07link\x1b]8;;\x07".as_bytes());
+    app.paint(&mut canvas);
+    let (ops, _) = canvas.take();
+    let styles: Vec<(u8, String)> = ops.iter().filter_map(|op| match op {
+        Op::Text { style, text, .. } => Some((*style, text.clone())),
+        _ => None,
+    }).collect();
+    assert!(styles.contains(&(rdui::BOLD, "bold".into())) && styles.contains(&(rdui::BOLD | rdui::ITALIC, "both".into())), "{styles:?}");
+    for shape in ["\x1b[4 q", "\x1b[6 q", "\x1b[?25l", "\x1b[?25h", "\x1b[2 q", "\x1b[1;2H", "\x1b]11;#102030\x07x", "\x1b]111\x07y"] {
+        feed(&mut app, shape.as_bytes());
+        app.paint(&mut canvas);
+        fresh_matches(&mut app, &canvas);
+    }
+    event(&mut app, Event::Focus(false));
+    app.paint(&mut canvas);
+    fresh_matches(&mut app, &canvas);
+}
+
+#[test]
+fn search_goes_up_the_history_and_marks_every_match() {
+    let (mut app, mut canvas) = empty(40, 10);
+    for i in 0..60 {
+        feed(&mut app, format!("line {i} a.b\r\n").as_bytes());
+    }
+    let chord = |c| Event::Key { key: Key::Char(c), mods: Mods { ctrl: true, shift: true, alt: false }, text: None };
+    event(&mut app, chord('F'));
+    event(&mut app, Event::Input("ine 4".into()));
+    let selected = |app: &Terminal| app.tab().term.selection_to_string().unwrap_or_default();
+    let row = |app: &Terminal| {
+        let range = app.tab().term.selection.as_ref().unwrap().to_range(&app.tab().term).unwrap();
+        (range.start.line.0 + app.tab().term.grid().display_offset() as i32) as usize
+    };
+    assert_eq!(selected(&app), "ine 4");
+    assert!(row(&app) >= COVERED, "not under the search bar");
+    let line = |app: &Terminal| {
+        let range = app.tab().term.selection.as_ref().unwrap().to_range(&app.tab().term).unwrap();
+        app.tab().term.bounds_to_string(range.start, alacritty_terminal::index::Point::new(range.start.line, Column(12)))
+    };
+    assert!(line(&app).starts_with("ine 49"));
+    app.paint(&mut canvas);
+    press(&mut app, Key::Enter);
+    assert!(line(&app).starts_with("ine 48"));
+    event(&mut app, Event::Key { key: Key::Enter, mods: Mods { shift: true, ..Mods::default() }, text: None });
+    assert!(line(&app).starts_with("ine 49"));
+    app.paint(&mut canvas);
+    fresh_matches(&mut app, &canvas);
+    // Every sign is plain text: "a.b" is no pattern.
+    event(&mut app, Event::Key { key: Key::Char('a'), mods: Mods { ctrl: true, ..Mods::default() }, text: None });
+    event(&mut app, Event::Input("a.b".into()));
+    assert_eq!(selected(&app), "a.b");
+    event(&mut app, Event::Input("(".into()));
+    assert_eq!(selected(&app), "");
+    assert_eq!(app.ime().map(|i| i.1), Some(Purpose::Text));
+    press(&mut app, Key::Escape);
+    assert!(app.search.is_none() && pending(&mut app).is_empty(), "the shell sees none of it");
+    app.paint(&mut canvas);
+    fresh_matches(&mut app, &canvas);
+}
+
+#[test]
+fn links_open_with_ctrl_and_only_for_the_web_and_mail() {
+    let (mut app, _) = empty(60, 6);
+    feed(&mut app, "see (https://example.org/a_(b)?q=1), or \x1b]8;;file:///etc/passwd\x07this\x1b]8;;\x07.\r\nhttps://example.org/".as_bytes());
+    let mods = Mods { ctrl: true, ..Mods::default() };
+    let mut click = |col: i32, row: i32, button| {
+        let (x, y) = (ox() + col * cell().0 + 2, oy() + row * cell().1 + 2);
+        event(&mut app, Event::Down { x, y, button, clicks: 1, mods })
+    };
+    assert_eq!(click(8, 0, Button::Left).open, [("url".to_string(), "https://example.org/a_(b)?q=1".to_string())]);
+    assert_eq!(click(19, 1, Button::Left).open, [("url".to_string(), "https://example.org/".to_string())]);
+    assert!(click(42, 0, Button::Left).open.is_empty(), "a local file under a harmless name");
+    assert!(click(1, 0, Button::Left).open.is_empty());
+    let menu = click(8, 0, Button::Right).menu.unwrap();
+    assert_eq!(menu.items[0].label, "Open link");
+}
+
+#[test]
+fn selections_grow_with_shift_scroll_past_the_edge_and_take_lines_or_blocks() {
+    let (mut app, _) = empty(30, 5);
+    for i in 0..20 {
+        feed(&mut app, format!("row {i} text\r\n").as_bytes());
+    }
+    let button = Button::Left;
+    let at = |col: i32, row: i32| (ox() + col * cell().0 + 1, oy() + row * cell().1 + 1);
+    let mut down = |col, row, clicks, mods| {
+        let (x, y) = at(col, row);
+        event(&mut app, Event::Down { x, y, button, clicks, mods });
+        event(&mut app, Event::Up { x, y, button });
+        app.tab().term.selection_to_string().unwrap_or_default()
+    };
+    assert_eq!(down(2, 0, 3, Mods::default()), "row 16 text\n");
+    down(0, 0, 1, Mods::default());
+    assert_eq!(down(3, 1, 1, Mods { shift: true, ..Mods::default() }), "row 16 text\nrow");
+    // Alt selects a rectangle.
+    let (x, y) = at(4, 0);
+    event(&mut app, Event::Down { x, y, button, clicks: 1, mods: Mods { alt: true, ..Mods::default() } });
+    let (x, y) = at(6, 1);
+    event(&mut app, Event::Move { x, y });
+    assert_eq!(app.tab().term.selection_to_string().as_deref(), Some("16\n17"));
+    // Above the grid the history follows, by a timer.
+    let cx = event(&mut app, Event::Move { x, y: 1 });
+    assert!(cx.wake_after.is_some_and(|w| w <= Duration::from_millis(50)));
+    let offset = app.tab().term.grid().display_offset();
+    assert!(event(&mut app, Event::Wake).wake_after.is_some());
+    assert!(app.tab().term.grid().display_offset() > offset);
+    event(&mut app, Event::Up { x, y: 1, button });
+    assert!(event(&mut app, Event::Wake).wake_after.is_none());
+    // Shift takes the mouse back from a program.
+    feed(&mut app, b"\x1b[?1000h\x1b[?1006h");
+    let shift = Mods { shift: true, ..Mods::default() };
+    event(&mut app, Event::Down { x, y, button, clicks: 1, mods: shift });
+    assert!(pending(&mut app).is_empty());
+}
+
+#[test]
+fn tabs_open_beside_their_shell_and_close_one_by_one() {
+    let _guard = PTY_TESTS.lock().unwrap();
+    let dir = directory("tabs");
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    // The login shell here is a script that says where it is.
+    let shell = dir.join("shell");
+    fs::write(&shell, "#!/bin/sh\nprintf '\\033]0;%s\\007' \"${PWD##*/}\"; read line; exit\n").unwrap();
+    fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut env = environment(&dir);
+    env.retain(|(k, _)| k != "SHELL");
+    env.push(("SHELL".into(), shell.clone().into_os_string()));
+    let (w, h) = window_size(80, 24);
+    let mut app = Terminal::new(&["/bin/sh".into(), "-c".into(), "cd sub; echo ready; read x".into()], &env, &dir, w, h).unwrap();
+    let mut canvas = Canvas::new(w, h);
+    app.paint(&mut canvas);
+    pump_until(&mut app, Duration::from_secs(5), |app, _| text(app).contains("ready"));
+    let chord = |c| Event::Key { key: Key::Char(c), mods: Mods { ctrl: true, shift: true, alt: false }, text: None };
+    event(&mut app, chord('T'));
+    assert_eq!((app.tabs.len(), app.active, app.fds().len()), (2, 1, 2));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.title() != "sub" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+        event(&mut app, Event::Wake);
+    }
+    app.paint(&mut canvas);
+    // Another tab: Ctrl+Tab goes round, and a click selects.
+    event(&mut app, Event::Key { key: Key::Tab, mods: Mods { ctrl: true, ..Mods::default() }, text: None });
+    assert_eq!(app.active, 0);
+    app.tabs[1].feed(b"\x07", &mut Context::default());
+    event(&mut app, Event::Wake);
+    assert_eq!(app.tabs[1].news, News::Bell);
+    app.paint(&mut canvas);
+    fresh_matches(&mut app, &canvas);
+    let click = |app: &mut Terminal, x: i32| {
+        let mut cx = event(app, Event::Down { x, y: 15, button: Button::Left, clicks: 1, mods: Mods::default() });
+        cx.close |= event(app, Event::Up { x, y: 15, button: Button::Left }).close;
+        cx
+    };
+    click(&mut app, 300);
+    assert_eq!((app.active, app.tabs[1].news), (1, News::None));
+    // The program tab asks before it ends; the idle shell doesn't.
+    assert!(!event(&mut app, Event::Close).close);
+    assert!(matches!(app.dialog, Some((_, Ask::CloseWindow))));
+    press(&mut app, Key::Escape);
+    event(&mut app, chord('W'));
+    assert_eq!((app.tabs.len(), app.active), (1, 0));
+    let cx = event(&mut app, chord('W'));
+    assert!(!cx.close && matches!(app.dialog, Some((_, Ask::CloseTab(0)))));
+    assert!(event(&mut app, Event::Key { key: Key::Enter, mods: Mods::default(), text: None }).close);
+}
+
+#[test]
+fn the_scroll_bar_reaches_the_first_line_and_clearing_forgets_it() {
+    let (mut app, mut canvas) = empty(30, 5);
+    for i in 0..100 {
+        feed(&mut app, format!("{i}\r\n").as_bytes());
+    }
+    app.paint(&mut canvas);
+    let x = canvas.size().0 - 5;
+    let button = Button::Left;
+    let bottom = canvas.size().1 - 12;
+    event(&mut app, Event::Down { x, y: bottom, button, clicks: 1, mods: Mods::default() });
+    event(&mut app, Event::Move { x, y: 0 });
+    event(&mut app, Event::Up { x, y: 0, button });
+    assert_eq!(app.tab().term.grid().display_offset(), app.tab().term.grid().history_size());
+    app.paint(&mut canvas);
+    fresh_matches(&mut app, &canvas);
+    event(&mut app, Event::Key { key: Key::Char('k'), mods: Mods { ctrl: true, shift: true, alt: false }, text: None });
+    assert_eq!(app.tab().term.grid().history_size(), 0);
+    app.paint(&mut canvas);
+    fresh_matches(&mut app, &canvas);
 }

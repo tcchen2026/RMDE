@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What the client's windows share: modeless dialogs made from an empty
 //! template (so Tab, Enter and Escape work as in any Windows dialog), the
-//! system message font at the window's DPI, the accent colours, and
+//! system message font at the window's DPI, the desktop's colours, and
 //! controls placed in 96-DPI pixels scaled to the window's DPI.
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -14,15 +14,15 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// The accent blue (#0065bd), as on the desktop and in the GTK client.
-pub const ACCENT: COLORREF = rgb(0x00, 0x65, 0xbd);
+/// The shell's slate (#181c29), as on the desktop and in the GTK client.
+pub const SHELL: COLORREF = rgb(0x18, 0x1c, 0x29);
 pub const WHITE: COLORREF = rgb(0xff, 0xff, 0xff);
 /// The pale button row, and the grey of lines and notes.
-pub const PANEL: COLORREF = rgb(0xf7, 0xf7, 0xf7);
-pub const LINE: COLORREF = rgb(0xde, 0xdf, 0xde);
-pub const MUTED: COLORREF = rgb(0x63, 0x61, 0x63);
-/// The banner's second line, a lighter blue on the accent.
-pub const BANNER_TEXT: COLORREF = rgb(0xd6, 0xe7, 0xf7);
+pub const PANEL: COLORREF = rgb(0xef, 0xf3, 0xf7);
+pub const LINE: COLORREF = rgb(0xde, 0xe3, 0xe7);
+pub const MUTED: COLORREF = rgb(0x63, 0x6d, 0x7b);
+/// The banner's second line.
+pub const BANNER_TEXT: COLORREF = rgb(0x9c, 0xaa, 0xbd);
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)

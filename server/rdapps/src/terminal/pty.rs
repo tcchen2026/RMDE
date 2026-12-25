@@ -108,6 +108,18 @@ impl Pty {
         self.master.as_fd()
     }
 
+    pub fn pid(&self) -> i32 {
+        self.child.id() as i32
+    }
+
+    /// The process group that has the terminal: the shell's own, or that of
+    /// the program it runs.
+    pub fn foreground(&self) -> Option<i32> {
+        // SAFETY: the descriptor is open; the call touches no memory.
+        let group = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        (group > 0).then_some(group)
+    }
+
     pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
         let size = libc::winsize {
             ws_row: rows,

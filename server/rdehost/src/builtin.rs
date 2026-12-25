@@ -4,7 +4,7 @@
 //! windows; their canvas is the window's pixels, which go as tiles or DRAW.
 use crate::window::Rect;
 use rdproto::draw::Op;
-use rdui::{App, Button, Canvas, Context, Event};
+use rdui::{App, Button, Canvas, Context, Event, Glass, Mods};
 use std::ffi::OsString;
 use std::os::fd::{AsRawFd, RawFd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const PREFIX: &str = "builtin:";
-/// The smallest window, in cells.
-pub const MIN_CELLS: (i32, i32) = (40, 10);
+/// The smallest window: a file list with its bars and a few rows.
+pub const MIN: (i32, i32) = (380, 240);
 
 /// What a launch needs from the session: the apps' environment, the home
 /// folder and the login shell.
@@ -36,12 +36,10 @@ pub fn terminal(argv: &[String], session: &Session, viewport: Rect) -> Result<Bu
 fn start_with_program(argv: &[String], program: Option<&[String]>, session: &Session, viewport: Rect) -> Result<Builtin, String> {
     let name = argv[0].strip_prefix(PREFIX).unwrap_or(&argv[0]);
     let arg = argv.get(1).map(PathBuf::from);
-    let (cw, ch) = rdui::cell();
-    let bar = rdui::widgets::title_height();
     let (w, h, app): (i32, i32, Box<dyn App>) = match name {
         "terminal" => {
-            // 80x24 cells under the title bar, inside the margin.
-            let (w, h) = (80 * cw + 2 * rdui::widgets::PAD, 24 * ch + bar + 2 * rdui::widgets::PAD);
+            let (w, h) = rdapps::terminal::window_size(90, 26);
+            let (w, h) = (w.min(viewport.w).max(MIN.0), h.min(viewport.h).max(MIN.1));
             let cwd = arg.unwrap_or_else(|| session.home.to_owned());
             let mut env = session.env.to_vec();
             env.retain(|(k, _)| k != "TERM" && k != "COLORTERM" && k != "SHELL");
@@ -56,22 +54,25 @@ fn start_with_program(argv: &[String], program: Option<&[String]>, session: &Ses
                 .map_err(|e| format!("Cannot start terminal program: {e}"))?;
             (w, h, Box::new(terminal))
         }
-        "notepad" => (720, 450, Box::new(rdapps::notepad::Notepad::new(arg.as_deref()))),
+        "notepad" => (780, 540, Box::new(rdapps::notepad::Notepad::new(arg.as_deref()))),
         "files" => {
             let dir = arg.unwrap_or_else(|| session.home.to_owned());
-            (720, 450, Box::new(rdapps::files::Files::new(&dir)))
+            (900, 560, Box::new(rdapps::files::Files::new(&dir)))
         }
         _ => return Err(format!("no built-in app {name}")),
     };
-    let (w, h) = (w.min(viewport.w).max(MIN_CELLS.0 * cw), h.min(viewport.h).max(MIN_CELLS.1 * ch));
+    let (w, h) = (w.min(viewport.w).max(MIN.0), h.min(viewport.h).max(MIN.1));
     Ok(Builtin::new(app, w, h))
 }
 
 pub struct Builtin {
     app: Box<dyn App>,
     canvas: Canvas,
+    /// The viewer frosts what an app's frame leaves clear.
+    glass: bool,
     /// Drawing since delivery last took it: the commands, and whether
     /// anything changed without one (those cells must go as tiles).
+    /// Commands that begin with a canvas draw the window from nothing.
     pub ops: Vec<Op>,
     pub unrecorded: bool,
     /// The window rectangle the last event changed, for damage.
@@ -88,8 +89,8 @@ impl Builtin {
         let alpha = catch_unwind(AssertUnwindSafe(|| app.alpha())).unwrap_or(false);
         let canvas = if alpha { Canvas::with_alpha(width, height) } else { Canvas::new(width, height) };
         let mut builtin = Self {
-            app, canvas, ops: Vec::new(),
-            unrecorded: true, changed: None, wake_at: None, last_click: None,
+            app, canvas, glass: false, ops: Vec::new(),
+            unrecorded: false, changed: None, wake_at: None, last_click: None,
         };
         builtin.event(&Event::Resize { width, height });
         builtin
@@ -103,16 +104,36 @@ impl Builtin {
         self.canvas.alpha()
     }
 
-    /// Only at insertion or attachment, before a fresh stream takes its tiles.
-    pub fn set_glass(&mut self, enabled: bool) -> Option<rdproto::scene::Glass> {
-        if !self.canvas.set_glass(enabled) {
-            return None;
+    /// The glass behind the window's clear pixels.
+    pub fn glass(&self) -> Glass {
+        self.canvas.glass()
+    }
+
+    /// The glass the app wants, whether or not the viewer draws it: the
+    /// look of its menus.
+    pub fn look(&self) -> Glass {
+        catch_unwind(AssertUnwindSafe(|| self.app.glass())).unwrap_or_default()
+    }
+
+    /// With glass, the parts that hide what is below.
+    pub fn solid(&self) -> Vec<Rect> {
+        if self.glass() == Glass::None {
+            return Vec::new();
         }
-        let painted = catch_unwind(AssertUnwindSafe(|| self.app.paint(&mut self.canvas))).is_ok();
-        self.canvas.take();
-        self.ops.clear();
-        self.unrecorded = true;
-        painted.then(|| self.canvas.material())
+        let parts = catch_unwind(AssertUnwindSafe(|| self.app.opaque())).unwrap_or_default();
+        parts.into_iter().map(rect).collect()
+    }
+
+    /// Glass for a viewer that draws it. Needs `repaint`.
+    pub fn set_glass(&mut self, enabled: bool) {
+        self.glass = enabled;
+    }
+
+    /// Draws everything again, so its commands show the whole window to a
+    /// viewer that has nothing of it yet.
+    pub fn repaint(&mut self) -> Outcome {
+        let (width, height) = self.size();
+        self.event(&Event::Resize { width, height })
     }
 
     pub fn pixels(&self) -> &[u8] {
@@ -135,12 +156,12 @@ impl Builtin {
         Some((rect(r), purpose))
     }
 
-    pub fn fd(&self) -> Option<RawFd> {
-        catch_unwind(AssertUnwindSafe(|| self.app.fd().map(|fd| fd.as_raw_fd()))).ok().flatten()
+    pub fn fds(&self) -> Vec<RawFd> {
+        catch_unwind(AssertUnwindSafe(|| self.app.fds().iter().map(|fd| fd.as_raw_fd()).collect())).unwrap_or_default()
     }
 
     /// A press: counts clicks as rdui wants them, within 400 ms and 4 px.
-    pub fn down(&mut self, x: i32, y: i32, button: Button) -> Outcome {
+    pub fn down(&mut self, x: i32, y: i32, button: Button, mods: Mods) -> Outcome {
         let now = Instant::now();
         let clicks = match self.last_click {
             Some((at, px, py, b, n))
@@ -154,15 +175,17 @@ impl Builtin {
             _ => 1,
         };
         self.last_click = Some((now, x, y, button, clicks));
-        self.event(&Event::Down { x, y, button, clicks })
+        self.event(&Event::Down { x, y, button, clicks, mods })
     }
 
     /// Runs the app on `e` and paints; a panic ends the app.
     pub fn event(&mut self, e: &Event) -> Outcome {
         if let Event::Resize { width, height } = *e {
-            if self.canvas.size() != (width, height) {
-                self.canvas.resize(width, height);
-            }
+            // The app paints it all, so nothing before this matters.
+            let glass = if self.glass { self.look() } else { Glass::None };
+            self.canvas.restart(width, height, glass);
+            self.ops.clear();
+            self.unrecorded = false;
         }
         let mut cx = Context::default();
         let (app, canvas) = (&mut self.app, &mut self.canvas);
@@ -197,7 +220,7 @@ fn rect(r: rdui::Rect) -> Rect {
 }
 
 /// The pixels a command may change.
-fn op_rect(op: &Op) -> Rect {
+pub fn op_rect(op: &Op) -> Rect {
     match *op {
         Op::Fill { x, y, w, h, .. } => Rect::new(x.into(), y.into(), w.into(), h.into()),
         Op::Copy { x, y, w, h, dx, dy } => {
@@ -207,6 +230,8 @@ fn op_rect(op: &Op) -> Rect {
             let s = rddraw::strike();
             Rect::new(x.into(), y.into(), (s.width(text) * s.cell_w) as i32, s.cell_h as i32)
         }
+        Op::Round { x, y, w, h, .. } => Rect::new(x.into(), y.into(), w.into(), h.into()),
+        Op::Icon { x, y, size, .. } => Rect::new(x.into(), y.into(), size.into(), size.into()),
     }
 }
 
@@ -230,41 +255,34 @@ mod tests {
     }
 
     fn builtin(app: Box<dyn App>) -> Builtin {
-        let mut b = Builtin {
-            app,
-            canvas: Canvas::new(320, 200),
-            ops: vec![],
-            unrecorded: true,
-            changed: None,
-            wake_at: None,
-            last_click: None,
-        };
-        b.event(&Event::Resize { width: 320, height: 200 });
-        b
+        Builtin::new(app, 320, 200)
     }
 
     #[test]
     fn a_panic_ends_the_event_and_clicks_count_within_400_ms_and_4_px() {
         let mut b = builtin(Box::new(Panics));
-        assert!(b.unrecorded && b.changed.is_some());
-        assert_eq!(b.ops, [Op::Text { x: 0, y: 0, color: 0, alpha: 255, text: "ok".into() }]);
+        // From nothing: the canvas's own fill, then what the app drew.
+        assert!(!b.unrecorded && b.changed == Some(Rect::new(0, 0, 320, 200)));
+        assert!(matches!(b.ops[..], [Op::Fill { x: 0, y: 0, w: 320, h: 200, .. }, Op::Text { .. }]), "{:?}", b.ops);
+        b.repaint();
+        assert_eq!(b.ops.len(), 2);
         let key = Event::Key { key: rdui::Key::Enter, mods: rdui::Mods::default(), text: None };
         assert!(b.event(&key).is_none());
         // Clicks: the app sees the count in its Down event.
-        assert!(b.down(10, 10, Button::Left).is_some());
+        assert!(b.down(10, 10, Button::Left, Mods::default()).is_some());
         assert_eq!(b.last_click.unwrap().4, 1);
-        b.down(12, 13, Button::Left);
+        b.down(12, 13, Button::Left, Mods::default());
         assert_eq!(b.last_click.unwrap().4, 2);
-        b.down(30, 13, Button::Left);
+        b.down(30, 13, Button::Left, Mods::default());
         assert_eq!(b.last_click.unwrap().4, 1);
-        b.down(30, 13, Button::Right);
+        b.down(30, 13, Button::Right, Mods::default());
         assert_eq!(b.last_click.unwrap().4, 1);
     }
 
     #[test]
     fn command_rectangles_cover_what_they_change() {
         let s = rddraw::strike();
-        let text = Op::Text { x: 4, y: 5, color: 0, alpha: 255, text: "a中".into() };
+        let text = Op::Text { x: 4, y: 5, color: 0, style: 0, text: "a中".into() };
         assert_eq!(op_rect(&text), Rect::new(4, 5, 3 * s.cell_w as i32, s.cell_h as i32));
         let copy = Op::Copy { x: 0, y: 17, w: 100, h: 34, dx: 0, dy: -17 };
         assert_eq!(op_rect(&copy), Rect::new(0, 0, 100, 34));

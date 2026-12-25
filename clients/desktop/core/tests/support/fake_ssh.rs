@@ -106,7 +106,7 @@ fn main() {
         return;
     }
     if mode == "alice@glass-test" {
-        assert_eq!(hello["extensions"].as_array_mut().unwrap().pop(), Some(json!("glass-v2")));
+        assert_eq!(hello["extensions"].as_array_mut().unwrap().pop(), Some(json!("glass-v3")));
     }
     let extensions = hello["extensions"].as_array_mut().unwrap();
     let offered = extensions.contains(&json!("vp8-v1"));
@@ -135,8 +135,8 @@ fn main() {
         hello,
         json!({"version":1,"action":"attach","max_bps":max_bps,"profile":profile,
         "credit_bytes":4194304,"render_mode":"windows-v1","window_cache_bytes":201326592,
-        "extensions":["wheel-v1","keymap-v1","repeat-v1","resize-v1","pacing-v1","lanes-v1","draw-v1","ime-v1","cursor-v1","shadow-v1","profile-v1"],
-        "draw_font":rddraw::STRIKE_SHA256,
+        "extensions":["wheel-v1","keymap-v1","repeat-v1","resize-v1","pacing-v1","lanes-v1","draw-v1","ime-v1","cursor-v1","chrome-v1","profile-v1"],
+        "draw_font":rddraw::ART_SHA256,
         "keyboard":{"layout":if mode == "extensions-de" {"de"} else {"us"},"variant":"","model":"pc105","options":""}})
     );
     eprintln!("fake transport: HELLO verified");

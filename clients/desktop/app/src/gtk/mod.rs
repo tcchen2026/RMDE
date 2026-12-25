@@ -27,21 +27,24 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-/// The desktop's accent blue (#0065bd) for the banner, group titles, the
-/// default button and the connection bar, so the client and the desktop
-/// match; a pale button row.
+/// The desktop's colours (`rdui::theme`), so the client and the desktop
+/// match: the shell's slate for the banner and the connection bar, a pale
+/// button row, and the accent for the default button.
 const STYLE: &str = "
-.rde-banner { background: #0065bd; color: white; padding: 10px 16px; }
-.rde-banner .rde-title { font-size: 20px; }
-.rde-buttons { background: #f7f7f7; border-top: 1px solid #dedfde; padding: 10px 16px; }
-.rde-buttons button.suggested-action { background: #0065bd; color: white; }
-.rde-buttons button.suggested-action:hover { background: #004d94; }
-.rde-group > label { color: #0065bd; }
-.rde-note { color: #636163; font-size: 12px; }
+.rde-banner { background: #181c29; color: white; padding: 12px 16px; }
+.rde-banner .rde-title { font-size: 20px; font-weight: bold; }
+.rde-banner .rde-subtitle { color: #9caabd; }
+.rde-buttons { background: #eff3f7; border-top: 1px solid #dee3e7; padding: 10px 16px; }
+.rde-buttons button.suggested-action { background: #316def; color: white; }
+.rde-buttons button.suggested-action:hover { background: #2155ce; }
+.rde-group > label { font-weight: bold; }
+.rde-note { color: #636d7b; font-size: 12px; }
 .rde-viewport { background: black; }
 .rde-status button { min-height: 0; padding: 0 6px; }
-.rde-bar { background: #0065bd; color: white; min-height: 24px; padding: 0 6px; }
+.rde-bar { background: #181c29; color: white; min-height: 24px; padding: 0 6px; }
 .rde-bar button { color: white; background: none; border: none; box-shadow: none; min-height: 0; min-width: 0; padding: 2px 4px; }
+.rde-bar button:hover { background: #394152; }
+.rde-bar button:active, .rde-bar button:checked { background: #4a5368; }
 ";
 
 type Sessions = Arc<Mutex<Arc<Session>>>;

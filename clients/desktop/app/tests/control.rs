@@ -208,7 +208,7 @@ fn golden(socket: &mut Socket) {
     }
     assert_eq!(
         rgba,
-        include_bytes!("../../../apple/Tests/RDCoreTests/Fixtures/golden.bgra")
+        include_bytes!("../../core/tests/support/golden.bgra")
     );
 }
 

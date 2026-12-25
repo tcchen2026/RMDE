@@ -1,45 +1,35 @@
 # Built-in apps, the shared font and draw commands
 
-Lead's design, 2026-10-27. Built: the font (`make fonts`), the strike and
-canvas (`draw/`), the UI kit (`server/rdui/`; `cargo run --example
-preview` paints samples), the apps (`server/rdapps/`), their windows in
-the host and draw-v1 on both sides (N2). Start one with `rdehost launch
-builtin:terminal` (or `notepad [file]`, `files [folder]`), or from
-`autostart`.
+The font (`make fonts`), the strike, icons and canvas (`draw/`), the UI kit
+(`server/rdui/`), the apps (`server/rdapps/`), their windows in the host and
+draw-v1 on both sides. Start one with `rdehost launch builtin:terminal` (or
+`notepad [file]`, `files [folder]`), or from `autostart`.
 
-## User decisions (2026-10-27)
+`cargo run --example preview` in `server/rdapps/` paints whole desktops of
+the real apps to files, flat and with glass, composed by the client's own
+code. Use it to review a change to the look; it needs no desktop.
 
-- RemoteDE has built-in apps, written in Rust and running inside the
+## User decisions
+
+- RMDE has built-in apps, written in Rust and running inside the
   `rdehost` process: a **file manager**, a **terminal** and a **notepad**
   (a plain text editor).
-- They use a small UI kit in the spirit of Windows 8: flat areas of solid
-  colour, clear type, no shadows, gradients or animation. That night the
-  user settled it: Windows 8 everywhere, "a modern, and also stable
-  desktop experience" that compresses well (Windows 2000's controls,
-  tried that day, are gone). Controls are flat: white surfaces, one-pixel
-  lines, pale buttons, a light blue selection; frames are one flat
-  colour with the title centred and a red close button; the shell and
-  the terminal are dark. Colours are exact RGB332 values, and GTK and KDE
-  apps get the same ones (job W8). The one exception to "no shadows" is
-  the user's, the same night: a soft black shadow right and below each
-  window, drawn by the client, so it costs no bytes (`shadow-v1`).
-- **A modern, simple desktop, on 16-bit** (the user, 2026-10-28: "the ui
-  still like a toy", "I am think about a non-toy look and feel. modern
-  and simple desktop, on 16-bit", "focus on 16bit but also workable on
-  rgb332"). The Windows 8 tiles and blue frames went; the look is now
-  close to Windows 10's: white title bars with the title at the left and
-  wide flat caption buttons (close turns red under the pointer), a
-  one-pixel border in the accent blue (grey while inactive) with the
-  client's shadow, near-black text, pale grey lines, a light blue
-  selection, flat icons drawn with fills, and a charcoal taskbar, Start
-  menu and terminal. Colours are RGB565 (`rdproto::color`, `rdui::Color`);
-  the low profile sends the nearest RGB332 by the perceptual table, which
-  keeps greys grey.
+- **A modern, simple desktop, on 16-bit** (2026-10-28: "focus on 16bit but
+  also workable on rgb332"). Earlier looks followed Windows 2000, 8 and 10.
+  The current one is from 2026-12-26 ("the ui is ugly, especially in glass
+  mode"): windows float over a wallpaper with round corners and soft
+  shadows; a pale frame carries tools, tabs and side panes, and the content
+  sits on a white card inside it; text is smoothed, headings are bold, and
+  icons are one family of thin lines with a few coloured ones for files and
+  apps. No animations. Colours are RGB565 (`rdproto::color`, `rdui::theme`)
+  in every profile.
+- **Features** ("features missing"): Files, Notepad and Terminal should do
+  what people expect of such apps, not only the least.
 - **One font**, shared by the host and the client, and always the
   monospace one: RMDE Mono.
 - **The host draws everything**, as now. A few orthogonal remote commands
-  (fill, copy, text) describe a change when that is cheaper than pixels,
-  as RDP's drawing orders do; everything else goes as pixel tiles.
+  (fill, copy, text, round, icon) describe a change when that is cheaper than
+  pixels, as RDP's drawing orders do; everything else goes as pixel tiles.
 
 Why: a typed character in a built-in terminal costs tens of bytes instead
 of kilobytes, a scroll costs one copy and a line of text, and a built-in
@@ -65,74 +55,72 @@ license and attribution.
   `rmde-mono-cjk.ttf` in `~/.cache/rdehost/fonts/`. Session fontconfig
   prefers RMDE Mono for `monospace` and uses it as a fallback for
   `sans-serif` and `serif`.
-- For drawing commands, FreeType renders the glyphs once at 14 px
-  into `rmde-mono-14.rdf`. The builder draws box and block characters
-  directly so adjacent cells join. The host and client embed the same
-  one-bit glyphs and Unicode width ranges. Each character takes one
-  or two cells, with no kerning or shaping.
+- For drawing commands, FreeType renders the glyphs once at 14 px, with
+  light hinting and smoothing, into `rmde-mono-14.rdf`: 4 bits of coverage
+  per pixel for one-cell glyphs and 2 for the wide ones. The builder draws
+  box and block characters directly so adjacent cells join. The host and
+  client embed the same strike and Unicode width ranges. Each character
+  takes one or two cells, with no kerning or shaping. Bold and italic are
+  made from the same glyphs, in integers, on both sides.
 
-## draw-v1, a windows-v1 extension
+## Icons
 
-HELLO lists `draw-v1` and carries `"draw_font": "<strike SHA-256>"`. The
-host accepts it only if its own strikes have that hash.
+`draw/src/icons.rs` holds RMDE's own artwork as paths on a grid of 16 units.
+The build rasterizes them at 16, 20, 24 and 32 pixels, in integers. Most take
+the colour a command gives; folders, file types and apps have their own.
+Like the strike, both sides embed them, so an icon costs nine bytes.
 
-**DRAW (18), media:** sequenced and acknowledged by APPLIED like
-WINDOW_TILE. Header `!IIH`: `window_id`, `content_epoch`, `op_count`, then
-the operations, applied in order to the window's canonical storage
-(RGB332, plus A8 for windows with alpha):
+## Drawing commands
 
-| Op | Body | Effect |
-| --- | --- | --- |
-| 1 FILL | `!HHHHBB` x, y, w, h, colour, alpha | Every pixel of the rectangle gets the colour (RGB332) and alpha. |
-| 2 COPY | `!HHHHhh` x, y, w, h, dx, dy | Moves the rectangle by (dx, dy), as if through a temporary buffer. |
-| 3 TEXT | `!hhBBH` x, y (the top-left of the first cell), colour, alpha, length, then UTF-8 | Pixels where a glyph's bit is set get the colour; the rest stay. Characters advance by their cells. |
-
-Rectangles and text are clipped to the window. A character the strikes
-lack draws as the replacement box.
-
-**Rules:**
+[`draw-v1`](../server/docs/WINDOW_PROTOCOL.md#extensions) defines the
+commands and their exact pixels. The rules behind them:
 
 - The host draws every change into the window's canonical pixels first. A
   command is only another encoding of the cells it changes.
 - A command may be sent only when every cell it reads is in sync on the
-  client (sent, and unchanged since). COPY reads its source; TEXT reads
-  the cells it draws over; FILL reads nothing.
+  client, or written before it by the same change.
 - After the command, the cells it wrote are in sync, and the host's XOR
   bases for them are the new canonical pixels.
 - Otherwise, or when tiles would be smaller, the host sends tiles. Clients
   without `draw-v1` always get tiles.
 
-Built-in apps record commands as they draw. Later, the host can also find
-COPY (scrolls) and FILL (solid cells) in ordinary apps' pixels.
+Built-in windows are RGB565 in every profile, and carry alpha only while
+the viewer shows glass. Ordinary apps' scrolls also go as COPY, found in their
+pixels.
 
 **How the host applies the rules** (`delivery.rs`, `drawn` and
-`send_draw`): a window's commands collect into one batch, which starts
-only when every cell of the window is in sync, and is dropped (for tiles)
-when anything is drawn without a command or the batch passes 64 KiB, as a
-hidden window that keeps drawing would. A batch goes as one DRAW; over
-4 KiB, its cells are encoded as tiles too and the smaller wins. After it,
-the cells it wrote take the window's pixels as their XOR bases, and the
-client marks a cell as a base only where one command covered it whole.
+`send_draw`): a window's commands collect into one batch. It starts when
+every cell of the window is in sync, or with a command that fills the
+window, which needs nothing from before it. The canvas starts every layout
+that way, so windows open, resize and reattach as commands, without a
+single tile. A batch is dropped for tiles when anything is drawn without a
+command, or when it passes 64 KiB, as a hidden window that keeps drawing
+would. Over 4 KiB, its cells are encoded as tiles too and the smaller wins.
+A batch goes as one DRAW, or as several parts when a slow link would never
+admit it whole; the client shows the parts together. After the last, the
+cells they wrote take the window's pixels as their XOR bases.
 
 ## The UI kit (`rdui`)
 
-- **Look.** Solid areas, one accent colour, all text in RMDE Mono
-  14 px; headings stand out by colour and space, not size. Colours are
-  RGB565 constants in `rdui::theme`, with a role each (text, muted text,
-  line, strong line, panel, accent, selection, danger, and the shell's
-  three). The canvas turns them into the attachment's format: RGB332
-  today, through `rdproto::color::rgb332`, so tiles and commands agree.
-  Layout is in cells; rows and bars are a cell plus padding. Icons
-  (`widgets/icon.rs`) are a few fills each, so they cost commands, not
-  pixels.
+- **Look.** All text is RMDE Mono at 14 px; headings stand out by weight,
+  colour and space, not size. Colours are RGB565 constants in `rdui::theme`,
+  with a role each. A `Look` (light frame, paper, dark shell) gives a widget
+  its colours, so the same menu or field works on each. `Canvas::surface`
+  draws the frame's ground: solid when flat, clear when the viewer shows
+  glass. Layout is in pixels from a few shared sizes (rows of 28, tool bars
+  of 38, status bars of 26).
 - **Model.** Each app keeps its own state, handles events (key, pointer,
   wheel, resize, focus, timer) and redraws what changed. The kit draws
   through a canvas that writes the pixels and records the commands.
   Scrolling content scrolls with COPY and draws only the new lines.
-- **Widgets:** label, button, text field, text area, list with columns,
-  scroll bar, tool bar, menu (a popup window), and dialogs (message,
-  confirm, enter a name, open and save). Keyboard focus moves with Tab;
-  Enter and Escape answer dialogs.
+- **Widgets:** button, text field, text area, list with columns, sorting and
+  multiple selection, scroll bar, tool bar, status bar, title bar, menu, and
+  dialogs (message, confirm, enter a name, open and save). Keyboard focus
+  moves with Tab; Enter and Escape answer dialogs.
+- **Menus are windows.** An app asks for one with `Context::menu`, and gets
+  `Event::Menu` with the answer. The host opens it as a window above the
+  app's, so it can reach past the app's edges, and the app stays active
+  meanwhile.
 - **Windows.** Built-in windows are host windows in the compositor's list,
   with the same stacking, focus, SCENE and budgets as Wayland windows, but
   no Wayland client. They draw their own title bar (title, minimize,
@@ -148,41 +136,61 @@ client marks a cell as a base only where one command covered it whole.
 
 ## The built-in apps
 
-- **Terminal.** A PTY running the user's login shell, and a VT emulator
-  from an existing, licence-checked Rust crate. A grid of 14 px cells;
-  a changed run of cells is a FILL for the background and a TEXT; a scroll
-  is a COPY; 256 colours map to RGB332. Target: a key echo under 100 bytes.
-  Right-click copies and clears a selection or requests a clipboard paste.
-  A mouse-reporting application receives the click itself. For multiple
-  lines or more than 4096 UTF-8 bytes, the terminal holds one clipboard
-  snapshot until the user approves a scrollable preview. Numbers distinguish
-  actual lines from soft wraps. The PTY keeps draining while grid painting
-  waits. Focus loss and viewer detachment discard the pending text.
-- **Notepad** (`rdapps::notepad`, built). Plain UTF-8 text: open, save,
-  save as, find, undo. Files up to 16 MB; other files are refused with a
-  message. It keeps a file's line endings and byte-order mark, saves
-  through a private temporary file and a rename, and asks before closing
-  unsaved changes. It checks the file identity, length and timestamps from
-  open or overwrite confirmation again before replacement. A conflict
-  keeps the editor dirty so Save as can preserve the edits. The check
-  cannot lock out an external writer racing the final rename. New files
-  use exclusive creation. The view scrolls sideways, as a
-  programmer's editor does.
-- **File manager** (`rdapps::files`, built). A list (name, size,
-  modified), folders first, folders to navigate, open (UTF-8 text in the
-  notepad, other files with the system's default app), new folder, rename,
-  copy, move, delete with a confirmation, and a terminal in the folder. No
-  thumbnails and no trash. The file manager and chooser omit non-UTF-8
-  names and report that omission. Copies stage in a private folder on the
-  destination filesystem. Copy, move and rename publish with
-  `RENAME_NOREPLACE`, including when the existing name is a dangling
-  symbolic link. Copy, move and delete run on a worker thread
-  that touches only the file system and wakes the host through `App::fd`,
-  so a large tree never stalls the desktop. Escape cancels.
-  In the file list, Ctrl+V and Paste ask the viewer to send its copied
-  files here. Transfer to Client asks the viewer to save one regular file.
-  The app passes the remote path through `Context::files` and refreshes on
-  `Event::FileFinished`. The location field keeps ordinary text paste.
+- **Terminal** (`rdapps::terminal`). A PTY running the user's login shell,
+  and a VT emulator from an existing, licence-checked Rust crate. A changed
+  run of cells is a FILL for the background and a TEXT; a scroll is a COPY.
+  - Tabs, each with its own shell; a new one starts in the current folder.
+    Closing one with a program running asks first.
+  - A scroll bar, search through the scrollback, and links that open in the
+    desktop's browser on Ctrl+click (`http`, `https`, `ftp` and `mailto`).
+  - Bold, italic, dim, struck and underlined text, the cursor's shapes, and
+    colours that programs set.
+  - Selection by character, word, line or block, which scrolls at the edges.
+  - Right-click copies and clears a selection or requests a clipboard paste;
+    with Ctrl or Shift it opens a menu. A mouse-reporting application
+    receives the click itself. For multiple lines or more than 4096 UTF-8
+    bytes, the terminal holds one clipboard snapshot until the user approves
+    a scrollable preview. Numbers distinguish actual lines from soft wraps.
+    The PTY keeps draining while grid painting waits. Focus loss and viewer
+    detachment discard the pending text.
+- **Notepad** (`rdapps::notepad`). Plain text, up to 16 MB.
+  - Menus and a tool bar; undo and redo; find and replace with match case,
+    whole words and a count; go to line; date and time; line wrap and line
+    numbers, remembered between windows; the last six files.
+  - It keeps a file's encoding, line endings and byte-order mark, and can
+    reopen or save in another of nine encodings. It recognizes the encoding
+    of text that isn't UTF-8.
+  - It saves through a private temporary file and a rename, and asks before
+    closing unsaved changes. A file that changed on disk is loaded again if
+    there is nothing to lose; otherwise Notepad asks. It checks the file's
+    identity, length and timestamps again before replacement, and a conflict
+    keeps the editor dirty so Save as can preserve the edits. The check
+    cannot lock out an external writer racing the final rename. New files
+    use exclusive creation.
+- **Files** (`rdapps::files`). A list with name, size, date and type, folders
+  first, sorted by any column.
+  - Back, forward and up; a path bar whose parts are buttons, and which
+    takes a typed path with Tab to complete it; a side pane with places,
+    bookmarks, the trash and mounted disks; search below a folder.
+  - Several files at once: cut, copy, paste, duplicate, compress, extract,
+    move to the trash and restore. Rename, properties with permissions, and
+    hidden files. A name that is taken asks to replace, keep both or skip.
+  - A file opens in Notepad if it is text, else in the desktop's default app.
+    Open with offers the installed apps for its type.
+  - A folder follows changes that others make to it. Reading and copying run
+    on their own threads and wake the host through `App::fds`, so a slow
+    disk or a large tree never stalls the desktop. Escape cancels.
+  - The file manager and chooser omit non-UTF-8 names and report that
+    omission. Copies stage in a private folder on the destination
+    filesystem. Copy, move and rename publish with `RENAME_NOREPLACE`,
+    including when the existing name is a dangling symbolic link.
+  - In the file list, Ctrl+V and Paste put down files copied here or in
+    another Files window, or else ask the viewer to send its copied files.
+    Transfer to Client asks the viewer to save one regular file. The app
+    passes the remote path through `Context::files` and refreshes on
+    `Event::FileFinished`. The path bar keeps ordinary text paste.
+
+Settings live in `~/.config/rdehost/<app>.conf`.
 
 They start from the bar (H4), from `autostart` as `["builtin:terminal"]`,
 or with `rdehost launch builtin:<name> [path]`. Each window is its own
@@ -193,20 +201,20 @@ same folder) or Open in new window (a folder), the terminal with
 Ctrl+Shift+N (the shell's current folder).
 
 **Windows.** A built-in window is in the compositor's list like any other:
-stacking, focus, minimize, maximize, and moving from its title bar. Its
-outer 4 px resize it; the app gets the new size when the button is
+stacking, focus, minimize, maximize, and moving from its title bar. A
+band around it resizes it; the app gets the new size when the button is
 released (each size is a new epoch, so a live resize would resend the
 window many times). Keys go through the session's keymap, so `text` is
 what the layout types; while it has focus, no Wayland surface does. A
 second press within 400 ms and 4 px is a double click; one wheel notch is
-one line. Copy sets the session's clipboard; paste reads it, from Wayland
+three lines, and smooth scrolling adds up to whole ones. Copy sets the session's clipboard; paste reads it, from Wayland
 apps through a pipe. A panic in an app closes its window and is logged.
 
 ## Code layout
 
 | Crate | Path | Used by |
 | --- | --- | --- |
-| `rddraw`: strikes, canvas (fill, copy, text) on RGB332/A8 | `draw/` | host and client |
+| `rddraw`: the strike, icons and drawing commands on canonical pixels | `draw/` | host and client |
 | `rdui`: widgets, layout, events | `server/rdui/` | host |
 | `rdapps`: the terminal, notepad and file manager, each an `rdui::App` | `server/rdapps/` | host |
 | built-in windows: events in, canvas out | `server/rdehost/src/builtin.rs` | host |

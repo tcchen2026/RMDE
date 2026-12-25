@@ -419,6 +419,7 @@ impl XwmHandler for Compositor {
             SelectionTarget::Clipboard => {
                 self.retire_viewer_selection();
                 self.copied = false;
+                rdapps::files::clipboard_changed(None);
                 self.clipboard_mime = super::text_mime(&types);
                 self.clipboard_x11 = true;
                 self.clipboard_owner = None;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use rdproto::{color, scene::{Entry, Glass}, tile::PixelFormat, wire::Result};
+use rdproto::{color, scene::{Entry, Glass, RADIUS}, tile::PixelFormat, wire::Result};
 use std::{collections::BTreeSet, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +75,14 @@ pub struct Window {
     pub stride: usize,
     pub offset: usize,
     pub pixel_alpha: bool,
+    /// What the viewer shows behind the window's translucent pixels.
     pub glass: Glass,
+    /// With glass, the parts that hide what is below.
+    pub solid: Vec<Rect>,
+    /// A built-in window: RGB565 in every profile.
+    pub deep: bool,
+    /// The window the user works in, or the one whose menu is open.
+    pub active: bool,
     pub source_dirty: BTreeSet<usize>,
     pub title: String,
     pub app_id: String,
@@ -114,6 +121,9 @@ impl Window {
             offset: 0,
             pixel_alpha: alpha,
             glass: Glass::None,
+            solid: Vec::new(),
+            deep: false,
+            active: false,
             source_dirty: BTreeSet::new(),
             title: String::new(),
             app_id: String::new(),
@@ -159,17 +169,39 @@ impl Window {
             width: self.signature.width,
             height: self.signature.height,
             alpha: self.signature.alpha,
-            shadow: false,
-            frame: false,
-            glass: Glass::None,
+            deep: self.deep,
+            ..Entry::default()
         }
     }
-    /// shadow-v1: every window casts a shadow except the taskbar, maximized
-    /// and full-screen windows, and frames, whose window's shadow covers them.
-    pub fn casts_shadow(&self) -> bool {
-        !self.maximized
-            && !self.fullscreen
-            && !matches!(self.app_id.as_str(), "shell:taskbar" | "shell:frame" | "shell:snap")
+    /// The format this window's pixels travel in.
+    pub fn format(&self, profile: PixelFormat) -> PixelFormat {
+        if self.deep { PixelFormat::Rgb565 } else { profile }
+    }
+    pub fn is_frame(&self) -> bool {
+        self.app_id == "shell:frame"
+    }
+    /// chrome-v1: the viewer rounds and shades every window except the
+    /// taskbar, maximized and full-screen ones, those with a shape of their
+    /// own, and frames, which join the window they frame.
+    pub fn floating(&self) -> bool {
+        !self.maximized && !self.fullscreen && !self.is_frame()
+            && !matches!(self.app_id.as_str(), "shell:taskbar" | "shell:snap")
+            && (self.deep || !self.shaped())
+    }
+    /// Whether an app's pixels leave an edge of the window clear, as those of
+    /// a popup with a tail or a shadow of its own do.
+    fn shaped(&self) -> bool {
+        if !self.signature.alpha || !self.pixel_alpha {
+            return false;
+        }
+        let (right, bottom) = (usize::from(self.signature.width) - 1, usize::from(self.signature.height) - 1);
+        let clear = |x: usize, y: usize| {
+            self.pixels.get(self.offset + y * self.stride + x * 3 + 2).is_some_and(|&alpha| alpha < 64)
+        };
+        (1..4).any(|i| {
+            let (x, y) = (right * i / 4, bottom * i / 4);
+            clear(x, 0) || clear(x, bottom) || clear(0, y) || clear(right, y)
+        })
     }
     pub fn cell(&self, r: Rect, format: PixelFormat) -> Result<Vec<u8>> {
         let step = 2 + usize::from(self.pixel_alpha);
@@ -224,21 +256,40 @@ impl Window {
         }
         Ok(out)
     }
-    pub fn opaque_covers(&self, rect: Rect) -> bool {
-        // The viewer needs the changing backdrop of every frosted region.
-        if self.glass != Glass::None && rect.y < self.y + 1 + self.glass.height(self.bounds().h) {
-            return false;
-        }
-        if !self.signature.alpha {
-            self.bounds().contains(rect)
+    /// Whether all of the window's own pixels in `rect` are opaque.
+    pub fn opaque(&self, rect: Rect) -> bool {
+        let r = rect.offset(-self.x, -self.y);
+        if self.signature.alpha {
+            self.signature.opaque.iter().any(|o| o.contains(r))
         } else {
-            self.signature
-                .opaque
-                .iter()
-                .any(|r| r.offset(self.x, self.y).contains(rect))
+            Rect::new(0, 0, self.bounds().w, self.bounds().h).contains(r)
         }
     }
+    /// Whether nothing behind the window shows in `rect`. A viewer with
+    /// chrome-v1 draws floating windows with `round` corners.
+    pub fn covers(&self, rect: Rect, round: bool) -> bool {
+        let r = rect.offset(-self.x, -self.y);
+        if self.glass != Glass::None {
+            // The frosted parts show what lies some way under the solid ones.
+            return self.solid.iter().any(|s| {
+                Rect::new(s.x + FROST_REACH, s.y + FROST_REACH, s.w - 2 * FROST_REACH, s.h - 2 * FROST_REACH).contains(r)
+            });
+        }
+        let (w, h) = (self.bounds().w, self.bounds().h);
+        // A frame's lower corners and a framed window's upper ones aren't
+        // round, but few cells are lost.
+        let corner = |&(x, y): &(i32, i32)| Rect::new(x, y, RADIUS, RADIUS).intersection(r).is_some();
+        if round && (self.floating() || self.is_frame())
+            && [(0, 0), (w - RADIUS, 0), (0, h - RADIUS), (w - RADIUS, h - RADIUS)].iter().any(corner)
+        {
+            return false;
+        }
+        self.opaque(rect)
+    }
 }
+
+/// How far the viewer's frosted glass gathers its colours from.
+const FROST_REACH: i32 = 64;
 
 pub fn scene_start(windows: &[Window]) -> usize {
     windows
@@ -256,11 +307,60 @@ pub fn scene_windows(windows: &[Window]) -> impl DoubleEndedIterator<Item = &Win
         .filter(|w| w.mapped && !w.minimized)
 }
 
-pub fn covered(windows: &[Window], index: usize, rect: Rect, viewport: Rect) -> bool {
+pub fn covered(windows: &[Window], index: usize, rect: Rect, viewport: Rect, round: bool) -> bool {
     let Some(rect) = rect.intersection(viewport) else {
         return true;
     };
     windows[index + 1..]
         .iter()
-        .any(|w| w.mapped && !w.minimized && w.opaque_covers(rect))
+        .any(|w| w.mapped && !w.minimized && w.covers(rect, round))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_popup_with_a_tail_has_its_own_shape() {
+        let mut w = Window::new(1, 64, 40, true);
+        assert!(!w.floating(), "nothing drawn yet");
+        std::sync::Arc::make_mut(&mut w.pixels).fill(255);
+        assert!(w.floating());
+        // Ten clear rows above, but for the tail in the middle.
+        for (i, pixel) in std::sync::Arc::make_mut(&mut w.pixels)[..10 * 64 * 3].chunks_exact_mut(3).enumerate() {
+            pixel.fill(if (28..36).contains(&(i % 64)) { 255 } else { 0 });
+        }
+        assert!(!w.floating());
+        w.deep = true;
+        assert!(w.floating(), "a built-in window may be clear anywhere");
+    }
+
+    #[test]
+    fn round_corners_and_glass_leave_what_shows_behind_them() {
+        let mut w = Window::new(1, 640, 320, false);
+        (w.x, w.y) = (100, 50);
+        let cell = |x: i32, y: i32| Rect::new(100 + x, 50 + y, 64, 32);
+        assert!(!w.covers(cell(0, 0), true) && !w.covers(cell(576, 288), true));
+        assert!(w.covers(cell(64, 0), true) && w.covers(cell(0, 32), true));
+        assert!(w.covers(cell(0, 0), false) && w.opaque(cell(0, 0)));
+        w.maximized = true;
+        assert!(w.covers(cell(0, 0), true));
+        assert!(!w.covers(cell(600, 0), true), "past its edge");
+        w.glass = Glass::Light;
+        assert!(!w.covers(cell(128, 128), true));
+        w.solid = vec![Rect::new(0, 40, 640, 280)];
+        assert!(w.covers(cell(64, 128), true) && !w.covers(cell(64, 64), true));
+        assert!(!w.covers(cell(0, 128), true), "the frost beside it gathers from here");
+    }
+
+    #[test]
+    fn built_in_windows_keep_their_colours_in_every_profile() {
+        let mut w = Window::new(1, 2, 1, false);
+        std::sync::Arc::make_mut(&mut w.pixels).copy_from_slice(&[0x34, 0x12, 0x78, 0x56]);
+        let r = Rect::new(0, 0, 2, 1);
+        assert_eq!(w.cell(r, w.format(PixelFormat::Rgb332)).unwrap().len(), 2);
+        w.deep = true;
+        assert_eq!(w.cell(r, w.format(PixelFormat::Rgb332)).unwrap(), [0x34, 0x12, 0x78, 0x56]);
+        assert_eq!(w.entry(1, 1).cache_bytes(PixelFormat::Rgb332), 2 * 6);
+    }
 }

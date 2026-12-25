@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{Compositor, Role};
 use crate::{builtin::Builtin, window::{Rect, Window}};
-use rdapps::shell::{Confirm, Launcher, Shared, ShellAction, ShellWindow, SnapPreview, StartMenu, Switcher, Taskbar, Toast, WindowMenu};
+use rdapps::shell::{AppMenu, Confirm, Launcher, Shared, ShellAction, ShellWindow, SnapPreview, StartMenu, Switcher, Taskbar, Toast, WindowMenu};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io, path::{Path, PathBuf}, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Taskbar,
     Popup { x: i32, start: bool },
+    /// A menu that the built-in app `owner` asked for, at (x, y).
+    Menu { owner: u64, x: i32, y: i32 },
     Toast,
     /// Alt+Tab's list, open while Alt is held.
     Switcher,
     /// Where a dragged window will land, under it.
     Snap,
 }
+
+/// The space between the shell's panels and what they sit beside.
+const GAP: i32 = 8;
 
 // evdev codes of the keys the shell takes.
 const ESC: u16 = 1;
@@ -159,8 +164,12 @@ impl Compositor {
 
     pub fn refresh_shell(&mut self, rtt_ms: Option<u32>, now: Instant) {
         self.ensure_taskbar();
+        let front = self.active();
+        for w in &mut self.windows {
+            w.active = Some(w.key) == front;
+        }
         let windows = self.windows.iter().rev().filter(|w| self.taskbar_window(w));
-        let active = self.active().map(|k| self.family_root(k));
+        let active = front.map(|k| self.family_root(k));
         let mut desktop = self.desktop_shell.desktop.borrow_mut();
         let changed = windows.clone().count() != desktop.windows.len()
             || windows.clone().zip(&desktop.windows).any(|(w, s)| {
@@ -198,14 +207,46 @@ impl Compositor {
         let area = self.work_area();
         let size = (size.0.min(self.viewport.w).max(1), size.1.min(area.h).max(1));
         let name = match kind {
-            Kind::Taskbar => "shell:taskbar", Kind::Popup { .. } => "shell:popup",
+            Kind::Taskbar => "shell:taskbar", Kind::Popup { .. } => "shell:popup", Kind::Menu { .. } => "shell:menu",
             Kind::Toast => "shell:toast", Kind::Switcher => "shell:switcher", Kind::Snap => "shell:snap",
         };
         let key = self.insert_builtin(Builtin::new(app, size.0, size.1), name);
         self.desktop_shell.windows.insert(key, kind);
         self.layout_shell();
-        if matches!(kind, Kind::Popup { .. }) { self.focus(key); }
+        if matches!(kind, Kind::Popup { .. } | Kind::Menu { .. }) { self.focus(key); }
         key
+    }
+
+    /// The app that opened the menu in window `key`, if one is there.
+    pub(super) fn menu_window(&self, key: u64) -> Option<u64> {
+        match self.desktop_shell.windows.get(&key) {
+            Some(&Kind::Menu { owner, .. }) => Some(owner),
+            _ => None,
+        }
+    }
+
+    /// The menus an app has open.
+    pub(super) fn menus(&self, app: u64) -> Vec<u64> {
+        self.desktop_shell.windows.iter()
+            .filter_map(|(&key, kind)| matches!(kind, Kind::Menu { owner, .. } if *owner == app).then_some(key)).collect()
+    }
+
+    /// Opens a built-in app's menu in a window of its own, where the app's
+    /// window doesn't cut it off. The answer comes back as an event.
+    pub(super) fn open_app_menu(&mut self, owner: u64, request: rdui::MenuRequest) {
+        self.close_menus();
+        let Some(origin) = self.windows.iter().find(|w| w.key == owner).map(|w| (w.x, w.y)) else { return };
+        let look = self.builtins.get(&owner).map(Builtin::look).unwrap_or_default();
+        let menu = AppMenu::new(self.desktop_shell.desktop.clone(), owner, request.items, look);
+        let size = menu.size();
+        self.add_shell(Box::new(menu), size, Kind::Menu { owner, x: origin.0 + request.x, y: origin.1 + request.y });
+    }
+
+    /// Dismisses the apps' menus. Each tells its app.
+    fn close_menus(&mut self) {
+        let keys: Vec<_> = self.desktop_shell.windows.iter()
+            .filter_map(|(&key, kind)| matches!(kind, Kind::Menu { .. }).then_some(key)).collect();
+        for key in keys { self.builtin_send(key, rdui::Event::Close); }
     }
 
     pub fn shell_notice(&mut self, level: &str, text: &str) {
@@ -280,6 +321,10 @@ impl Compositor {
                 self.add_shell(Box::new(app), size, Kind::Popup { x, start: false });
                 None
             }
+            ShellAction::Chosen { window, item } => {
+                self.builtin_send(window, rdui::Event::Menu(item));
+                None
+            }
             action => { self.desktop_shell.actions.push(action); None }
         };
         if let Some((key, operation, on)) = operation {
@@ -288,21 +333,30 @@ impl Compositor {
     }
 
     pub(super) fn close_shell_popups(&mut self) {
+        self.close_menus();
         let keys: Vec<_> = self.desktop_shell.windows.iter()
             .filter_map(|(&key, kind)| matches!(kind, Kind::Popup { .. }).then_some(key)).collect();
         for key in keys { self.remove_builtin(key); }
     }
 
+    /// A press closes the menus and panels that aren't under it.
     pub(super) fn dismiss_shell_outside(&mut self, x: i32, y: i32) {
-        let inside = self.windows.iter().any(|w| {
-            matches!(self.desktop_shell.windows.get(&w.key), Some(Kind::Popup { .. }))
-                && w.bounds().contains(Rect::new(x, y, 1, 1))
+        let under = |menu: bool| self.windows.iter().any(|w| {
+            w.bounds().contains(Rect::new(x, y, 1, 1)) && match self.desktop_shell.windows.get(&w.key) {
+                Some(Kind::Menu { .. }) => menu,
+                Some(Kind::Popup { .. }) => !menu,
+                _ => false,
+            }
         });
-        if !inside {
-            self.desktop_shell.dismissed_start = self.desktop_shell.windows.values()
-                .any(|kind| matches!(kind, Kind::Popup { start: true, .. }));
-            self.close_shell_popups();
+        if under(true) {
+            return;
         }
+        if under(false) {
+            return self.close_menus();
+        }
+        self.desktop_shell.dismissed_start = self.desktop_shell.windows.values()
+            .any(|kind| matches!(kind, Kind::Popup { start: true, .. }));
+        self.close_shell_popups();
     }
 
     pub(super) fn shell_focusable(&self, key: u64) -> bool {
@@ -389,7 +443,7 @@ impl Compositor {
         // over the bare desktop it asks to log off. Apps see only Alt.
         if key == F4 && held(ALTS) && !held(SUPERS) && !switching {
             let active = self.active().filter(|&k| self.windows.iter().any(|w| w.key == k && self.app_toplevel(w)));
-            if self.desktop_shell.windows.values().any(|kind| matches!(kind, Kind::Popup { .. })) {
+            if self.desktop_shell.windows.values().any(|kind| matches!(kind, Kind::Popup { .. } | Kind::Menu { .. })) {
                 self.close_shell_popups();
             } else if self.popup_grab.is_some() {
                 self.dismiss_popups();
@@ -553,7 +607,7 @@ impl Compositor {
         self.windows.sort_by_key(|w| match self.desktop_shell.windows.get(&w.key) {
             None if full.contains(&w.key) => 2,
             None | Some(Kind::Snap) => 0, Some(Kind::Taskbar) => 1, Some(Kind::Toast) => 3,
-            Some(Kind::Popup { .. }) => 4, Some(Kind::Switcher) => 5,
+            Some(Kind::Popup { .. }) => 4, Some(Kind::Menu { .. }) => 5, Some(Kind::Switcher) => 6,
         });
         self.stack_frames();
         // The snap preview goes just under the dragged window and its frame.
@@ -571,14 +625,14 @@ impl Compositor {
         let windows: Vec<_> = self.desktop_shell.windows.iter().map(|(&key, &kind)| (key, kind)).collect();
         // Keep the active window's caption out of the notification stack.
         // A click intended for its close button must not dismiss a toast.
-        let title = rdui::widgets::title_height() + rdui::widgets::BORDER;
+        let title = rdui::widgets::title_height();
         let caption = self.active().and_then(|key| self.windows.iter().find(|w| w.key == key))
             .filter(|w| !w.fullscreen && self.app_toplevel(w))
             .map(|w| {
                 let y = if self.decorated(w.key) { w.y - title } else { w.y };
                 Rect::new(w.x, y, w.bounds().w, title)
             });
-        let mut top = 4;
+        let mut top = GAP;
         let mut overflow = vec![];
         for (key, kind) in windows.into_iter().rev() {
             let Some(w) = self.windows.iter().find(|w| w.key == key) else { continue; };
@@ -587,20 +641,26 @@ impl Compositor {
                 Kind::Taskbar => Rect::new(0, area.h, self.viewport.w, Taskbar::height()),
                 Kind::Popup { x, .. } => {
                     let (width, height) = (r.w.min(area.w), r.h.min(area.h));
-                    Rect::new(x.clamp(0, (area.w - width).max(0)), area.h - height, width, height)
+                    // Clear of the taskbar and the edges, when there is room.
+                    let clear = |at: i32, size: i32, room: i32| at.min(room - size - GAP).max(GAP.min(room - size)).max(0);
+                    Rect::new(clear(x, width, area.w), clear(area.h, height, area.h), width, height)
+                }
+                Kind::Menu { x, y, .. } => {
+                    let (width, height) = (r.w.min(area.w), r.h.min(area.h));
+                    Rect::new(x.clamp(0, area.w - width), y.clamp(0, area.h - height), width, height)
                 }
                 Kind::Switcher => Rect::new((area.w - r.w).max(0) / 2, (area.h - r.h).max(0) / 2, r.w, r.h),
                 Kind::Snap => r,
                 Kind::Toast => {
-                    let mut rect = Rect::new((area.w - r.w - 4).max(0), top, r.w, r.h);
+                    let mut rect = Rect::new((area.w - r.w - GAP).max(0), top, r.w, r.h);
                     if let Some(bar) = caption.filter(|bar| bar.intersection(rect).is_some()) {
-                        rect.y = bar.y + bar.h + 4;
+                        rect.y = bar.y + bar.h + GAP;
                     }
                     if rect.y + r.h > area.h {
                         overflow.push(key);
                         continue;
                     }
-                    top = rect.y + r.h + 4;
+                    top = rect.y + r.h + GAP;
                     rect
                 }
             };
@@ -633,6 +693,108 @@ mod tests {
     fn click(c: &mut Compositor, x: i32, y: i32, button: u16) {
         c.pointer(x, y, Some((button, true)));
         c.pointer(x, y, Some((button, false)));
+    }
+
+    /// Keeps what it is sent, and opens a menu on a right click.
+    struct Probe(std::rc::Rc<std::cell::RefCell<Vec<rdui::Event>>>);
+
+    impl rdui::App for Probe {
+        fn title(&self) -> String {
+            "Probe".into()
+        }
+        fn event(&mut self, e: &rdui::Event, cx: &mut rdui::Context) {
+            if let rdui::Event::Down { x, y, button: rdui::Button::Right, .. } = *e {
+                let items = ["One", "Two"].map(rdui::widgets::MenuItem::new).to_vec();
+                cx.menu = Some(rdui::MenuRequest { items, x, y });
+            }
+            self.0.borrow_mut().push(e.clone());
+        }
+        fn paint(&mut self, _: &mut rdui::Canvas) {}
+    }
+
+    /// The probe's window, placed at (100, 60), and what it was sent since the last call.
+    fn probe(c: &mut Compositor) -> (u64, impl Fn() -> Vec<rdui::Event>) {
+        let events = std::rc::Rc::default();
+        let app = Builtin::new(Box::new(Probe(std::rc::Rc::clone(&events))), 400, 300);
+        let key = c.add_builtin(app, "builtin:probe");
+        (c.window(key).unwrap().x, c.window(key).unwrap().y) = (100, 60);
+        c.refresh_shell(None, Instant::now());
+        (key, move || std::mem::take(&mut *events.borrow_mut()))
+    }
+
+    #[test]
+    fn an_apps_menu_is_a_window_that_answers_once_and_leaves_it_active() {
+        use rdui::Event;
+        let (_display, mut c, notepad) = desktop();
+        let (key, sent) = probe(&mut c);
+        let menu = |c: &Compositor| c.windows.iter().find(|w| w.app_id == "shell:menu").map(|w| (w.key, w.bounds()));
+        let answers = |events: Vec<Event>| -> Vec<Option<usize>> {
+            assert!(!events.contains(&Event::Focus(false)), "it stays the active window");
+            events.into_iter().filter_map(|e| if let Event::Menu(answer) = e { Some(answer) } else { None }).collect()
+        };
+        let right = 0x111;
+        click(&mut c, 480, 340, right);
+        let (popup, r) = menu(&c).expect("a menu");
+        assert_eq!((r.x, r.y), (480, 340), "at the pointer, past the app's edge");
+        assert!(r.x + r.w > 500 && r.y + r.h > 360);
+        c.refresh_shell(None, Instant::now());
+        assert!(c.window(key).unwrap().active && !c.window(popup).unwrap().active);
+        assert_eq!(c.desktop_shell.desktop.borrow().windows[0].key, key, "it isn't on the taskbar");
+        assert!(answers(sent()).is_empty());
+        // The keyboard is the menu's: Down twice, then Enter.
+        for code in [108, 108, 28] {
+            c.key(code, true);
+            c.key(code, false);
+        }
+        assert!(menu(&c).is_none());
+        assert_eq!(answers(sent()), [Some(1)]);
+        c.key(1, true);
+        c.key(1, false);
+        assert!(sent().iter().any(|e| matches!(e, Event::Key { key: rdui::Key::Escape, .. })), "and then the app's again");
+        // Escape, a click outside, and another menu each dismiss it.
+        click(&mut c, 300, 200, right);
+        c.key(1, true);
+        c.key(1, false);
+        assert_eq!(answers(sent()), [None]);
+        click(&mut c, 300, 200, right);
+        click(&mut c, 320, 100, super::super::BTN_LEFT);
+        assert!(menu(&c).is_none());
+        assert_eq!(answers(sent()), [None]);
+        click(&mut c, 300, 200, right);
+        c.shell_action(ShellAction::Activate(notepad));
+        assert!(menu(&c).is_none(), "another window's focus closes it");
+        c.shell_action(ShellAction::Activate(key));
+        sent();
+        click(&mut c, 300, 200, right);
+        c.remove_builtin(key);
+        assert!(menu(&c).is_none(), "nor does it outlive its app");
+    }
+
+    #[test]
+    fn small_wheel_steps_add_up_and_leaving_a_window_is_told_once() {
+        use rdui::Event;
+        let (_display, mut c, _) = desktop();
+        let (_, sent) = probe(&mut c);
+        let lines = |events: Vec<Event>| -> Vec<i32> {
+            events.into_iter().filter_map(|e| if let Event::Wheel { lines, .. } = e { Some(lines) } else { None }).collect()
+        };
+        c.wheel(200, 200, 0, 120);
+        assert_eq!(lines(sent()), [3]);
+        for _ in 0..8 {
+            c.wheel(200, 200, 0, 10);
+        }
+        assert_eq!(lines(sent()), [1, 1]);
+        c.wheel(200, 200, 0, 30);
+        c.wheel(200, 200, 0, -30);
+        assert!(lines(sent()).is_empty(), "turning back starts again");
+        c.wheel(200, 200, 0, -240);
+        assert_eq!(lines(sent()), [-6]);
+        c.pointer(210, 200, None);
+        c.pointer(90, 590, None);
+        c.pointer(91, 590, None);
+        let events = sent();
+        assert_eq!(events.iter().filter(|e| **e == Event::Leave).count(), 1);
+        assert_eq!(events.last(), Some(&Event::Leave));
     }
 
     #[test]
@@ -928,7 +1090,7 @@ mod tests {
         let area = c.work_area();
         assert_eq!(c.windows[at].bounds(), Rect::new(0, 0, area.w - area.w / 2, area.h));
         assert_eq!(c.windows[at + 1].key, key, "just under the dragged window");
-        assert!(c.windows[at].signature.alpha && !c.windows[at].casts_shadow() && !c.shell_focusable(c.windows[at].key));
+        assert!(c.windows[at].signature.alpha && !c.windows[at].floating() && !c.shell_focusable(c.windows[at].key));
         c.pointer(300, 0, None);
         let at = preview(&c).expect("the top edge shows the work area");
         assert_eq!(c.windows[at].bounds(), area);

@@ -138,7 +138,7 @@ pub fn xor(raw: &mut [u8], base: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn unpack(compressed: bool, encoded: &[u8], size: usize) -> Result<Vec<u8>> {
+pub(crate) fn unpack(compressed: bool, encoded: &[u8], size: usize) -> Result<Vec<u8>> {
     if compressed {
         let mut output = vec![0; size];
         let actual = lz4_flex::block::decompress_into(encoded, &mut output)

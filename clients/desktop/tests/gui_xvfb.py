@@ -26,15 +26,13 @@ import traceback
 
 from control_client import Control
 from gui_common import (capture, close_request, find_window, geometry, keys, region,
-                        save_screenshot, wait_for, xdotool)
+                        save_screenshot, shows_golden, wait_for, xdotool)
 from e2e_ssh import ROOT, Harness, Terminal, Viewer, CLIENT_BINARY, CLIENT_PROFILE, developer_status, persistence, stop_process, window_bytes, write_json
 from reference.client import RemoteClient
 
 TARGET = ROOT / 'clients/desktop/target/release'
 CLIENT = CLIENT_BINARY
 FAKE = TARGET / 'rdcore-fake-ssh'
-GOLDEN = (ROOT / 'clients/apple/Tests/RDCoreTests/Fixtures/golden.bgra').read_bytes()
-GOLDEN_RGB = bytes(b for i, b in enumerate(GOLDEN) if i % 4 != 3)  # xwd has no alpha
 SHOTS = ROOT / 'build/ui'
 HOST_KEY_PROMPT = ("The authenticity of host 'example.org (192.0.2.7)' can't be established.\n"
                    'ED25519 key fingerprint is SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU.\n'
@@ -61,9 +59,8 @@ class Gui:
         self.control = Control(json.loads(self.control_path.read_text()))
         self.window = find_window(f'^{destination} - RMDE$')
 
-    def golden(self):
-        wait_for(lambda: region(capture(self.window), 0, 0, 320, 200) == GOLDEN_RGB,
-                 'canvas differs from golden.bgra')
+    def golden(self, **options):
+        wait_for(lambda: shows_golden(capture(self.window), **options), 'canvas differs from golden.bgra')
 
     def commands(self):
         log = self.control.request('status')['ssh_log']
@@ -139,7 +136,7 @@ def check_resize_fake(directory):
             assert not any(c['op'] == 'desktop_size' for c in gui.commands())
             snapshot = gui.control.request('snapshot')
             assert (snapshot['width'], snapshot['height']) == size
-            gui.golden()
+            gui.golden(resized=True)
             screenshot(gui.window, 'window-resized')
         finally:
             gui.close()

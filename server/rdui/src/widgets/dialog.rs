@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A modal panel inside the window: a heading, a message, an optional text
 //! field, and buttons. The app paints it last and sends it events first.
-use super::{bar_height, frame, scrollbar, Button, Field, FieldAction, PAD, SCROLLBAR};
-use crate::{cell, fit, theme, width, Canvas, Context, Event, Key, Mods, Rect};
+use super::{Button, Field, FieldAction, Look, Scrollbar, CONTROL, CURVE, GAP, PANEL, PAPER, SCROLLBAR};
+use crate::{cell, fit, theme, width, Canvas, Context, Event, Key, Mods, Rect, BOLD};
 
 pub struct Dialog {
     pub rect: Rect,
+    /// The window it dims, or None when it is a window of its own.
+    over: Option<Rect>,
     heading: String,
     message: String,
     field: Option<Field>,
@@ -23,6 +25,7 @@ struct Preview {
     top: usize,
     visible: usize,
     digits: usize,
+    scrollbar: Scrollbar,
     dirty: bool,
 }
 
@@ -31,7 +34,7 @@ impl Preview {
         let (cw, ch) = cell();
         let text = text.replace("\r\n", "\n").replace(['\r', '\u{85}', '\u{2028}', '\u{2029}'], "\n");
         let digits = text.split('\n').count().to_string().len();
-        let cols = ((width - SCROLLBAR - 2 * PAD) / cw - digits as i32 - 1).max(2);
+        let cols = ((width - SCROLLBAR - 2 * GAP) / cw - digits as i32 - 1).max(2);
         let mut rows = Vec::new();
         for (i, line) in text.split('\n').enumerate() {
             let shown = super::editor::shown(line);
@@ -47,16 +50,25 @@ impl Preview {
                 number = 0;
             }
         }
-        let visible = rows.len().min(((available - 2 * PAD) / ch).clamp(1, 12) as usize);
-        let rect = Rect::new(0, 0, width, visible as i32 * ch + 2 * PAD);
-        Self { rect, rows, top: 0, visible, digits, dirty: true }
+        let visible = rows.len().min(((available - 2 * GAP) / ch).clamp(1, 12) as usize);
+        let rect = Rect::new(0, 0, width, visible as i32 * ch + 2 * GAP);
+        Self { rect, rows, top: 0, visible, digits, scrollbar: Scrollbar::default(), dirty: true }
+    }
+
+    fn place(&mut self, x: i32, y: i32) {
+        (self.rect.x, self.rect.y) = (x, y);
+        let r = self.rect;
+        self.scrollbar.place(Rect::new(r.x + r.w - SCROLLBAR - 2, r.y + 4, SCROLLBAR, r.h - 8));
+        self.dirty = true;
     }
 
     fn event(&mut self, e: &Event) {
         let max = self.rows.len() - self.visible;
-        let top = match *e {
-            Event::Wheel { lines, .. } => self.top.saturating_add_signed(lines as isize),
-            Event::Key { key, .. } => match key {
+        self.scrollbar.set(self.top, self.visible, self.rows.len());
+        let top = match (self.scrollbar.event(e), e) {
+            (Some(top), _) => top,
+            (_, Event::Wheel { lines, .. }) => self.top.saturating_add_signed(*lines as isize),
+            (_, Event::Key { key, .. }) => match key {
                 Key::Up => self.top.saturating_sub(1),
                 Key::Down => self.top + 1,
                 Key::PageUp => self.top.saturating_sub(self.visible),
@@ -65,9 +77,6 @@ impl Preview {
                 Key::End => max,
                 _ => return,
             },
-            Event::Down { x, y, button: crate::Button::Left, .. }
-                if self.rect.contains(x, y) && x >= self.rect.x + self.rect.w - SCROLLBAR =>
-                (y - self.rect.y) as usize * max / (self.rect.h - 1) as usize,
             _ => return,
         }.min(max);
         self.dirty |= self.top != top;
@@ -81,17 +90,18 @@ impl Preview {
         let r = self.rect;
         let (cw, ch) = cell();
         c.fill(r, theme::BACKGROUND);
-        let left = r.x + PAD;
+        c.bordered(r, CURVE, 1, theme::STRONG, theme::PANEL);
+        let left = r.x + GAP;
         for (i, (number, line)) in self.rows[self.top..self.top + self.visible].iter().enumerate() {
-            let y = r.y + PAD + i as i32 * ch;
+            let y = r.y + GAP + i as i32 * ch;
             if *number > 0 {
                 c.text(left, y, theme::MUTED, &format!("{number:>width$}", width = self.digits));
             }
             c.text(left + (self.digits as i32 + 1) * cw, y, theme::TEXT, line);
         }
-        let track = Rect::new(r.x + r.w - SCROLLBAR, r.y, SCROLLBAR, r.h);
-        scrollbar(c, track, self.top, self.visible, self.rows.len());
-        frame(c, r, 1, theme::STRONG);
+        self.scrollbar.set(self.top, self.visible, self.rows.len());
+        self.scrollbar.place(self.scrollbar.track);
+        self.scrollbar.paint(c, Look { ground: theme::PANEL, ..PAPER }, false);
     }
 }
 
@@ -108,6 +118,7 @@ impl Dialog {
     pub fn new(heading: &str, message: &str, field: Option<&str>, buttons: &[&str]) -> Self {
         let mut d = Self {
             rect: Rect::default(),
+            over: Some(Rect::default()),
             heading: heading.into(),
             message: message.into(),
             field: field.map(Field::new),
@@ -118,6 +129,24 @@ impl Dialog {
         };
         d.set_focus(0);
         d
+    }
+
+    /// The first button does something that can't be undone.
+    pub fn with_danger(mut self) -> Self {
+        self.buttons[0].danger = true;
+        self
+    }
+
+    /// Fills a window of its own, `cells` wide.
+    pub fn as_window(mut self, cells: i32) -> Self {
+        self.over = None;
+        self.place(Rect::new(0, 0, cells * cell().0, 0), None);
+        self
+    }
+
+    /// The text field, to select a part of it.
+    pub fn field(&mut self) -> Option<&mut Field> {
+        self.field.as_mut()
     }
 
     fn controls(&self) -> usize {
@@ -147,28 +176,35 @@ impl Dialog {
 
     fn place(&mut self, window: Rect, text: Option<&str>) {
         let (cw, ch) = cell();
-        let w = (window.w - 4 * cw).clamp(20 * cw, 60 * cw);
-        let lines = wrap(&self.message, w / cw - 4).len() as i32;
-        let field_h = if self.field.is_some() { bar_height() + 2 * PAD } else { 0 };
-        let mut h = 2 * ch + lines * ch + field_h + bar_height() + 6 * PAD;
-        self.preview = text.map(|s| Preview::new(s, w - 4 * cw, window.h - h));
-        h += self.preview.as_ref().map_or(0, |p| p.rect.h);
-        self.rect = Rect::new(window.x + (window.w - w) / 2, window.y + (window.h - h) / 2, w, h);
-        let inner_x = self.rect.x + 2 * cw;
-        if let Some(preview) = &mut self.preview {
-            preview.rect.x = inner_x;
-            preview.rect.y = self.rect.y + 2 * PAD + ch * (2 + lines) + field_h;
-        }
+        let w = if self.over.is_some() { (window.w - 6 * cw).clamp(22 * cw, 58 * cw).min(window.w) } else { window.w };
+        let inner = w - 2 * SIDE;
+        let lines = wrap(&self.message, inner / cw).len() as i32;
+        let above = SIDE + ch + 10 + lines * ch;
+        let field = if self.field.is_some() { 12 + CONTROL } else { 0 };
+        let below = 20 + CONTROL + SIDE - 2;
+        self.preview = text.map(|s| Preview::new(s, inner, window.h - above - field - 12 - below));
+        let preview = self.preview.as_ref().map_or(0, |p| 12 + p.rect.h);
+        let h = above + field + preview + below;
+        self.rect = match &mut self.over {
+            Some(over) => {
+                *over = window;
+                Rect::new(window.x + (window.w - w) / 2, window.y + ((window.h - h) / 2).max(0), w, h)
+            }
+            None => Rect::new(window.x, window.y, w, h),
+        };
+        let r = self.rect;
         if let Some(f) = &mut self.field {
-            f.place(Rect::new(inner_x, self.rect.y + 2 * PAD + ch * (2 + lines), w - 4 * cw, bar_height()));
+            f.place(Rect::new(r.x + SIDE, r.y + above + 12, inner, CONTROL));
         }
-        let mut x = self.rect.x + w - 2 * cw;
-        let y = self.rect.y + h - bar_height() - 2 * PAD;
+        if let Some(p) = &mut self.preview {
+            p.place(r.x + SIDE, r.y + above + field + 12);
+        }
+        let mut x = r.x + w - SIDE;
         for b in self.buttons.iter_mut().rev() {
-            let bw = b.natural_width().max(10 * cw);
+            let bw = b.natural_width().max(11 * cw);
             x -= bw;
-            b.place(Rect::new(x, y, bw, bar_height()));
-            x -= cw;
+            b.place(Rect::new(x, r.y + h - SIDE + 2 - CONTROL, bw, CONTROL));
+            x -= GAP;
         }
         self.dirty = true;
     }
@@ -180,16 +216,21 @@ impl Dialog {
     pub fn paint(&mut self, c: &mut Canvas) {
         let (cw, ch) = cell();
         if std::mem::take(&mut self.dirty) {
-            super::window(c, self.rect, &self.heading);
-            // Windows 8's command area: the buttons on a pale row.
-            let row = self.rect.y + self.rect.h - bar_height() - 3 * PAD;
-            c.fill(Rect::new(self.rect.x + 2, row, self.rect.w - 4, self.rect.y + self.rect.h - 2 - row), theme::PANEL);
-            let x = self.rect.x + 2 * cw;
-            for (i, line) in wrap(&self.message, self.rect.w / cw - 4).iter().enumerate() {
-                c.text(x, self.rect.y + 2 * PAD + ch * (i as i32 + 1) + PAD, theme::TEXT, line);
+            let r = self.rect;
+            match self.over {
+                Some(over) => panel(c, over, r),
+                None => c.fill(r, theme::BACKGROUND),
+            }
+            let x = r.x + SIDE;
+            c.styled(x, r.y + SIDE, theme::TEXT, BOLD, fit(&self.heading, (r.w - 2 * SIDE) / cw).0);
+            for (i, line) in wrap(&self.message, (r.w - 2 * SIDE) / cw).iter().enumerate() {
+                c.text(x, r.y + SIDE + 10 + ch * (i as i32 + 1), theme::TEXT, line);
             }
             if let Some(f) = &mut self.field {
                 f.place(f.rect);
+            }
+            if let Some(p) = &mut self.preview {
+                p.dirty = true;
             }
             for b in &mut self.buttons {
                 b.invalidate();
@@ -216,6 +257,20 @@ impl Dialog {
             self.set_focus(if mods.shift { self.focus + n - 1 } else { self.focus + 1 });
             return None;
         }
+        if let Event::Down { x, y, .. } = e {
+            if self.field.as_ref().is_some_and(|f| f.rect.contains(*x, *y)) {
+                self.set_focus(0);
+            }
+        }
+        // The arrows move between the buttons.
+        let first = usize::from(self.field.is_some());
+        if let Event::Key { key: key @ (Key::Left | Key::Right), .. } = e {
+            if self.focus >= first {
+                let to = if *key == Key::Left { self.focus.saturating_sub(1).max(first) } else { (self.focus + 1).min(self.controls() - 1) };
+                self.set_focus(to);
+                return None;
+            }
+        }
         if let Some(f) = &mut self.field {
             match f.event(e, cx) {
                 Some(FieldAction::Enter) => return Some(answer(self, 0)),
@@ -237,8 +292,23 @@ impl Dialog {
     }
 }
 
+/// The space inside a dialog's edges.
+const SIDE: i32 = 20;
+
+/// Dims the window and draws a panel over it, with a soft shadow.
+pub(super) fn panel(c: &mut Canvas, over: Rect, r: Rect) {
+    c.tint(over, 0, theme::SHELL, 96);
+    for (reach, fall) in [(14, 8), (9, 6), (5, 3), (2, 1)] {
+        let shadow = Rect::new(r.x - reach, r.y - reach + fall, r.w + 2 * reach, r.h + 2 * reach);
+        c.tint(shadow, PANEL + reach, theme::SHELL, 18);
+    }
+    c.round(r, PANEL, theme::BACKGROUND);
+}
+
 /// Breaks text into lines of at most `cells`, at spaces where possible.
 pub fn wrap(text: &str, cells: i32) -> Vec<String> {
+    // Any character fits, even in a window that has no size yet.
+    let cells = cells.max(2);
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
         let mut line = String::new();
@@ -269,9 +339,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_dialog_can_open_before_its_window_has_a_size() {
+        assert_eq!(wrap("a 中文", -5), ["a", "中", "文"]);
+        let mut d = Dialog::new("Files", "It isn't a folder.", None, &["OK"]);
+        d.layout(Rect::default());
+        d.layout(Rect::new(0, 0, 600, 400));
+        d.paint(&mut Canvas::new(600, 400));
+    }
+
+    #[test]
     fn preview_keeps_spaces_blank_lines_and_wide_characters_across_soft_wraps() {
         let text = "  one  \r\n\r界界界界界\n\tlast\n";
-        let p = Preview::new(text, 11 * cell().0 + SCROLLBAR + 2 * PAD, 300);
+        let p = Preview::new(text, 11 * cell().0 + SCROLLBAR + 2 * GAP, 300);
         assert_eq!(p.rows, [
             (1, "  one  ".into()), (2, String::new()),
             (3, "界界界界".into()), (0, "界".into()),
@@ -297,7 +376,7 @@ mod tests {
         assert_eq!(p.rows.last().unwrap().1, "last");
         d.paint(&mut c);
         assert!(c.raw() != first);
-        d.event(&Event::Wheel { x: 150, y: 180, lines: -10000 }, &mut cx);
+        d.event(&Event::Wheel { x: 150, y: 180, lines: -10000, mods: Mods::default() }, &mut cx);
         d.paint(&mut c);
         assert!(c.raw() == first);
         assert_eq!(d.event(&key(Key::Enter), &mut cx), Some(DialogAction::Answer(0, String::new())));
@@ -317,5 +396,13 @@ mod tests {
         let mut c = Canvas::new(640, 480);
         d.paint(&mut c);
         assert!(d.ime_rect().is_some());
+        // Tab to the buttons, where the arrows move too.
+        let key = |key| Event::Key { key, mods: Mods::default(), text: None };
+        d.event(&key(Key::Tab), &mut cx);
+        d.event(&key(Key::Right), &mut cx);
+        assert_eq!(d.event(&key(Key::Enter), &mut cx), Some(DialogAction::Answer(1, "old.txtx".into())));
+        let d = Dialog::new("Log off?", "Unsaved work will be lost.", None, &["Log off", "Cancel"]).with_danger().as_window(50);
+        assert_eq!((d.rect.x, d.rect.y, d.rect.w), (0, 0, 50 * cell().0));
+        assert!(d.rect.h > 100);
     }
 }

@@ -288,7 +288,9 @@ pub fn show(
     let title = label("RMDE");
     title.add_css_class("rde-title");
     banner.append(&title);
-    banner.append(&label("Remote desktop over SSH"));
+    let subtitle = label("Remote desktop over SSH");
+    subtitle.add_css_class("rde-subtitle");
+    banner.append(&subtitle);
 
     // The compact view.
     let compact = grid();

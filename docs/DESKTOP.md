@@ -2,7 +2,7 @@
 
 RMDE runs its own shell on the Linux host. Window management lives in the
 compositor. The UI kit draws the taskbar, Start menu and notices in
-[`server/rdapps/src/shell.rs`](../server/rdapps/src/shell.rs).
+[`server/rdapps/src/shell/`](../server/rdapps/src/shell/mod.rs).
 
 ## Principles
 
@@ -17,15 +17,15 @@ compositor. The UI kit draws the taskbar, Start menu and notices in
    locally, before the host confirms, waits for a later version.
 3. **The cursor is local:** the client draws it, and the host sends its
    shape on change (`cursor-v1`, `server/docs/WINDOW_PROTOCOL.md`).
-4. **Calm visuals.** The desktop uses a small set of solid colours,
-   rectangular window frames and no animations. Optional glass is composed on the
-   client. Windows cast a soft shadow, right and
-   below, which the client draws, so it costs no bytes. The built-in apps, GTK 3 and 4
-   apps (the RMDE GTK theme) and KDE apps (the RMDE colour scheme) share
-   one palette and one frame. Colours are 16-bit (RGB565), the medium and
-   high profiles' format; the low profile maps them to the nearest of 256
-   by a table that keeps greys grey (`docs/NATIVE.md`). The desktop is a
-   deep blue; the shell and the terminal are charcoal.
+4. **Calm visuals.** One pale frame colour, white content, near-black
+   text, one blue accent, plain line icons, and no animations. Windows
+   float over a wallpaper with round corners, a hairline and a soft
+   shadow. The client draws all three and the wallpaper, so they cost no
+   bytes. [Glass](#glass) is optional. The shell and the terminal are a deep
+   slate. The built-in apps, GTK 3 and 4 apps (the RMDE GTK theme) and KDE
+   apps (the RMDE colour scheme) share one palette and one frame. Colours
+   are 16-bit. The low profile maps other apps' pixels to the nearest of
+   256 by a table that keeps greys grey (`docs/NATIVE.md`).
    Text smoothing follows the connection profile: off for low, medium
    and huge latency (fontconfig and toolkit settings, with full hinting),
    which saves 15–30% of bytes, and on for high. Apps take it when they
@@ -49,16 +49,15 @@ A bar along the bottom of the desktop:
 [DE]                                                                2026-10-27
 ```
 
-The charcoal taskbar starts with RMDE's hand-drawn mark. R and M sit above
-D and a mint E. The pinned apps follow. Each window button shows its app
-icon and title. The kit draws each icon with a few fill commands. Built-in
-apps have their own icons. Other apps get an icon from the categories in
-their desktop entry (terminal, files,
-browser, code, text editor, office, pictures, sound and video,
-settings), or a plain window. A window finds its entry by its app ID,
-which is the desktop file's name or its `StartupWMClass`. The active window's
-button is lit and underlined across in the accent; the others have a short
-grey underline.
+The slate taskbar starts with RMDE's own mark. R and M sit above D and a
+mint E. The pinned apps follow. Each window button shows its app's icon and
+title. Built-in apps have their own icons. Other apps get one from the
+categories in their desktop entry (terminal, files, browser, code, text
+editor, office, pictures, sound and video, settings), or a plain window. A
+window finds its entry by its app ID, which is the desktop file's name or
+its `StartupWMClass`. The active window's button is lit and marked in the
+accent below; the others have a short grey mark. Buttons light up under the
+pointer.
 
 - It is docked: full width, above normal windows, never given keyboard
   focus, and it follows the desktop's size. Maximized windows stop above
@@ -74,10 +73,11 @@ grey underline.
 - **Window buttons** appear in the order the windows first opened. Each
   main window shares its button with its dialogs and tool windows. A click
   brings the group forward and focuses its topmost window. Clicking the
-  active button minimizes the group. The right-click menu offers Minimize
-  or Restore, Maximize or Restore Size, Pin to taskbar or Unpin from
-  taskbar, Force Quit… (only for a window that doesn't answer pings),
-  and Close.
+  active button minimizes the group. A click with the middle button opens
+  another window of the app. The right-click menu offers the app by name,
+  for another window, Pin to taskbar or Unpin from taskbar, Minimize or
+  Restore, Maximize or Restore Size, Force Quit… (only for a window that
+  doesn't answer pings), and Close.
 - **Tray:** three bars for the round trip (green below 150 ms, amber
   below 400 ms, red above; grey while detached), its milliseconds, and the
   host's time over the date. The round trip redraws only when its colour
@@ -89,8 +89,9 @@ grey underline.
 
 ## The Start menu
 
-Charcoal like the taskbar: a search field on top, categories on the left,
-their apps on the right with their icons, and two actions along the bottom.
+Slate like the taskbar: a search field on top, categories on the left,
+their apps on the right with large icons, and along the bottom the account,
+Disconnect and Log off.
 
 - **Categories:** "RMDE Built-in Apps" first (Terminal, Files,
   Notepad), then the freedesktop main categories under friendly names
@@ -106,11 +107,11 @@ their apps on the right with their icons, and two actions along the bottom.
   command runs arbitrary programs. An entry with `Terminal=true` runs in a
   built-in terminal. Installed or removed apps appear about a second
   later.
-- **Log off…** on the left warns that unsaved work will be lost. Confirming
-  ends the desktop and its applications.
-- **Disconnect…** on the right explains that the desktop and applications
-  keep running in the background. Confirming closes only the viewer.
-  Escape or Cancel dismisses either confirmation.
+- **Disconnect…** explains that the desktop and applications keep running
+  in the background. Confirming closes only the viewer.
+- **Log off…** warns that unsaved work will be lost. Confirming ends the
+  desktop and its applications. Escape or Cancel dismisses either
+  confirmation.
 
 ## Managing windows
 
@@ -166,47 +167,50 @@ notifications (a build finished, a new mail) appear the same way.
 
 ## Window decorations
 
-The RMDE frame has square corners and a white title bar with the app's icon
-and title at the left, and flat minimize, maximize and close buttons, 46
-pixels wide, at the right; close turns red under the pointer. A
-one-pixel border goes round it in the accent blue, grey while another
-window has the focus, and the client's shadow sets it off the desktop.
-The border is thin, so the pointer resizes from a band around it: 6
-pixels outside, 4 inside, and 16 along each corner; the cursor shows
-the direction. On a maximized RMDE frame the buttons reach the top
-edge, and clicking the top-right corner closes the window. A window
-stays active while its menu
-is open, as on Windows: the toplevel keeps xdg's activated state, and
-its frame and taskbar button stay lit.
+The RMDE frame is a pale title bar, 32 pixels high, with the app's icon and
+title at the left, and flat minimize, maximize and close buttons, 44 pixels
+wide, at the right; close turns red under the pointer. The title and the
+buttons fade while another window has the focus, and the active window's
+shadow is deeper. There is no border: the pointer resizes from a band
+around the window, 6 pixels outside, 4 inside, and 16 along each corner;
+the cursor shows the direction. On a maximized frame the buttons reach the
+top edge, and clicking the top-right corner closes the window. A window
+stays active while its menu is open, as on Windows: the toplevel keeps
+xdg's activated state, and its frame and taskbar button stay lit.
 
 - **The host draws it** for every app that lets it: Qt apps ask through
   `xdg-decoration`, and GTK 3 and 4 windows without header bars (Thunar,
   xfce4-terminal) through KDE's server-decoration protocol, since the host
-  prefers server-side frames. The frame is four thin built-in windows
-  under the app's: the title bar, and the three other sides, so nothing
-  hidden is stored or sent. Its title moves the window, the band around
-  it resizes it, and its buttons act on it. A dialog can be maximized,
-  snapped or closed independently. Minimizing it hides the whole group
-  so the taskbar can bring it back. When opening a window or shrinking
-  the desktop, RMDE allows space for the frame. If the application needs
-  more room than is available, the close button stays in view.
-- **The built-in apps** draw the same frame with the kit.
-- **Glass effects** are optional and off by default. When enabled, the
-  viewer softens the backdrop inside the 30-pixel caption, adds a
-  translucent tint with soft light from the upper left and a fine highlight
-  along the top edge, then displays the original icon, text and buttons.
-  Notepad and Files extend the blur into their command bars. Terminal
-  uses a near-black tint behind the grid and fills the space below and
-  beside partial cells in both modes. Explicit terminal colours and
-  selections stay opaque. The one-pixel border stays square. Reconnecting
-  with another setting updates existing windows too.
+  prefers server-side frames. The title bar is a thin built-in window right
+  under the app's upper edge in the stack, so nothing hidden is stored or
+  sent, and the client rounds and shades the two as one. It moves the window,
+  the band around both resizes it, and its buttons act on it. A dialog can
+  be maximized, snapped or closed independently. Minimizing it hides the
+  whole group so the taskbar can bring it back. When opening a window or
+  shrinking the desktop, RMDE allows space for the frame. If the
+  application needs more room than is available, the close button stays in
+  view.
+- **The built-in apps** draw the same frame with the kit, in the one
+  window. Their tools and tabs sit on it, and their content on a white card
+  inside it.
 - **GTK windows with header bars** draw their own title bar, which
-  the RMDE theme styles to match. Their border falls outside the window geometry,
-  which RMDE doesn't keep, so they have none. Apps built on libadwaita
-  keep their own style, since libadwaita doesn't load themes.
-- **The shadow.** Every window, menu and toast casts a soft black shadow,
-  12 pixels to the right and below, fading in at the top and left ends.
-  The client draws it (`shadow-v1`, `server/docs/WINDOW_PROTOCOL.md`), so
-  it costs no bytes and an app's own shadow, cropped by the host, isn't
-  missed. A host-drawn frame and its window cast one shadow. The taskbar
-  and maximized and full-screen windows cast none.
+  the RMDE theme styles to match. Apps built on libadwaita keep their own
+  style, since libadwaita doesn't load themes.
+- **Corners, hairline and shadow** come from the client (`chrome-v1`,
+  `server/docs/WINDOW_PROTOCOL.md`), for every window, menu and toast, so
+  an app's own shadow, cropped by the host, isn't missed. The taskbar and
+  maximized and full-screen windows have none.
+
+## Glass
+
+Glass is off by default. When the user turns it on, the viewer frosts the
+desktop behind the RMDE frame: title bars, tool bars and side panes, status
+bars, menus, the taskbar, Start, toasts and the terminal's background.
+Content keeps its own solid colour, and text and icons stay sharp, because
+only their background is clear: built-in windows carry real alpha then. The
+frost keeps a light surface light and a dark one dark over any backdrop.
+
+It costs little on the link: moving or redrawing a window under glass sends
+what it would without glass, plus the pixels that now show through. The
+client does the blurring. Reconnecting with another setting updates
+existing windows too.

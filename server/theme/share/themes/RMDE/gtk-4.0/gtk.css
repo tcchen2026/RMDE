@@ -1,25 +1,26 @@
 /* SPDX-License-Identifier: Apache-2.0
- * RMDE 2.0 for GTK 4: the gtk-3.0 sheet's look, in GTK 4's selectors.
+ * RMDE 3.0 for GTK 4: the gtk-3.0 sheet's look, in GTK 4's selectors.
  * Every colour is exact in 16-bit (RGB565) and the same as the built-in
  * apps' (server/rdui). Apps built on libadwaita keep their own style:
  * libadwaita doesn't load GTK themes.
  */
-@define-color theme_bg_color #ffffff;
-@define-color theme_fg_color #181818;
+@define-color theme_bg_color #eff3f7;
+@define-color theme_fg_color #181c21;
 @define-color theme_base_color #ffffff;
-@define-color theme_text_color #181818;
-@define-color theme_selected_bg_color #cee3f7;
-@define-color theme_selected_fg_color #181818;
-@define-color insensitive_fg_color #adaead;
-@define-color muted #636163;
-@define-color panel #f7f7f7;
-@define-color line #dedfde;
-@define-color borders #adaead;
-@define-color accent #0065bd;
-@define-color accent_dark #004d94;
-@define-color hover_bg #e7f3ff;
-@define-color pressed_bg #cee3f7;
-@define-color error_color #c62c18;
+@define-color theme_text_color #181c21;
+@define-color theme_selected_bg_color #cee3ff;
+@define-color theme_selected_fg_color #181c21;
+@define-color insensitive_fg_color #a5aebd;
+@define-color muted #636d7b;
+@define-color panel #f7fbff;
+@define-color line #dee3e7;
+@define-color borders #bdc7ce;
+@define-color accent #316def;
+@define-color accent_dark #2155ce;
+@define-color hover_bg #dee3e7;
+@define-color pressed_bg #ced7de;
+@define-color row_hover #eff3f7;
+@define-color error_color #d63031;
 
 * {
   border-radius: 0;
@@ -38,19 +39,16 @@ window, window.background {
 .dim-label { color: @muted; }
 label:disabled { color: @insensitive_fg_color; }
 
-/* The frame of the built-in apps: a white title bar with wide flat caption
- * buttons, and a one-pixel border in the accent, grey while another window
- * is active. RMDE drops anything outside the window geometry, so the
- * border is inside it; the client draws the shadow. */
-window.csd { border: 1px solid @accent; margin: 0; box-shadow: none; }
-window.csd:backdrop { border-color: @borders; }
-window.maximized, window.fullscreen { border-width: 0; }
+/* The frame of the built-in apps: a pale title bar with wide flat caption
+ * buttons. RMDE drops anything outside the window geometry; the client
+ * draws the corners, the hairline and the shadow. */
+window.csd { border: 0; margin: 0; box-shadow: none; }
 headerbar {
-  min-height: 30px;
+  min-height: 32px;
   margin: 0;
-  padding: 0 0 0 8px;
+  padding: 0 0 0 10px;
   border: 0;
-  background-color: #ffffff;
+  background-color: @theme_bg_color;
   color: @theme_fg_color;
 }
 headerbar:backdrop { color: @muted; }
@@ -59,51 +57,54 @@ headerbar button { color: inherit; background-color: transparent; border-color: 
 headerbar button:hover { background-color: @hover_bg; }
 windowcontrols { border-spacing: 0; margin: 0; }
 windowcontrols button {
-  min-width: 46px;
-  min-height: 30px;
+  min-width: 44px;
+  min-height: 32px;
   padding: 0;
   margin: 0;
   border: 0;
+  border-radius: 0;
   background-color: transparent;
   color: @theme_fg_color;
 }
-windowcontrols button:hover { background-color: @line; }
-windowcontrols button:active { background-color: @borders; }
+windowcontrols button:hover { background-color: @hover_bg; }
+windowcontrols button:active { background-color: @pressed_bg; }
 windowcontrols button.close:hover { background-color: @error_color; color: #ffffff; }
-windowcontrols button.close:active { background-color: #a51c10; color: #ffffff; }
-windowcontrols button:backdrop { color: @borders; }
+windowcontrols button.close:active { background-color: #a52021; color: #ffffff; }
+windowcontrols button:backdrop { color: @insensitive_fg_color; }
 windowcontrols button image { -gtk-icon-size: 12px; }
 
-/* Controls: a pale face in a grey line; the accent marks hover, focus and
- * the default action. */
+/* Controls: a white face in a grey line; the default action is filled with
+ * the accent. */
 button {
   min-height: 24px;
   padding: 3px 12px;
   border: 1px solid @borders;
-  background-color: @panel;
+  border-radius: 5px;
+  background-color: #ffffff;
   color: @theme_fg_color;
   outline: none;
 }
-button:hover { background-color: @hover_bg; border-color: @accent; }
-button:active, button:checked { background-color: @pressed_bg; border-color: @accent_dark; }
-button:focus-visible { outline: 1px dotted @theme_fg_color; outline-offset: -4px; }
-button.default { border-color: @accent; }
-button.suggested-action { background-color: @accent; border-color: @accent; color: #ffffff; }
-button.suggested-action:hover { background-color: @accent_dark; }
-button.destructive-action { color: @error_color; }
+button:hover { background-color: @row_hover; }
+button:active, button:checked { background-color: @pressed_bg; }
+button:focus-visible { outline: 1px solid currentColor; outline-offset: -3px; }
+button.default, button.suggested-action { background-color: @accent; border-color: @accent; color: #ffffff; }
+button.default:hover, button.suggested-action:hover { background-color: @accent_dark; border-color: @accent_dark; }
+button.destructive-action { background-color: @error_color; border-color: @error_color; color: #ffffff; }
 button.flat { background-color: transparent; border-color: transparent; }
 button.flat:hover { background-color: @hover_bg; }
+button.flat:active, button.flat:checked { background-color: @pressed_bg; }
 button:disabled { color: @insensitive_fg_color; background-color: @panel; border-color: @line; }
 entry, spinbutton {
   min-height: 26px;
-  padding: 0 6px;
+  padding: 0 8px;
   border: 1px solid @borders;
+  border-radius: 5px;
   background-color: #ffffff;
   color: @theme_fg_color;
   caret-color: @theme_fg_color;
   outline: none;
 }
-entry:hover, spinbutton:hover { border-color: @muted; }
+entry:hover, spinbutton:hover { border-color: @insensitive_fg_color; }
 entry:focus-within, spinbutton:focus-within { border-color: @accent; }
 textview, textview > text, .view { background-color: #ffffff; color: @theme_fg_color; }
 text selection, selection, *:selected, row:selected {
@@ -111,43 +112,51 @@ text selection, selection, *:selected, row:selected {
   color: @theme_selected_fg_color;
 }
 row { min-height: 26px; }
-row:hover { background-color: @hover_bg; }
+row:hover { background-color: @row_hover; }
 check, radio {
-  min-width: 13px;
-  min-height: 13px;
-  border: 1px solid @muted;
+  min-width: 14px;
+  min-height: 14px;
+  border: 1px solid @insensitive_fg_color;
+  border-radius: 4px;
   background-color: #ffffff;
   color: #ffffff;
 }
-check:hover, radio:hover { border-color: @accent; }
+radio { border-radius: 100%; }
+check:hover, radio:hover { border-color: @muted; }
 check:checked { background-color: @accent; border-color: @accent; }
 radio:checked { background-color: #ffffff; border-color: @accent; color: @accent; }
-switch { border: 1px solid @muted; background-color: #ffffff; }
+switch { border: 1px solid @insensitive_fg_color; border-radius: 11px; background-color: #ffffff; }
 switch:checked { background-color: @accent; border-color: @accent; }
-switch > slider { min-width: 14px; min-height: 14px; margin: 2px; background-color: @muted; border: 0; }
+switch > slider { min-width: 14px; min-height: 14px; margin: 3px; background-color: @muted; border: 0; border-radius: 100%; }
 switch:checked > slider { background-color: #ffffff; }
 separator { min-width: 1px; min-height: 1px; background-color: @line; }
-notebook > header { background-color: #ffffff; border-bottom: 1px solid @line; }
+.sidebar, .sidebar .view { background-color: @theme_bg_color; }
+.dialog-action-box { padding: 8px 12px 12px; }
+.dialog-action-area { border-spacing: 8px; }
+notebook > header { background-color: @theme_bg_color; border-bottom: 1px solid @line; }
 notebook > header tab { padding: 3px 13px; color: @muted; border-bottom: 2px solid transparent; }
 notebook > header tab:hover { background-color: @hover_bg; color: @theme_fg_color; }
 notebook > header tab:checked { color: @theme_fg_color; border-bottom-color: @accent; }
 popover > contents {
-  padding: 3px 0;
-  border: 1px solid #cecfce;
+  padding: 6px;
+  border: 1px solid @borders;
+  border-radius: 8px;
   background-color: #ffffff;
   color: @theme_fg_color;
 }
-popover > arrow { background-color: #ffffff; border: 1px solid #cecfce; }
-popover modelbutton { min-height: 22px; padding: 3px 18px 3px 12px; }
-popover modelbutton:hover { background-color: @theme_selected_bg_color; }
+/* A menu fills its window, and the client gives it its corners. */
+popover.menu > contents { border: 0; border-radius: 0; }
+popover > arrow { background-color: #ffffff; border: 1px solid @borders; }
+popover modelbutton { min-height: 22px; padding: 3px 14px 3px 10px; border-radius: 5px; }
+popover modelbutton:hover { background-color: #e7ebef; }
 popover modelbutton accelerator { color: @muted; }
-tooltip { padding: 5px 8px; border: 1px solid #cecfce; background-color: #ffffff; color: @theme_fg_color; }
+tooltip { padding: 5px 10px; border: 0; background-color: #ffffff; color: @theme_fg_color; }
 scrollbar { background-color: #ffffff; }
-scrollbar slider { min-width: 8px; min-height: 8px; margin: 2px; border: 0; background-color: #c6c7c6; }
-scrollbar slider:hover, scrollbar slider:active { background-color: @borders; }
-progressbar > trough { min-height: 8px; background-color: @line; }
-progressbar > trough > progress { background-color: @accent; }
-scale > trough { min-height: 4px; background-color: @borders; }
-scale > trough > highlight { background-color: @accent; }
-scale > trough > slider { min-width: 8px; min-height: 20px; margin: -8px 0; background-color: @accent; }
-scale > trough > slider:hover { background-color: @theme_fg_color; }
+scrollbar slider { min-width: 7px; min-height: 7px; margin: 3px; border: 0; border-radius: 4px; background-color: @borders; }
+scrollbar slider:hover, scrollbar slider:active { background-color: @insensitive_fg_color; }
+progressbar > trough { min-height: 6px; border-radius: 3px; background-color: @line; }
+progressbar > trough > progress { min-height: 6px; border-radius: 3px; background-color: @accent; }
+scale > trough { min-height: 4px; border-radius: 2px; background-color: @borders; }
+scale > trough > highlight { border-radius: 2px; background-color: @accent; }
+scale > trough > slider { min-width: 16px; min-height: 16px; margin: -6px 0; border-radius: 100%; background-color: @accent; }
+scale > trough > slider:hover { background-color: @accent_dark; }

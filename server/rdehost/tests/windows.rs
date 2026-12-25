@@ -388,7 +388,7 @@ fn move_changes_scene_not_pixels() {
     assert_eq!(h.stream.stats.encoded_source_bytes, q);
     assert_eq!(h.canvas.windows[&1].raw, raw);
     assert_eq!(h.pixel(100, 80), [0, 0, 255, 255]);
-    assert_eq!(h.pixel(0, 0), rdproto::scene::DESKTOP_BGRA);
+    assert_eq!(h.pixel(0, 0), Harness::new().pixel(0, 0), "the wallpaper");
 }
 
 #[test]
@@ -532,7 +532,7 @@ fn resize_epoch_and_cache_reset() {
     h.change(1, [0, 224, 0, 255]);
     h.advance(4);
     assert_eq!(h.stream.records[&1].epoch, e + 1);
-    assert_eq!(h.pixel(64, 0), rdproto::scene::DESKTOP_BGRA);
+    assert_eq!(h.pixel(64, 0), Harness::new().pixel(64, 0), "the wallpaper");
     assert_eq!(h.pixel(0, 0), [0, 255, 0, 255]);
 }
 
@@ -629,18 +629,7 @@ fn global_sequences_cover_scene_and_tiles() {
 }
 
 fn descriptor() -> Entry {
-    Entry {
-        id: 1,
-        epoch: 1,
-        x: 0,
-        y: 0,
-        width: 64,
-        height: 32,
-        alpha: false,
-        shadow: false,
-        frame: false,
-        glass: rdproto::scene::Glass::None,
-    }
+    Entry { id: 1, epoch: 1, width: 64, height: 32, ..Entry::default() }
 }
 fn scene_packet(seq: u32, entries: &[Entry]) -> protocol::Packet {
     protocol::Packet {
@@ -1362,7 +1351,7 @@ fn draw_sends_built_in_commands_only_over_cells_in_sync() {
     let (ops, dirty) = canvas.take();
     assert!(dirty.is_none());
     w.pixels = Arc::new(canvas.raw().to_vec());
-    stream.drawn(1, ops, false);
+    stream.drawn(&w, ops, false);
     stream.pixels_changed(&w, Rect::new(0, 0, 320, 96), 1);
     let second = pass(&mut flow, &mut stream, &w);
     assert_eq!(second.iter().map(|p| p.kind).collect::<Vec<_>>(), [draw::KIND]);
@@ -1384,7 +1373,7 @@ fn draw_sends_built_in_commands_only_over_cells_in_sync() {
     let (ops, dirty) = canvas.take();
     assert!(dirty.is_some());
     w.pixels = Arc::new(canvas.raw().to_vec());
-    stream.drawn(1, ops, true);
+    stream.drawn(&w, ops, true);
     stream.pixels_changed(&w, Rect::new(0, 0, 320, 96), 2);
     let third = pass(&mut flow, &mut stream, &w);
     assert_eq!(kinds(&third), BTreeSet::from([protocol::WINDOW_TILE]));
@@ -1394,7 +1383,7 @@ fn draw_sends_built_in_commands_only_over_cells_in_sync() {
     canvas.text(8, 60, 0x03, "y");
     let (ops, _) = canvas.take();
     w.pixels = Arc::new(canvas.raw().to_vec());
-    stream.drawn(1, ops, false);
+    stream.drawn(&w, ops, false);
     stream.pixels_changed(&w, Rect::new(0, 0, 320, 96), 3);
     let fourth = pass(&mut flow, &mut stream, &w);
     assert_eq!(kinds(&fourth), BTreeSet::from([protocol::WINDOW_TILE]));
@@ -1404,10 +1393,134 @@ fn draw_sends_built_in_commands_only_over_cells_in_sync() {
     canvas.text(8, 8, 0x03, "z");
     let (ops, _) = canvas.take();
     w.pixels = Arc::new(canvas.raw().to_vec());
-    stream.drawn(1, ops, false);
+    stream.drawn(&w, ops, false);
     stream.pixels_changed(&w, Rect::new(0, 0, 320, 96), 4);
     let fifth = pass(&mut flow, &mut stream, &w);
     assert_eq!(kinds(&fifth), BTreeSet::from([protocol::WINDOW_TILE]));
+}
+
+/// A canvas laid out anew, with more commands than a slow link admits at once.
+fn full_canvas(canvas: &mut rdui::Canvas, seed: u32) {
+    let (w, h) = canvas.size();
+    canvas.restart(w, h, scene::Glass::None);
+    canvas.fill(rdui::Rect::new(0, 0, w, h), 0xFFFF);
+    let mut seed = seed;
+    for i in 0..300 {
+        let line: String = (0..40).map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            char::from(b'!' + (seed >> 24) as u8 % 90)
+        }).collect();
+        canvas.text(i % 7, i * 11 % h, 0x1234, &line);
+    }
+}
+
+#[test]
+fn built_in_windows_open_by_draw_in_parts_that_a_slow_link_admits() {
+    use rdproto::draw::{self, Draw};
+    let mut h = Harness::new();
+    (h.stream.draw, h.canvas.draw) = (true, true);
+    let mut canvas = rdui::Canvas::new(320, 240);
+    let mut w = Window::new(1, 320, 240, false);
+    (w.deep, w.focused) = (true, true);
+    h.windows.push(w);
+    let commands = |h: &mut Harness, canvas: &mut rdui::Canvas| {
+        let (ops, dirty) = canvas.take();
+        h.windows[0].pixels = Arc::new(canvas.raw().to_vec());
+        h.stream.drawn(&h.windows[0], ops, dirty.is_some());
+        h.stream.pixels_changed(&h.windows[0], Rect::new(0, 0, 320, 240), h.tick);
+    };
+    let parts = |h: &Harness| -> Vec<bool> {
+        h.trace.iter().filter(|p| p.kind == draw::KIND)
+            .map(|p| Draw::decode(&p.payload, PixelFormat::Rgb565).unwrap().more).collect()
+    };
+    // A new window, with its first commands before its first SCENE.
+    full_canvas(&mut canvas, 1);
+    commands(&mut h, &mut canvas);
+    h.advance(1);
+    assert_eq!(parts(&h), [true], "one part per pass at this rate");
+    assert!(h.stream.records[&1].base.is_empty(), "nothing is in sync halfway");
+    h.advance(4);
+    assert_eq!(parts(&h), [true, false]);
+    assert!(h.trace.iter().all(|p| p.kind != protocol::WINDOW_TILE));
+    assert!(h.canvas.windows[&1].raw == canvas.raw());
+    assert!(h.stream.records[&1].dirty.is_empty());
+    assert_eq!(h.stream.records[&1].base.len(), h.windows[0].tile_count());
+
+    // New commands go after those still waiting.
+    h.trace.clear();
+    full_canvas(&mut canvas, 2);
+    commands(&mut h, &mut canvas);
+    h.advance(1);
+    canvas.text(100, 100, 0, "later");
+    commands(&mut h, &mut canvas);
+    h.advance(4);
+    assert_eq!(parts(&h), [true, false]);
+    assert!(h.canvas.windows[&1].raw == canvas.raw());
+
+    // Pixels without commands end the change halfway: tiles that need no base.
+    h.trace.clear();
+    full_canvas(&mut canvas, 3);
+    commands(&mut h, &mut canvas);
+    h.advance(1);
+    canvas.pixels(rdui::Rect::new(0, 0, 2, 2), &[0xF800; 4]);
+    commands(&mut h, &mut canvas);
+    h.advance(24);
+    assert_eq!(parts(&h), [true]);
+    assert!(h.trace.iter().filter(|p| p.kind == protocol::WINDOW_TILE).all(|p| p.payload[16] & 2 == 0));
+    assert!(h.canvas.windows[&1].raw == canvas.raw());
+
+    // A small change is one command again.
+    h.trace.clear();
+    canvas.text(8, 8, 0, "x");
+    commands(&mut h, &mut canvas);
+    h.advance(1);
+    assert_eq!(parts(&h), [false]);
+    assert!(h.canvas.windows[&1].raw == canvas.raw());
+}
+
+#[test]
+fn a_lane_lost_between_the_parts_of_a_change_is_repaired_by_tiles() {
+    use rdehost::delivery::SCREEN;
+    use rdproto::draw::{self, Draw};
+    let now = Instant::now();
+    let viewport = Rect::new(0, 0, 640, 480);
+    let mut flow = Flow::new(128_000, 32768, now);
+    flow.screen = true;
+    let mut stream = WindowStream::new(protocol::CACHE_BYTES);
+    stream.draw = true;
+    let mut canvas = rdui::Canvas::new(320, 240);
+    full_canvas(&mut canvas, 5);
+    let mut w = Window::new(1, 320, 240, false);
+    w.deep = true;
+    w.pixels = Arc::new(canvas.raw().to_vec());
+    stream.drawn(&w, canvas.take().0, false);
+    let pass = |flow: &mut Flow, stream: &mut WindowStream, w: &Window| {
+        flow.tokens = 8192.0;
+        stream.media(std::slice::from_ref(w), viewport, (0, 0), 0, flow, now).unwrap();
+        [CONTROL, SCREEN].map(|lane| {
+            let mut bytes = vec![];
+            flow.flush(lane, &mut bytes, false).unwrap();
+            let mut input = bytes.as_slice();
+            let mut parser = protocol::Parser::default();
+            std::iter::from_fn(|| parser.feed(&mut input).unwrap()).collect::<Vec<_>>()
+        })
+    };
+    let first = pass(&mut flow, &mut stream, &w);
+    assert_eq!(first[SCREEN].iter().map(|p| p.kind).collect::<Vec<_>>(), [draw::KIND]);
+    assert!(Draw::decode(&first[SCREEN][0].payload, PixelFormat::Rgb565).unwrap().more);
+    let cells = flow.reset_screen(1, false);
+    stream.screen_reset(&cells);
+    let mut sent = vec![];
+    for _ in 0..40 {
+        for packet in pass(&mut flow, &mut stream, &w).into_iter().flatten() {
+            flow.applied(CONTROL, packet.seq.max(flow.lanes[CONTROL].ack), now).unwrap();
+            sent.push(packet);
+        }
+    }
+    let tiles: Vec<_> = sent.iter().filter(|p| p.kind == protocol::WINDOW_TILE).collect();
+    assert!(!tiles.is_empty() && tiles.iter().all(|p| p.payload[16] & 2 == 0));
+    assert!(sent.iter().all(|p| p.kind != draw::KIND));
+    assert!(stream.records[&1].dirty.is_empty());
 }
 
 #[test]
@@ -1495,38 +1608,46 @@ fn shell_restore_holds_pixels_when_its_signature_changes_before_scene_applied() 
 }
 
 #[test]
-fn shadows_are_flagged_and_frames_join_the_window_above() {
+fn floating_windows_are_flagged_and_frames_join_the_window_above() {
     let mut h = Harness::new();
     let mut canvas = model::Model::default();
     canvas.apply(protocol::Packet { kind: protocol::WELCOME, seq: 0,
         payload: serde_json::to_vec(&json!({"generation":1,"width":320,"height":240,"render_mode":"windows-v1",
             "pixel_format":"RGB332","window_tile":[64,32],"window_cache_bytes":protocol::CACHE_BYTES,
-            "extensions":["shadow-v1"]})).unwrap() }).unwrap();
+            "extensions":["chrome-v1"]})).unwrap() }).unwrap();
     h.canvas = canvas;
-    h.stream.shadow = true;
+    h.stream.chrome = true;
     h.add(1, 0, 200, 320, 40, [0, 0, 0, 255], false);
     h.windows[0].app_id = "shell:taskbar".into();
     h.add(2, 0, 0, 320, 200, [0, 0, 224, 255], false);
     h.windows[1].maximized = true;
-    h.add(3, 16, 16, 104, 4, [224, 0, 0, 255], false);
+    h.add(3, 40, 20, 100, 32, [224, 0, 0, 255], false);
     h.windows[2].app_id = "shell:frame".into();
-    h.add(4, 20, 20, 100, 60, [224, 224, 224, 255], false);
+    h.add(4, 40, 52, 100, 60, [224, 224, 224, 255], false);
+    for frame_or_content in [2, 3] { h.windows[frame_or_content].active = true; }
     h.advance(4);
     let flags = |h: &Harness| {
         let scene = h.trace.iter().rev().find(|p| p.kind == protocol::SCENE).unwrap();
         let (_, entries) = scene::decode(&scene.payload, protocol::CACHE_BYTES, tile::PixelFormat::Rgb332).unwrap();
-        entries.iter().map(|e| (e.shadow, e.frame)).collect::<Vec<_>>()
+        entries.iter().map(|e| (e.floating, e.frame, e.active)).collect::<Vec<_>>()
     };
-    assert_eq!(flags(&h), [(false, false), (false, false), (false, true), (true, false)]);
-    // The outline runs from the frame's (16, 16) to the window's (120, 80).
-    assert_eq!(h.pixel(120, 50), [0, 0, 111, 255], "half dark over the maximized window");
-    assert_eq!(h.pixel(50, 80), [0, 0, 111, 255]);
-    assert_eq!(h.pixel(15, 50), [0, 0, 255, 255], "none on the left");
+    let flat = (false, false, false);
+    assert_eq!(flags(&h), [flat, flat, (false, true, false), (true, false, true)]);
+    // One outline, from the frame's (40, 20) to the window's (140, 112).
+    assert_eq!(h.pixel(300, 190), [0, 0, 255, 255], "far from the shadow");
+    for (x, y) in [(36, 60), (143, 60), (90, 116)] {
+        assert!(h.pixel(x, y)[2] < 240, "no shadow at {x}, {y}");
+    }
+    assert_eq!(h.pixel(90, 21), [255, 0, 0, 255], "the frame");
+    assert_eq!(h.pixel(90, 52), [255; 4], "no seam between the frame and its window");
+    for (x, y) in [(40, 20), (139, 20), (40, 111), (139, 111)] {
+        assert!(h.pixel(x, y)[2] < 255, "a square corner at {x}, {y}");
+    }
     // A frame never ends a scene, even before the host restacks it.
     let frame = h.windows.remove(2);
     h.windows.push(frame);
     h.advance(1);
-    assert_eq!(flags(&h), [(false, false), (false, false), (true, false), (false, false)]);
+    assert_eq!(flags(&h), [flat, flat, (true, false, true), (false, false, true)]);
 }
 
 // A raster app supplies only pixels. There are no recorded drawing commands.

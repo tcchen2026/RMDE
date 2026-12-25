@@ -3,7 +3,7 @@ name = "rdui"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "The UI kit of RemoteDE's built-in apps: flat, monospace, drawn with draw-v1 commands"
+description = "The UI kit of RMDE's built-in apps: flat, monospace, drawn with draw-v1 commands"
 
 [dependencies]
 rddraw = { path = "../../draw" }

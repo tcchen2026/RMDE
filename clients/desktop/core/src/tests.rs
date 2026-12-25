@@ -14,8 +14,7 @@ mod data;
 mod draw;
 mod ime;
 mod cursor;
-mod shadow;
-mod glass;
+mod look;
 mod profile;
 mod video;
 
@@ -581,7 +580,10 @@ fn geometry_resize_and_destroy_keep_canonical_storage_separate() {
         &data::scene(19, 6, &[]),
     )
     .unwrap();
-    model.frame(|f| assert!(f.bgra.chunks_exact(4).all(|p| p == rdproto::scene::DESKTOP_BGRA)));
+    let mut empty = Model::default();
+    feed(&mut empty, &mut wire::Parser::default(), &data::welcome()).unwrap();
+    let wallpaper = empty.frame(|f| f.bgra.to_vec()).unwrap();
+    model.frame(|f| assert_eq!(f.bgra, wallpaper));
     assert!(model.windows.is_empty());
 }
 
@@ -835,8 +837,8 @@ fn hello_is_exact_and_revocation_keeps_last_frame() {
         wire::object(&wire::hello(&Target::new("fixture"))[16..]).unwrap(),
         json!({"version":1,"action":"attach","max_bps":10000000,"profile":"medium",
         "credit_bytes":4194304,"render_mode":"windows-v1","window_cache_bytes":201326592,
-        "extensions":["wheel-v1","keymap-v1","repeat-v1","resize-v1","pacing-v1","lanes-v1","draw-v1","ime-v1","cursor-v1","shadow-v1","profile-v1","vp8-v1"],
-        "draw_font":rddraw::STRIKE_SHA256,"keyboard":{"layout":"us","variant":"","model":"pc105","options":""}})
+        "extensions":["wheel-v1","keymap-v1","repeat-v1","resize-v1","pacing-v1","lanes-v1","draw-v1","ime-v1","cursor-v1","chrome-v1","profile-v1","vp8-v1"],
+        "draw_font":rddraw::ART_SHA256,"keyboard":{"layout":"us","variant":"","model":"pc105","options":""}})
     );
     // A window's size is clamped to the ranges and rounded down to even numbers.
     for ((width, height), expected) in [

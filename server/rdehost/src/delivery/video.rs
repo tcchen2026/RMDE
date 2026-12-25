@@ -154,7 +154,7 @@ impl Video {
             r.repair.extend(v.cells.iter().copied());
             r.dirty.extend(v.cells);
             r.try_patch = true;
-            r.batch = None;
+            r.drop_batch();
             r.motion = Watch::default();
         }
     }
@@ -255,7 +255,7 @@ impl Video {
             rec.revealed.remove(t);
         }
         ready.retain(|t| rec.dirty.contains(t));
-        rec.batch = None;
+        rec.drop_batch();
         rec.probe_until = None;
         self.generation = generation;
         self.active = Some(v);
@@ -288,17 +288,17 @@ impl Video {
             || w.capture_blocked
             || rec.native
             || v.cells.iter().any(|t| !rec.visible.contains(t))
-            || !w.opaque_covers(v.area.offset(w.x, w.y))
+            || !w.opaque(v.area.offset(w.x, w.y))
                 && v.cells
                     .iter()
-                    .any(|&t| !w.opaque_covers(w.tile_rect(t).offset(w.x, w.y)))
+                    .any(|&t| !w.opaque(w.tile_rect(t).offset(w.x, w.y)))
         {
             v.ending = true;
         }
         for t in &v.cells {
             v.changed |= rec.dirty.remove(t);
         }
-        rec.batch = None;
+        rec.drop_batch();
         // A stalled transport can hold a keyframe longer than the idle timer.
         // Complete it before considering a timeout or another source image.
         if !v.worker.busy && v.pending.is_none() && now >= v.idle {

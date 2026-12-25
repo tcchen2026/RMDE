@@ -1083,8 +1083,11 @@ pub struct Record {
     /// The last frame this window sent on each lane.
     pub last: [u32; 2],
     /// draw-v1: a built-in window's commands since every cell was in sync;
-    /// sent as one DRAW, or dropped for tiles.
+    /// sent as DRAW, or dropped for tiles.
     pub batch: Option<Vec<draw::Op>>,
+    /// The cells that parts of the batch already sent wrote. The viewer has
+    /// neither their old pixels nor all of the new.
+    partial: BTreeSet<usize>,
     // Look for motion once per damage batch, not on every pacing tick.
     check_scroll: bool,
     try_patch: bool,
@@ -1125,6 +1128,12 @@ impl Record {
         }
     }
 
+    /// The window's changes go as tiles.
+    fn drop_batch(&mut self) {
+        self.batch = None;
+        self.partial.clear();
+    }
+
     fn follow_scroll(&mut self, flow: &Flow, now: Instant) {
         if self.lane == SCREEN {
             self.scroll_until = flow.min_rtt().map(|rtt| now + 2 * rtt + flow.media_interval());
@@ -1157,6 +1166,7 @@ impl Record {
             lane: CONTROL,
             last: [0; 2],
             batch: None,
+            partial: BTreeSet::new(),
             check_scroll: false,
             try_patch: true,
             origins: Vec::new(),
@@ -1166,7 +1176,7 @@ impl Record {
             probe_until: None,
             motion: video::Watch::default(),
             repair: BTreeSet::new(),
-            native: false,
+            native: window.deep,
         }
     }
 }
@@ -1191,6 +1201,33 @@ pub struct Stats {
     pub video_encode_us: u64,
 }
 
+/// What the visible cells and the scene depend on.
+#[derive(Debug, PartialEq)]
+struct Shape {
+    key: u64,
+    signature: Signature,
+    x: i32,
+    y: i32,
+    floating: bool,
+    active: bool,
+    glass: scene::Glass,
+    solid: Vec<Rect>,
+}
+
+impl Shape {
+    fn new(w: &Window) -> Self {
+        Self {
+            key: w.key, signature: w.signature.clone(), x: w.x, y: w.y,
+            floating: w.floating(), active: w.active, glass: w.glass, solid: w.solid.clone(),
+        }
+    }
+
+    fn matches(&self, w: &Window) -> bool {
+        (self.key, self.x, self.y, self.floating, self.active, self.glass) == (w.key, w.x, w.y, w.floating(), w.active, w.glass)
+            && self.signature == w.signature && self.solid == w.solid
+    }
+}
+
 pub struct WindowStream {
     pub records: BTreeMap<u64, Record>,
     pub pixel_format: tile::PixelFormat,
@@ -1198,12 +1235,15 @@ pub struct WindowStream {
     highest_sent_id: u32,
     /// draw-v1 was negotiated.
     pub draw: bool,
-    /// shadow-v1 was negotiated.
-    pub shadow: bool,
+    /// chrome-v1 was negotiated.
+    pub chrome: bool,
+    /// Commands that draw windows from nothing, for windows that have no
+    /// record yet.
+    openings: BTreeMap<u64, Vec<draw::Op>>,
     next_id: u32,
     pub revision: u32,
     sent_scene: Option<Vec<Entry>>,
-    visibility_signature: Vec<(u64, Signature, i32, i32, bool)>,
+    shapes: Vec<Shape>,
     /// The desktop that visibility was computed for; resize-v1 changes it.
     viewport: Rect,
     rotate: usize,
@@ -1241,13 +1281,14 @@ impl WindowStream {
     pub fn poll_video(&mut self, now: Instant) {
         self.video.poll(now);
     }
+    fn same_shapes(&self, windows: &[Window]) -> bool {
+        let mut shapes = self.shapes.iter();
+        scene_windows(windows).all(|w| shapes.next().is_some_and(|s| s.matches(w))) && shapes.next().is_none()
+    }
     pub fn has_work(&self, windows: &[Window], viewport: Rect) -> bool {
-        let signature: Vec<_> = scene_windows(windows)
-            .map(|w| (w.key, w.signature.clone(), w.x, w.y, w.casts_shadow()))
-            .collect();
         self.sent_scene.is_none()
             || self.video.ready(Instant::now())
-            || signature != self.visibility_signature
+            || !self.same_shapes(windows)
             || viewport != self.viewport
             || self
                 .records
@@ -1261,11 +1302,12 @@ impl WindowStream {
             identities: BTreeMap::new(),
             highest_sent_id: 0,
             draw: false,
-            shadow: false,
+            chrome: false,
+            openings: BTreeMap::new(),
             next_id: 1,
             revision: 0,
             sent_scene: None,
-            visibility_signature: Vec::new(),
+            shapes: Vec::new(),
             viewport: Rect::new(0, 0, 0, 0),
             rotate: 0,
             cache_limit,
@@ -1336,33 +1378,50 @@ impl WindowStream {
                 r.dirty.insert(t);
                 r.base.remove(&t);
                 r.try_patch = true;
-                r.batch = None;
+                r.drop_batch();
             }
         }
     }
     /// A built-in window's drawing since the last pass (draw-v1). Commands
-    /// extend its batch while every other cell is in sync; drawing without
-    /// a command, or a batch over 64 KiB (a hidden window that keeps
-    /// drawing), sends tiles instead.
-    pub fn drawn(&mut self, key: u64, ops: Vec<draw::Op>, unrecorded: bool) {
-        let Some(rec) = self.records.get_mut(&key) else {
-            return;
-        };
-        rec.native = true;
+    /// extend its batch while every other cell is in sync, or start one
+    /// that needs nothing if they begin by filling the window. Drawing
+    /// without a command, or a batch over 64 KiB (a hidden window that
+    /// keeps drawing), sends tiles instead.
+    pub fn drawn(&mut self, window: &Window, mut ops: Vec<draw::Op>, unrecorded: bool) {
         if !self.draw || unrecorded {
-            rec.batch = None;
+            self.openings.remove(&window.key);
+            if let Some(rec) = self.records.get_mut(&window.key) {
+                rec.drop_batch();
+            }
             return;
         }
         if ops.is_empty() {
             return;
         }
-        match &mut rec.batch {
+        let opening = ops.iter().rposition(|op| fills(op, &window.signature));
+        ops.drain(..opening.unwrap_or(0));
+        // A window that is new, or that changed its shape, gets a new record
+        // when the scene does.
+        let Some(rec) = self.records.get_mut(&window.key).filter(|r| r.signature == window.signature) else {
+            let batch = self.openings.entry(window.key).or_default();
+            if opening.is_some() {
+                batch.clear();
+            }
+            if opening.is_some() || !batch.is_empty() {
+                batch.extend(ops);
+            }
+            if batch_size(batch) > MAX_BATCH {
+                self.openings.remove(&window.key);
+            }
+            return;
+        };
+        match rec.batch.as_mut().filter(|_| opening.is_none()) {
             Some(batch) => batch.extend(ops),
-            None if rec.dirty.is_empty() => rec.batch = Some(ops),
-            None => {}
+            None if opening.is_some() || rec.dirty.is_empty() => rec.batch = Some(ops),
+            None => return,
         }
-        if rec.batch.as_ref().is_some_and(|b| b.iter().map(|op| draw::size(op, self.pixel_format)).sum::<usize>() > 64 * 1024) {
-            rec.batch = None;
+        if rec.batch.as_ref().is_some_and(|b| batch_size(b) > MAX_BATCH) {
+            rec.drop_batch();
         }
     }
     /// True when everything the window sent has been written out.
@@ -1379,7 +1438,7 @@ impl WindowStream {
             );
             r.base.clear();
             r.try_patch = true;
-            r.batch = None;
+            r.drop_batch();
         }
     }
     fn sync_scene(
@@ -1390,7 +1449,6 @@ impl WindowStream {
         now: Instant,
     ) -> Result<bool> {
         let mut entries = Vec::new();
-        let mut visibility = Vec::new();
         self.identify(windows)?;
         let shown = scene_windows(windows).count();
         for (index, w) in scene_windows(windows).enumerate() {
@@ -1408,20 +1466,19 @@ impl WindowStream {
                 (id, epoch.checked_add(1).ok_or("window epoch wrapped")?)
             };
             let mut entry = w.entry(id, epoch);
-            if entry.width > 2 && i32::from(entry.height) >= scene::TITLE_HEIGHT + 2 {
-                entry.glass = w.glass;
-            }
-            if self.shadow {
+            entry.glass = w.glass;
+            if self.chrome {
                 // A frame sits just under its window, so never on top.
-                entry.frame = w.app_id == "shell:frame" && index + 1 < shown;
-                entry.shadow = w.casts_shadow();
+                entry.frame = w.is_frame() && index + 1 < shown;
+                entry.floating = w.floating();
+                entry.active = w.active && !entry.frame;
             }
             entries.push(entry);
-            visibility.push((w.key, w.signature.clone(), w.x, w.y, w.casts_shadow()));
         }
         scene::validate(&entries, self.cache_limit, self.pixel_format)?;
-        let keys: BTreeSet<_> = visibility.iter().map(|v| v.0).collect();
+        let keys: BTreeSet<_> = scene_windows(windows).map(|w| w.key).collect();
         self.records.retain(|key, _| keys.contains(key));
+        self.openings.retain(|key, _| windows.iter().any(|w| w.key == *key));
         for (w, e) in scene_windows(windows).zip(&entries) {
             if !self
                 .records
@@ -1434,6 +1491,7 @@ impl WindowStream {
                 );
                 let mut record = Record::new(w, e.id, e.epoch);
                 if wait_scene { record.wait_scene = u32::MAX; }
+                record.batch = self.openings.remove(&w.key).filter(|ops| ops.first().is_some_and(|op| fills(op, &w.signature)));
                 self.records.insert(w.key, record);
                 self.identities.insert(w.key, (e.id, e.epoch));
             }
@@ -1461,7 +1519,7 @@ impl WindowStream {
             self.revision = revision;
             self.stats.scene_messages += 1;
         }
-        if visibility != self.visibility_signature || viewport != self.viewport {
+        if !self.same_shapes(windows) || viewport != self.viewport {
             for (index, w) in windows
                 .iter()
                 .enumerate()
@@ -1471,7 +1529,7 @@ impl WindowStream {
                 let r = self.records.get_mut(&w.key).unwrap();
                 let visible: BTreeSet<_> = (0..w.tile_count())
                     .filter(|&t| {
-                        !covered(windows, index, w.tile_rect(t).offset(w.x, w.y), viewport)
+                        !covered(windows, index, w.tile_rect(t).offset(w.x, w.y), viewport, self.chrome)
                     })
                     .collect();
                 r.revealed.extend(visible.difference(&r.visible));
@@ -1479,7 +1537,7 @@ impl WindowStream {
                 r.revealed.retain(|t| visible.contains(t));
                 r.visible = visible;
             }
-            self.visibility_signature = visibility;
+            self.shapes = scene_windows(windows).map(Shape::new).collect();
             self.viewport = viewport;
             self.stats.visibility_rebuilds += 1;
         }
@@ -1547,6 +1605,7 @@ impl WindowStream {
         let deadline = cpu_time() + Duration::from_millis(8);
         let background = flow.background_budget(now);
         'windows: for (w, mut ready) in items {
+            let format = w.format(self.pixel_format);
             let rec = self.records.get_mut(&w.key).unwrap();
             let nt = w.tile_count();
             // New and newly uncovered cells must repair promptly.
@@ -1561,7 +1620,7 @@ impl WindowStream {
                 continue;
             }
             if rec.batch.is_some() {
-                match send_draw(rec, w, flow, &mut self.stats, now, self.pixel_format)? {
+                match send_draw(rec, w, flow, &mut self.stats, now, format)? {
                     Some(true) => continue,
                     // Not admitted now; the batch waits.
                     Some(false) if flow.screen => continue 'windows,
@@ -1576,7 +1635,7 @@ impl WindowStream {
                         return Ok(());
                     }
                     let rect = w.tile_rect(t);
-                    let q = w.cell(rect, self.pixel_format)?;
+                    let q = w.cell(rect, format)?;
                     self.stats.encoded_source_bytes += (rect.w * rect.h * 4) as u64;
                     self.stats.encode_attempts += 1;
                     if rec.base.get(&t) == Some(&q) {
@@ -1628,7 +1687,7 @@ impl WindowStream {
             if self.draw && rec.check_scroll && flow.open(lane) {
                 rec.check_scroll = false;
                 if let Some(plan) =
-                    scroll::detect(w, rec, &ready, self.pixel_format, deadline, &mut self.stats)?
+                    scroll::detect(w, rec, &ready, format, deadline, &mut self.stats)?
                 {
                     if !plan.send(w, rec, flow, tick, now, &mut self.stats)? {
                         rec.check_scroll = true;
@@ -1642,7 +1701,7 @@ impl WindowStream {
             if copied {
                 rec.motion.damage_tick = None;
             } else if cpu_time() < deadline {
-                self.video.consider(rec, w, &mut ready, flow, self.pixel_format, now)?;
+                self.video.consider(rec, w, &mut ready, flow, format, now)?;
             }
             let pointer = (w.focused && !rec.pointer_served && w.bounds().contains(Rect::new(mouse.0, mouse.1, 1, 1))).then(|| {
                 let cols = usize::from(w.signature.width).div_ceil(64);
@@ -1650,7 +1709,7 @@ impl WindowStream {
             });
             let mut pass = patch::Pass {
                 window: w,
-                format: self.pixel_format,
+                format,
                 flow,
                 stats: &mut self.stats,
                 tick,
@@ -1721,38 +1780,36 @@ impl WindowStream {
     }
 }
 
+/// The most bytes of commands kept for one window.
+const MAX_BATCH: usize = draw::MAX_BODY;
+
+fn batch_size(ops: &[draw::Op]) -> usize {
+    ops.iter().map(|op| draw::size(op, tile::PixelFormat::Rgb565)).sum()
+}
+
+/// Whether a command covers the whole window, so what follows needs nothing
+/// from before it.
+fn fills(op: &draw::Op, shape: &Signature) -> bool {
+    matches!(*op, draw::Op::Fill { x: 0, y: 0, w, h, .. } if (w, h) == (shape.width, shape.height))
+}
+
 /// The cells `ops` write, within the window.
 fn drawn_cells(w: &Window, ops: &[draw::Op]) -> BTreeSet<usize> {
     let bounds = Rect::new(0, 0, w.signature.width.into(), w.signature.height.into());
     let cols = usize::from(w.signature.width).div_ceil(64);
-    let s = rddraw::strike();
     let mut cells = BTreeSet::new();
-    for op in ops {
-        let r = match *op {
-            draw::Op::Fill { x, y, w, h, .. } => Rect::new(x.into(), y.into(), w.into(), h.into()),
-            draw::Op::Copy { x, y, w, h, dx, dy } => Rect::new(
-                i32::from(x) + i32::from(dx),
-                i32::from(y) + i32::from(dy),
-                w.into(),
-                h.into(),
-            ),
-            draw::Op::Text { x, y, ref text, .. } => {
-                Rect::new(x.into(), y.into(), (s.width(text) * s.cell_w) as i32, s.cell_h as i32)
-            }
-        };
-        if let Some(r) = r.intersection(bounds) {
-            for cy in r.y / 32..=(r.y + r.h - 1) / 32 {
-                for cx in r.x / 64..=(r.x + r.w - 1) / 64 {
-                    cells.insert(cy as usize * cols + cx as usize);
-                }
+    for r in ops.iter().filter_map(|op| crate::builtin::op_rect(op).intersection(bounds)) {
+        for cy in r.y / 32..=(r.y + r.h - 1) / 32 {
+            for cx in r.x / 64..=(r.x + r.w - 1) / 64 {
+                cells.insert(cy as usize * cols + cx as usize);
             }
         }
     }
     cells
 }
 
-/// Sends a window's batch as one DRAW. Some(false): not admitted now.
-/// None: tiles instead, because the batch can't go or tiles are smaller.
+/// Sends a window's batch. Some(false): not all of it was admitted now.
+/// None: tiles instead, because they are smaller.
 fn send_draw(
     rec: &mut Record,
     w: &Window,
@@ -1761,58 +1818,82 @@ fn send_draw(
     now: Instant,
     format: tile::PixelFormat,
 ) -> Result<Option<bool>> {
-    let ops = rec.batch.as_ref().expect("a batch");
-    let payload = draw::Draw { window: rec.id, epoch: rec.epoch, ops: ops.clone() }.encode(format);
-    let Some(payload) = payload.ok().filter(|p| p.len() <= wire::MAX_PAYLOAD) else {
-        rec.batch = None;
-        return Ok(None);
-    };
-    let written = drawn_cells(w, ops);
-    if payload.len() > 4096 {
+    let mut ops = rec.batch.take().expect("a batch");
+    let size = batch_size(&ops);
+    if rec.partial.is_empty() && size > 4096 {
         // Encoding tiles costs CPU, so only a large batch is compared.
         let mut tiles = 0;
         let step = format.bytes_per_pixel(w.signature.alpha);
-        for &t in &written {
+        for t in drawn_cells(w, &ops) {
             let q = w.cell(w.tile_rect(t), format)?;
             tiles += 33 + tile::encode(&q, rec.base.get(&t).map(Vec::as_slice), step)?.1.len();
         }
-        if tiles < payload.len() {
-            rec.batch = None;
+        if tiles < size && tiles < encode(rec, false, ops.clone(), format)?.len() {
             return Ok(None);
         }
     }
-    // A keystroke's echo is a small DRAW of the focused window.
-    let wanted = if flow.screen && !(w.focused && payload.len() <= 4096) {
+    // A keystroke's echo is a small DRAW of the focused window. The parts of
+    // one change stay on one lane.
+    let wanted = if !rec.partial.is_empty() {
+        rec.lane
+    } else if flow.screen && !(w.focused && size <= 4096) {
         SCREEN
     } else {
         CONTROL
     };
     let from = rec.lane;
-    if wanted != from {
-        if rec.last[from] > flow.lanes[from].ack {
-            return Ok(Some(false));
-        }
-        rec.lane = wanted;
-    }
-    let lane = rec.lane;
-    let cells = written.iter().map(|&t| (w.key, t)).collect();
-    if !flow.media_cells(lane, draw::KIND, &payload, cells, now)? {
+    if wanted != from && rec.last[from] > flow.lanes[from].ack {
+        rec.batch = Some(ops);
         return Ok(Some(false));
     }
-    // The client's pixels now equal the window's in every cell the batch
-    // wrote; the rest of the damage rectangle didn't change.
-    for &t in &written {
-        rec.base.insert(t, w.cell(w.tile_rect(t), format)?);
-        rec.revealed.remove(&t);
-    }
-    for t in std::mem::take(&mut rec.dirty) {
-        if !written.contains(&t) && rec.base.get(&t) != Some(&w.cell(w.tile_rect(t), format)?) {
-            rec.dirty.insert(t);
+    let lane = wanted;
+    rec.lane = lane;
+    loop {
+        // One frame must fit what a slow link takes at once.
+        let limit = flow.burst_bytes().min(MAX_BATCH) - 16 - draw::HEADER;
+        let mut size = 0;
+        let end = ops.iter().position(|op| {
+            size += draw::size(op, format);
+            size > limit
+        });
+        let rest = ops.split_off(end.unwrap_or(ops.len()));
+        let more = !rest.is_empty();
+        let payload = encode(rec, more, ops.clone(), format)?;
+        let mut written = drawn_cells(w, &ops);
+        let cells = written.iter().map(|&t| (w.key, t)).collect();
+        if !flow.media_cells(lane, draw::KIND, &payload, cells, now)? {
+            ops.extend(rest);
+            rec.batch = Some(ops);
+            return Ok(Some(false));
         }
+        rec.last[lane] = flow.lanes[lane].sequence;
+        stats.draws += 1;
+        stats.draw_bytes += 16 + payload.len() as u64;
+        if more {
+            for t in written {
+                rec.base.remove(&t);
+                rec.dirty.insert(t);
+                rec.partial.insert(t);
+            }
+            ops = rest;
+            continue;
+        }
+        // The client's pixels now equal the window's in every cell the batch
+        // wrote; the rest of the damage rectangle didn't change.
+        written.append(&mut rec.partial);
+        for &t in &written {
+            rec.base.insert(t, w.cell(w.tile_rect(t), format)?);
+            rec.revealed.remove(&t);
+        }
+        for t in std::mem::take(&mut rec.dirty) {
+            if !written.contains(&t) && rec.base.get(&t) != Some(&w.cell(w.tile_rect(t), format)?) {
+                rec.dirty.insert(t);
+            }
+        }
+        return Ok(Some(true));
     }
-    rec.last[lane] = flow.lanes[lane].sequence;
-    rec.batch = None;
-    stats.draws += 1;
-    stats.draw_bytes += 16 + payload.len() as u64;
-    Ok(Some(true))
+}
+
+fn encode(rec: &Record, more: bool, ops: Vec<draw::Op>, format: tile::PixelFormat) -> Result<Vec<u8>> {
+    draw::Draw { window: rec.id, epoch: rec.epoch, more, ops }.encode(format)
 }

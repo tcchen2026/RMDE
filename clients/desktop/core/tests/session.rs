@@ -797,10 +797,11 @@ fn desktop_size_is_negotiated_and_desktop_resizes_the_frame() {
     session
         .frame(|frame| {
             assert_eq!((frame.width, frame.height, frame.stride), (1000, 700, 4000));
-            for row in 0..200 {
+            // The first window; the wallpaper follows the size.
+            for row in 0..96 {
                 assert_eq!(
-                    frame.bgra[row * 4000..][..1280],
-                    data::BGRA[row * 1280..][..1280]
+                    frame.bgra[row * 4000..][..512],
+                    data::BGRA[row * 1280..][..512]
                 );
             }
         })

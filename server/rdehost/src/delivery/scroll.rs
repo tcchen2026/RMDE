@@ -229,6 +229,7 @@ pub(super) fn detect(
         ops.reverse();
     }
     let payload = draw::Draw {
+        more: false,
         window: rec.id,
         epoch: rec.epoch,
         ops,

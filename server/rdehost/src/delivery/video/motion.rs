@@ -98,7 +98,7 @@ pub(super) fn candidate(
     let mut count = 0;
     for &t in ready {
         let cell = w.tile_rect(t);
-        if !w.opaque_covers(cell.offset(w.x, w.y)) {
+        if !w.opaque(cell.offset(w.x, w.y)) {
             continue;
         }
         let fingerprint = fingerprint(w, cell)?;
@@ -131,7 +131,7 @@ pub(super) fn candidate(
         rec.visible.contains(&t)
             && (rec.hot(t, tick) || slow.is_some() && rec.motion.samples[t].pass == pass)
             && !w.source_dirty.contains(&(t / cols / 2 * cols + t % cols))
-            && w.opaque_covers(w.tile_rect(t).offset(w.x, w.y))
+            && w.opaque(w.tile_rect(t).offset(w.x, w.y))
     });
     let rect = w.tile_rect(a).union(w.tile_rect(b));
     if rect.w < 96 || rect.h < 64 || !video::valid_size((rect.w as u16, rect.h as u16)) {

@@ -282,8 +282,9 @@ impl Logins {
             pending: Cell::new(None),
         };
         for entry in &mut entries[..recent_count] {
-            // Opening the dialog with --no-vp8 also overrides saved logins.
+            // Opening the dialog with --no-vp8 or --glass also overrides saved logins.
             entry.vp8 &= logins.initial.vp8;
+            entry.glass |= logins.initial.glass;
             logins.apply_profile(entry, false);
         }
         // Suggestions alone must leave the address field empty.

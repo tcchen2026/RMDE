@@ -5,6 +5,7 @@ RDECLIENT := $(CURDIR)/clients/desktop/target/release/rdeclient
 LINUX_CLIENT := clients/desktop/target/x86_64-unknown-linux-gnu/release/rdeclient
 FONTS_VENV := $(CURDIR)/tmp/fonts-build/venv
 STRIKE := $(CURDIR)/build/fonts/rmde-mono-14.rdf
+ICONS := $(CURDIR)/build/icons.json
 export RMDE_BUILD := $(shell git log -1 --format=%ct 2>/dev/null || echo 0)
 export RMDE_REVISION := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo dev)
 
@@ -76,9 +77,15 @@ $(STRIKE): fonts/build.py fonts/requirements.txt
 	$(FONTS_VENV)/bin/pip install -q -r fonts/requirements.txt
 	TMPDIR="$(CURDIR)/tmp" $(FONTS_VENV)/bin/python -B fonts/build.py
 
-test-tools:
+test-tools: $(ICONS)
 	mkdir -p tmp
 	$(MAKE) -C server test-build reference-build
+
+# The icons as the reference painter reads them.
+$(ICONS): $(STRIKE) draw/examples/icons.rs $(wildcard draw/src/*.rs)
+	mkdir -p tmp
+	TMPDIR="$(CURDIR)/tmp" cargo run -q --manifest-path draw/Cargo.toml --example icons > $@.new
+	mv $@.new $@
 
 doctor:
 	rustc --version
@@ -89,7 +96,7 @@ test: build host-test client-test kit-test reference-test
 
 reference-test: build
 	TMPDIR="$(CURDIR)/tmp" $(PYTHON) -B -m unittest discover -s server/tests/reference -t server/tests -v
-	TMPDIR="$(CURDIR)/tmp" $(PYTHON) -B server/tests/reference/compose_checks.py
+	cd clients/desktop/tests && TMPDIR="$(CURDIR)/tmp" $(PYTHON) -B -m unittest -v test_draw_reference test_capture
 
 check-python:
 	$(PYTHON) -B server/tools/stop_python_host.py --check

@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Server-side frames (W8): a toplevel that asks for them, through
 //! xdg-decoration (Qt) or KDE's protocol (GTK windows without header bars),
-//! gets the kit's frame, the one the built-in apps draw. The frame is four
-//! thin built-in windows stacked just under the window: the title bar on
-//! top, and the three other sides, so no hidden pixels are kept or sent.
-//! They follow the window's place, size, focus and title; the title moves
-//! the window, the border resizes it, and the buttons act on it.
+//! gets the kit's title bar, the one the built-in apps draw. It is a thin
+//! built-in window on top of the window's upper edge, stacked just under it,
+//! so no hidden pixels are kept or sent; the viewer rounds and shades the
+//! two as one. It follows the window's place, size, focus and title; the
+//! title moves the window, a band around both resizes it, and the buttons
+//! act on it.
 use super::{Compositor, Role};
 use crate::{builtin::Builtin, window::Rect};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
-use rdui::widgets::{title_height, TitleAction, TitleBar, BORDER};
-use rdui::{theme, App, Canvas, Context, Event};
+use rdui::widgets::{title_height, TitleAction, TitleBar};
+use rdui::{App, Canvas, Context, Event, Glass, Icon};
 use smithay::reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource, Weak};
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, rc::Rc};
 
@@ -21,56 +22,54 @@ pub(super) struct Decorations {
     /// Surfaces that asked for server-side mode before their window
     /// existed (GTK asks as it creates the surface).
     pub early: Vec<Weak<WlSurface>>,
-    /// Frame piece window key to its piece.
-    pub frames: BTreeMap<u64, Piece>,
+    /// Frame window key to its frame.
+    pub frames: BTreeMap<u64, Frame>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Side {
-    Top,
-    Left,
-    Right,
-    Bottom,
+/// What a frame shows of the window it frames.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct State {
+    title: String,
+    icon: Option<Icon>,
+    active: bool,
+    maximized: bool,
 }
 
-pub(super) struct Piece {
+pub(super) struct Frame {
     pub content: u64,
-    side: Side,
-    /// The framed window's title, and whether it has the focus.
-    state: Rc<RefCell<(String, bool)>>,
+    state: Rc<RefCell<State>>,
 }
 
-/// A piece's app: the kit's title bar on top, a flat border elsewhere.
-struct PieceApp {
-    bar: Option<TitleBar>,
+/// A frame's app: the kit's title bar.
+struct FrameApp {
+    bar: TitleBar,
     size: (i32, i32),
-    state: Rc<RefCell<(String, bool)>>,
-    dirty: bool,
+    state: Rc<RefCell<State>>,
 }
 
-impl App for PieceApp {
+impl App for FrameApp {
     fn title(&self) -> String {
         String::new()
+    }
+
+    fn glass(&self) -> Glass {
+        Glass::Light
     }
 
     fn event(&mut self, e: &Event, cx: &mut Context) {
         match *e {
             Event::Resize { width, height } => {
                 self.size = (width, height);
-                if let Some(bar) = &mut self.bar {
-                    bar.layout(width, height);
-                }
-                self.dirty = true;
+                self.bar.layout(width, height);
             }
             Event::Wake => {
-                let (title, active) = &*self.state.borrow();
-                if let Some(bar) = &mut self.bar {
-                    bar.set_title(title);
-                    bar.set_active(*active);
-                }
-                self.dirty = true;
+                let state = self.state.borrow();
+                self.bar.set_title(&state.title);
+                self.bar.set_icon(state.icon);
+                self.bar.set_active(state.active);
+                self.bar.set_maximized(state.maximized);
             }
-            _ => match self.bar.as_mut().and_then(|bar| bar.event(e)) {
+            _ => match self.bar.event(e) {
                 Some(TitleAction::Move) => cx.start_move = true,
                 Some(TitleAction::Minimize) => cx.minimize = true,
                 Some(TitleAction::Maximize) => cx.maximize = true,
@@ -81,33 +80,19 @@ impl App for PieceApp {
     }
 
     fn paint(&mut self, c: &mut Canvas) {
-        match &mut self.bar {
-            Some(bar) => bar.paint(c),
-            None if std::mem::take(&mut self.dirty) => {
-                let color = if self.state.borrow().1 { theme::ACCENT } else { theme::STRONG };
-                c.fill(rdui::Rect::new(0, 0, self.size.0, self.size.1), color);
-            }
-            None => {}
-        }
+        self.bar.paint(c);
     }
 }
 
-/// Where a piece goes around `content`. The top piece reaches a border's
-/// depth under the window, so the title bar draws its frame unchanged.
-fn piece(side: Side, c: Rect) -> Rect {
-    let top = BORDER + title_height();
-    match side {
-        Side::Top => Rect::new(c.x - BORDER, c.y - top, c.w + 2 * BORDER, top + BORDER),
-        Side::Left => Rect::new(c.x - BORDER, c.y, BORDER, c.h),
-        Side::Right => Rect::new(c.x + c.w, c.y, BORDER, c.h),
-        Side::Bottom => Rect::new(c.x - BORDER, c.y + c.h, c.w + 2 * BORDER, BORDER),
-    }
+/// Where the frame of `content` goes: above it, as wide.
+fn piece(c: Rect) -> Rect {
+    Rect::new(c.x, c.y - title_height(), c.w, title_height())
 }
 
 /// The room inside a frame that fills `area`.
 pub(super) fn inset(area: Rect) -> Rect {
-    let top = BORDER + title_height();
-    Rect::new(area.x + BORDER, area.y + top, (area.w - 2 * BORDER).max(1), (area.h - top - BORDER).max(1))
+    let top = title_height();
+    Rect::new(area.x, area.y + top, area.w, (area.h - top).max(1))
 }
 
 /// The caller reserves any server-side frame before fitting the content.
@@ -135,10 +120,9 @@ fn position(room: Rect, mut content: Rect) -> Rect {
     content
 }
 
-/// The frame around `content`: the border on every side, the title bar on top.
+/// `content` with its frame.
 pub(super) fn outer(content: Rect) -> Rect {
-    let top = BORDER + title_height();
-    Rect::new(content.x - BORDER, content.y - top, content.w + 2 * BORDER, content.h + top + BORDER)
+    content.union(piece(content))
 }
 
 /// How far resizing reaches outside a window's outline, and inside it.
@@ -183,8 +167,8 @@ pub(super) fn edge_cursor(edges: ResizeEdge) -> &'static str {
 }
 
 impl Compositor {
-    /// The window whose border the pointer is on, and its edges: a band
-    /// mostly outside the one-pixel frame, as on Windows. The topmost
+    /// The window whose edge the pointer is on, and which: a band mostly
+    /// outside the window, as on Windows. The topmost
     /// window there decides; the shell's windows, maximized and full-screen
     /// ones aren't resized.
     pub(super) fn resize_zone(&self, x: i32, y: i32) -> Option<(u64, ResizeEdge)> {
@@ -304,21 +288,25 @@ impl Compositor {
             .collect();
         for content in missing {
             self.fit_mapped(content);
-            for side in [Side::Top, Side::Left, Side::Right, Side::Bottom] {
-                let state = Rc::new(RefCell::new((String::new(), false)));
-                let bar = (side == Side::Top).then(|| TitleBar::new(""));
-                let app = PieceApp { bar, size: (1, 1), state: state.clone(), dirty: true };
-                let key = self.insert_builtin(Builtin::new(Box::new(app), 1, 1), "shell:frame");
-                self.decorations.frames.insert(key, Piece { content, side, state });
-            }
+            let state = Rc::new(RefCell::new(State::default()));
+            let app = FrameApp { bar: TitleBar::new(""), size: (1, 1), state: state.clone() };
+            let key = self.insert_builtin(Builtin::new(Box::new(app), 1, 1), "shell:frame");
+            self.decorations.frames.insert(key, Frame { content, state });
         }
-        let pieces: Vec<(u64, u64, Side)> = self.decorations.frames.iter().map(|(&k, p)| (k, p.content, p.side)).collect();
+        let frames: Vec<(u64, u64)> = self.decorations.frames.iter().map(|(&k, f)| (k, f.content)).collect();
         let focus = self.active();
-        for (key, content, side) in pieces {
+        for (key, content) in frames {
             let Some(w) = self.windows.iter().find(|w| w.key == content) else { continue };
-            let (hidden, rect, title, active) = (!w.mapped || w.minimized || w.fullscreen, piece(side, w.bounds()), w.title.clone(), focus == Some(content));
+            let (hidden, rect) = (!w.mapped || w.minimized || w.fullscreen, piece(w.bounds()));
+            let state = State {
+                title: w.title.clone(),
+                icon: Some(self.desktop_shell.desktop.borrow().icon(&w.app_id)),
+                active: focus == Some(content),
+                maximized: w.maximized,
+            };
             let Some(frame) = self.window(key) else { continue };
             frame.minimized = hidden;
+            frame.maximized = state.maximized;
             let size = (frame.bounds().w, frame.bounds().h);
             if hidden {
                 continue;
@@ -328,9 +316,9 @@ impl Compositor {
             } else if let Some(frame) = self.window(key) {
                 (frame.x, frame.y) = (rect.x, rect.y);
             }
-            let state = &self.decorations.frames[&key].state;
-            if *state.borrow() != (title.clone(), active) {
-                *state.borrow_mut() = (title, active);
+            let shown = &self.decorations.frames[&key].state;
+            if *shown.borrow() != state {
+                *shown.borrow_mut() = state;
                 self.builtin_send(key, Event::Wake);
             }
         }
@@ -392,40 +380,35 @@ mod tests {
         let key = c.add_builtin(app, "builtin:notepad");
         c.decorations.wanted.insert(key);
         c.sync_frames();
-        let pieces = |c: &Compositor| -> Vec<(u64, Side)> { c.decorations.frames.iter().map(|(&k, p)| (k, p.side)).collect() };
-        assert_eq!(pieces(&c).len(), 4);
-        let frame = pieces(&c).into_iter().find(|p| p.1 == Side::Top).unwrap().0;
+        let frames = |c: &Compositor| -> Vec<u64> { c.decorations.frames.keys().copied().collect() };
+        assert_eq!(frames(&c).len(), 1);
+        let frame = frames(&c)[0];
         let fits = |c: &mut Compositor| {
             let content = c.window(key).unwrap().bounds();
-            pieces(c).into_iter().all(|(k, side)| c.window(k).unwrap().bounds() == piece(side, content))
+            c.window(frame).unwrap().bounds() == piece(content)
         };
         assert!(fits(&mut c));
+        // Glass: the title bar is clear, and the window under it isn't.
         let original = c.window(frame).unwrap().pixels.clone();
-        assert_eq!(c.window(frame).unwrap().glass, rdproto::scene::Glass::None);
+        assert_eq!(c.window(frame).unwrap().glass, Glass::None);
         c.viewer_glass(true);
-        assert_eq!(c.window(key).unwrap().glass, rdproto::scene::Glass::Toolbar);
-        for (id, side) in pieces(&c) {
-            assert_eq!(c.window(id).unwrap().glass == rdproto::scene::Glass::Title, side == Side::Top);
-        }
+        assert_eq!((c.window(key).unwrap().glass, c.window(frame).unwrap().glass), (Glass::Light, Glass::Light));
         let top = c.window(frame).unwrap();
-        assert_ne!(top.pixels, original);
-        assert!(!top.opaque_covers(top.bounds()));
+        assert!(top.signature.alpha && top.pixels != original);
+        assert!(!top.covers(top.bounds(), true));
         let body = c.window(key).unwrap();
         let r = body.bounds();
-        assert!(!body.opaque_covers(Rect::new(r.x, r.y + 32, 64, 32)));
-        assert!(body.opaque_covers(Rect::new(r.x, r.y + 64, 64, 32)));
+        assert!(!body.covers(Rect::new(r.x + 64, r.y, 64, 32), true));
         c.viewer_glass(false);
-        assert!(c.window(key).unwrap().opaque_covers(Rect::new(r.x, r.y + 32, 64, 32)));
+        assert!(c.window(key).unwrap().covers(Rect::new(r.x + 64, r.y, 64, 32), true));
         let top = c.window(frame).unwrap();
-        assert!(top.opaque_covers(top.bounds()));
-        assert_eq!(top.pixels, original);
+        assert!(!top.signature.alpha && top.pixels == original);
         let at = |c: &Compositor, k| c.windows.iter().position(|w| w.key == k).unwrap();
-        assert!(pieces(&c).iter().all(|&(k, _)| at(&c, k) < at(&c, key)), "the frame sits under its window");
-        assert_eq!(at(&c, key) - 4, pieces(&c).iter().map(|&(k, _)| at(&c, k)).min().unwrap());
+        assert_eq!(at(&c, frame) + 1, at(&c, key), "the frame sits just under its window");
         c.refresh_shell(None, Instant::now());
         assert_eq!(c.desktop_shell.desktop.borrow().windows.len(), 1, "frames aren't on the taskbar");
         assert!(!c.shell_focusable(frame));
-        assert_eq!(c.content_area(key, Rect::new(0, 0, 800, 560)), inset(Rect::new(0, 0, 800, 560)));
+        assert_eq!(c.content_area(key, Rect::new(0, 0, 800, 560)), Rect::new(0, 32, 800, 528));
 
         // It follows a move, and hides while its window is minimized.
         c.window(key).unwrap().x += 30;
@@ -433,7 +416,7 @@ mod tests {
         assert!(fits(&mut c));
         c.shell_command(key, "minimize", false).unwrap();
         c.sync_frames();
-        assert!(pieces(&c).iter().all(|&(k, _)| c.windows.iter().any(|w| w.key == k && w.minimized)));
+        assert!(c.window(frame).unwrap().minimized);
         c.shell_command(key, "activate", false).unwrap();
         c.sync_frames();
         assert!(!c.window(frame).unwrap().minimized);
@@ -443,11 +426,10 @@ mod tests {
         let r = c.window(frame).unwrap().bounds();
         // Its middle: the top-right corner resizes.
         let close = (r.x + r.w - rdui::widgets::CAPTION / 2, r.y + r.h / 2);
-        // The left piece's edge resizes the window, not the piece.
-        let left = c.windows.iter().find(|w| pieces(&c).contains(&(w.key, Side::Left))).unwrap().bounds();
-        c.pointer(left.x + 1, left.y + 20, Some((0x110, true)));
+        // The frame's edge resizes the window, not the frame.
+        c.pointer(r.x + 1, r.y + 20, Some((0x110, true)));
         assert_eq!(c.grab.as_ref().map(|g| g.key), Some(key));
-        c.pointer(left.x + 1, left.y + 20, Some((0x110, false)));
+        c.pointer(r.x + 1, r.y + 20, Some((0x110, false)));
         c.sync_frames();
         c.pointer(close.0, close.1, Some((0x110, true)));
         c.pointer(close.0, close.1, Some((0x110, false)));

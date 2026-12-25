@@ -129,8 +129,8 @@ The daemon closes the attachment, often silently, on any of these
   "credit_bytes":4194304,"render_mode":"windows-v1",
   "window_cache_bytes":201326592,"extensions":["wheel-v1","keymap-v1",
   "repeat-v1","resize-v1","pacing-v1","lanes-v1","draw-v1","ime-v1",
-  "cursor-v1","shadow-v1","profile-v1","vp8-v1"],"profile":"medium",
-  "draw_font":"<rddraw::STRIKE_SHA256>","keyboard":{...}}`, plus
+  "cursor-v1","chrome-v1","profile-v1","vp8-v1"],"profile":"medium",
+  "draw_font":"<rddraw::ART_SHA256>","keyboard":{...}}`, plus
   `desktop_size`. M comes from `--speed`: auto, the default, sends
   10000000 (the server's maximum), so the link and the server's
   `server_max_bps` set the rate. With `pacing-v1` the credit may be up to
@@ -242,8 +242,9 @@ Model and pixels follow the Python reference decoder
   windows, sizes, epochs, and cache cost `sum(w*h*(4+colour_bytes+alpha))` against the
   negotiated limit (request 192 MiB; use the smaller echoed value).
 - Each window keeps canonical RGB332 or RGB565 pixels with optional A8 and an
-  expanded premultiplied BGRA cache. Unseen cells show opaque gray `#e0e0e0`
-  and have no XOR base. Composition never writes either buffer.
+  expanded premultiplied BGRA cache. Unseen cells of an opaque window show
+  gray `#e0e0e0`; those of one with alpha show nothing. Neither has an XOR
+  base. Composition never writes either buffer.
 - Every accepted tile and DRAW is decoded in media-sequence order.
   Scroll copies update canonical storage before residual XOR tiles.
   Single-cell LZ4 expands to the exact packed index length or the full
@@ -258,19 +259,15 @@ Model and pixels follow the Python reference decoder
   repeated rectangles from definitions local to one packet. A definition
   can refer to an already initialized rectangle of the same window.
   The decoder resolves every source before applying any destination.
-- Composition matches `lms_compose` mode 0 bit for bit
-  (`server/tests/reference/compose.c`): background `#1e3a5c` (the desktop's deep blue), bottom-to-top
-  integer premultiplied source-over, dirty 64x64 blocks only. With
-  `shadow-v1`, each window's shadow is premultiplied black composed just
-  under it (`rdproto::scene::shadow`); the reference composes the same as
-  two layers. One `paint` serves both the canvas and observer hashes.
-- With `glass-v2`, combine adjacent dirty blocks and walk the layers
-  bottom to top to find the affected output. Walk them in reverse for
-  the input needed by the two blur passes. Each overlapping frosted
-  surface adds up to 12 pixels per side. For partial paints, filter the
-  backdrop in scratch space and copy only pixels with complete samples.
-  Observer reads use the same margins. The effect leaves both window
-  caches untouched. The reference decoder independently uses prefix sums.
+- Composition is bottom to top, in integers, over dirty 64×64 blocks only.
+  [The look](#the-look) defines it. One `paint` serves the canvas and
+  observer hashes. The Python reference composes the same pixels with its
+  own code (`server/tests/reference/look.py`).
+- A frosted surface needs up to 64 pixels around what it shows. `reach`
+  walks the layers bottom to top to find what a change alters, and in
+  reverse for what painting that reads. Partial paints work in scratch
+  space and copy only pixels with complete input. Observer reads use the
+  same margins. The effect leaves both window caches untouched.
 - `APPLIED` tracks committed media state. A final video fragment waits
   for ordered decode and installation. Earlier fragments release credit
   after validation and storage in the bounded assembly buffer.
@@ -300,19 +297,45 @@ effects. A frozen picture keeps coverage per 64×32 cell until lossless
 replacements arrive. Snapshots and rectangle observers use the same paint
 path as the native views. Decoding and assembly are never UI-thread work.
 
-### Title bar lighting
+### The look
 
-Glass is off by default. On the blurred backdrop the viewer mixes in
-cool white (RGB 221, 244, 255). The base opacity falls from 100/256 at
-the top to 81/256 at the bottom. Dark areas get up to 42/256 extra tint
-to keep the title readable. A narrow top highlight, broad upper-left
-reflection and faint lower-right reflection use window-local coordinates.
-They stay fixed to the frame through moves and partial repaints. The
-effect needs no animation timer or additional network updates. The command bar retains
-94/256 of the blurred background over an RGB (240, 249, 255) tint. The
-dark client area retains 44/256 over RGB (6, 8, 13). The Rust implementation
-is in `core/src/glass.rs`. The independent reference is
-`server/tests/reference/window_client.py`.
+The viewer draws everything around the windows' pixels itself: it costs the
+link nothing, and it stays sharp and still on a slow one. `core/src/compose.rs`
+has the code. All values are integers, rounded down unless said otherwise,
+colours are RGB here, and every pattern is anchored to the desktop's grid. So
+painting a part gives the pixels that painting everything would.
+
+For each window from the bottom up:
+
+1. **Shadow and hairline** around a floating window's outline, just before
+   its lowest entry. The shadow has two layers of black, each a rectangle
+   with soft edges: smoothstep over `reach` pixels either side, moved down by
+   `fall`. The active window's are (reach 8, fall 2, strength 44/256) and
+   (32, 14, 100/256); the others' (8, 2, 40/256) and (18, 6, 56/256). Nothing is
+   drawn where the window will cover it. The hairline is the pixel around the
+   rounded outline, (128, 136, 150) at 112/255: it shows on light and on dark.
+2. **Glass**, if it has any. The desktop below is averaged on 8-pixel
+   squares and blurred with two passes of a seven-square box each way. Then
+   colours are strengthened by 7/4 around their brightness and laid over the
+   surface colour. On a light surface, (243, 247, 251), a dark backdrop weighs
+   40/256 and a bright one 72/256. On a dark one, (22, 28, 36), a dark
+   backdrop weighs 100/256 and a bright one 48/256. That keeps text readable
+   over anything. Straight lines join the squares' centres, dithered with a
+   4×4 pattern so slow gradients show no bands.
+3. **The window's pixels**, then its video, if it plays one.
+4. **Round corners** of radius 10, from 8×8 samples per pixel: what was
+   there before the window shows outside them.
+
+The **wallpaper** is a night sky from near black to deep blue with a violet
+and a teal glow, defined by where a point lies across the desktop, so it
+looks alike at every size.
+
+`clients/desktop/tests/test_draw_reference.py` keeps a stream with every
+kind of window and the hash of the reference's picture after each frame. The
+core's tests compare with those.
+
+Glass is off by default. It needs no animation, timer or extra network
+updates: the client only repaints what a change below it reaches.
 
 ## Connection speed and reconnection
 

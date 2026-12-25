@@ -31,8 +31,8 @@ from pathlib import Path
 
 from control_client import Control
 from e2e_ssh import ROOT, stop_process
-from gui_common import cancel_save_as, experience_profiles, login_config
-from gui_xvfb import (CLIENT, FAKE, GOLDEN_RGB, capture, find_window, geometry, keys, region,
+from gui_common import cancel_save_as, experience_profiles, login_config, shows_golden
+from gui_xvfb import (CLIENT, FAKE, capture, find_window, geometry, keys, region,
                       screenshot, wait_for, xdotool)
 
 SCREEN = (1920, 1200)
@@ -97,8 +97,8 @@ def environment(directory, **extra):
     return dict(os.environ, XDG_CONFIG_HOME=str(directory / 'config'), **extra)
 
 
-def golden(window):
-    wait_for(lambda: region(capture(window), 0, 0, 320, 200) == GOLDEN_RGB, 'canvas differs from golden.bgra')
+def golden(window, **options):
+    wait_for(lambda: shows_golden(capture(window), **options), 'canvas differs from golden.bgra')
 
 
 def check_dialog(directory):
@@ -364,8 +364,8 @@ def check_fullscreen(directory):
         wait_for(lambda: any(c.get('kind') == 'button' and (c['x'],c['y']) == (100,50)
                              for c in client.commands()), 'scaled pointer missed its desktop pixel')
         # The bar hides; the top edge brings it back.
-        blue = bytes([0xbd, 0x65, 0x00])  # the accent, #0065bd
-        bar = lambda: region(capture(window), SCREEN[0] // 2 - 100, 4, 1, 1) == blue
+        slate = bytes([0x29, 0x1c, 0x18])  # the shell's, #181c29
+        bar = lambda: region(capture(window), SCREEN[0] // 2 - 100, 4, 1, 1) == slate
         wait_for(lambda: not bar(), 'the connection bar stays', timeout=5)
         xdotool('mousemove', SCREEN[0] // 2, 0)
         wait_for(bar, 'the top edge does not show the bar')
@@ -377,7 +377,7 @@ def check_fullscreen(directory):
         keys(window, 'ctrl+alt+Pause')
         wait_for(lambda: geometry(window)[2] == 1280, 'Ctrl+Alt+Break did not restore the 1:1 window')
         width, height = geometry(window)[2:]
-        golden(window)
+        golden(window, resized=True)
         assert not key_commands(client, 119), 'Ctrl+Alt+Break reached the remote desktop'
         screenshot(window, 'window-resize')
         # A window leaves Alt+Tab to the window manager.
@@ -396,7 +396,7 @@ def check_fullscreen(directory):
         xdotool('windowsize', '--sync', window, 1200, 720)
         time.sleep(.6)
         assert not any(c['op'] == 'desktop_size' for c in client.commands())
-        golden(window)
+        golden(window, resized=True)
         screenshot(window, 'window-scrollbars')
         click_in(window, 1200 - 16, 720 - 10)
         time.sleep(.3)
@@ -430,7 +430,7 @@ def check_hidpi(directory):
         width, height = client.hello_size()
         assert (width, height) == (960, 600), (width, height)
         assert geometry(window)[2] == 960, geometry(window)
-        golden(window)
+        golden(window, resized=True)
     finally:
         client.close()
     return dict(hello=[width, height])

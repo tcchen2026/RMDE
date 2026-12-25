@@ -2999,9 +2999,9 @@ fn fifty_resizes_with_a_maximized_terminal_keep_host_memory_flat() {
             let bar = rdapps::shell::Taskbar::height() as u32;
             // The host draws the terminal's frame (W8): maximized, it fills
             // the work area, and the terminal its inside.
-            let (side, top) = (rdui::widgets::BORDER as u32, (rdui::widgets::BORDER + rdui::widgets::title_height()) as u32);
+            let top = rdui::widgets::title_height() as u32;
             if status["width"] == width && status["height"] == height
-                && rect(&status, "resize terminal") == json!([side, top, width - 2 * side, height - bar - top - side])
+                && rect(&status, "resize terminal") == json!([0, top, width, height - bar - top])
                 && rect(&status, "Taskbar") == json!([0, height - bar, width, bar])
                 && rect(&status, "Session properties") != Value::Null
                 && status["window_stream"]["pending_tiles"]
@@ -3079,7 +3079,7 @@ fn built_in_apps_launch_type_through_draw_and_copy_to_the_clipboard() {
     let mut bridge = desktop.bridge();
     let mut request = hello();
     request["extensions"] = json!(["keymap-v1", "draw-v1"]);
-    request["draw_font"] = json!(rddraw::STRIKE_SHA256);
+    request["draw_font"] = json!(rddraw::ART_SHA256);
     request["keyboard"] = json!({"layout":"us"});
     let welcome = attach_with(&mut bridge, request);
     assert!(welcome["extensions"].as_array().unwrap().contains(&json!("draw-v1")));
@@ -3087,7 +3087,8 @@ fn built_in_apps_launch_type_through_draw_and_copy_to_the_clipboard() {
     loop {
         draw_barrier(&mut bridge);
         let stats = desktop.status()["window_stream"].clone();
-        if stats["window_tiles"].as_u64().unwrap() > 0
+        // Even the first pixels of a built-in window come as commands.
+        if stats["draws"].as_u64().unwrap() > 0
             && stats["pending_tiles"] == stats["hidden_dirty_tiles"]
         {
             break;

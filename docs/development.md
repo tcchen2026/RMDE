@@ -87,7 +87,9 @@ platforms, see [Release](release.md).
 | Dialogs, task switching, window placement | `server/rdehost/src/compositor/{family,shell,decoration}.rs`, `server/rdehost/tests/support/h6.rs` |
 | Wire format, delivery, codec | `proto/src/`, `server/rdehost/src/{delivery,pacing}.rs`, `clients/desktop/core/src/model.rs` |
 | Software VP8 | `vp8/`, `proto/src/video.rs`, `server/rdehost/src/delivery/video.rs`, `clients/desktop/core/src/model/video.rs` |
-| Shell, Files, Terminal, Notepad | `server/rdapps/src/`, `server/rdui/src/`, [Native UI](NATIVE.md), [Shell](DESKTOP.md) |
+| Shell, Files, Terminal, Notepad | `server/rdapps/src/`, `server/rdui/src/`, [Native UI](NATIVE.md), [Shell](DESKTOP.md). `cargo run --example preview` in `server/rdapps/` paints them. |
+| Font, icons, drawing commands | `fonts/build.py`, `draw/src/`, `proto/src/draw.rs` |
+| Wallpaper, shadows, corners, glass | `clients/desktop/core/src/compose.rs`, [The look](../clients/desktop/docs/ARCHITECTURE.md#the-look) |
 | Mac session lifetime and Dock | `clients/desktop/app/src/macos/application.rs` owns the process. Each `view.rs` instance belongs to one window. |
 | Virtual resolution and DPI | `clients/desktop/app/src/display.rs` and the three native connection dialogs |
 | Native windows and settings | `clients/desktop/app/src/{gtk,win32,macos}/` and `connections.rs` |
@@ -107,7 +109,7 @@ used by the tests.
 | `make client-test kit-test` | Local core, fake SSH, control API, protocol, rendering and built-in app tests. No remote desktop. |
 | `python3 -B clients/desktop/tests/check_package.py payload --smoke-servers` | After `make build`, check all three server images and run each with `--version`. Requires qemu-user on Linux x86-64. |
 | `make vp8-test` | Requires FFmpeg. Reassemble RDH1 fragments, decode with the native FFmpeg VP8 decoder and compare every YUV plane against libvpx. |
-| `make reference-test netsim-test` | Local reference decoder, composition and network simulator checks. |
+| `make reference-test netsim-test` | Local reference decoder, painter, composition and network simulator checks. |
 | `xvfb-run -a python3 -B clients/desktop/tests/appimage_smoke.py` | Run after `make appimage`. Uses Xvfb, xauth and xdotool to check startup, askpass and missing SSH without FUSE. |
 | `make client-wine-test windows-gui-test` | MinGW, Wine, Xvfb, X utilities and ImageMagick. Runs the Windows client on a private Wine desktop. |
 | `make client-ime-test` | Real Fcitx5 Pinyin and IBus Hangul with the GTK input modules, a private Xvfb and D-Bus session, and fake SSH. |
@@ -130,6 +132,16 @@ marked ignored runs as a child of its host integration tests.
 The GTK and Win32 GUI suites also use a fake peer that sends a download
 request immediately on connection. Both check the native Save As window
 and verify that cancellation returns only the request ID and generation.
+
+The Python reference decodes, draws and composes with its own code. It
+checks the pixels of the end-to-end tests, and the core's tests compare
+with pictures it made. After a change to a drawing command or the look,
+change both sides and write those again:
+
+```sh
+make test-tools
+cd clients/desktop/tests && python3 -B test_draw_reference.py --write
+```
 
 The Linux integration harness is for a dedicated test machine. Its default
 is `bear@localhost` (UID 1001). The alternate is `bear2@localhost` (UID
@@ -203,6 +215,12 @@ The Windows tests ran under Wine. The file transfer smoke test used a
 test bridge to Linux OpenSSH. The Mac bundle was cross-linked and checked
 for both architectures. Native Windows OpenSSH, Mac interaction and the
 Apple signing service still need the [release checks](release.md#before-publication).
+
+The redesign of the built-in apps and the client's look on 26 December
+2026 passed the host, client, kit and reference suites on Linux x86-64,
+`make e2e` over SSH and the GTK window tests under Xvfb. The Windows
+client was cross-built and tested under Wine. The macOS client was only
+type-checked. The ARM servers were built and not run.
 
 ## Behavioral checks
 

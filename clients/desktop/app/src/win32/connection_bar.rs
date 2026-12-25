@@ -23,9 +23,9 @@ const BUTTON: i32 = 30;
 /// it first drops down so the user sees where it lives.
 const LINGER: u32 = 1500;
 const HIDE: usize = 1;
-/// The accent's hover and pressed shades, as the GTK client's.
-const HOVER: windows::Win32::Foundation::COLORREF = ui::rgb(0x1a, 0x75, 0xc4);
-const DOWN: windows::Win32::Foundation::COLORREF = ui::rgb(0x00, 0x4d, 0x94);
+/// A button under the pointer, and a pressed one.
+const HOVER: windows::Win32::Foundation::COLORREF = ui::rgb(0x39, 0x41, 0x52);
+const DOWN: windows::Win32::Foundation::COLORREF = ui::rgb(0x4a, 0x53, 0x68);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
@@ -169,7 +169,7 @@ impl ConnectionBar {
             if let Some(fonts) = fonts.as_ref() {
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
-                ui::fill(hdc, client, self.brushes.get(ui::ACCENT));
+                ui::fill(hdc, client, self.brushes.get(ui::SHELL));
                 SelectObject(hdc, HGDIOBJ(fonts.text.0));
                 SetTextColor(hdc, ui::WHITE);
                 SetBkMode(hdc, TRANSPARENT);
@@ -187,7 +187,7 @@ impl ConnectionBar {
                     if let Some(shade) = shade {
                         ui::fill(hdc, rect, self.brushes.get(shade));
                     }
-                    self.glyph(hdc, fonts, part, rect, shade.unwrap_or(ui::ACCENT));
+                    self.glyph(hdc, fonts, part, rect, shade.unwrap_or(ui::SHELL));
                 }
             }
             let _ = EndPaint(hwnd, &ps);

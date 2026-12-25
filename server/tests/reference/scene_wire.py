@@ -7,23 +7,18 @@ Pixels are independent per-window delta bases, never the composited output.
 """
 import struct
 MODE='windows-v1'
+CHROME='chrome-v1'
+GLASS_EXTENSION='glass-v3'
 TW,TH=64,32
 MAX_WINDOWS=128
 DEFAULT_CACHE=192*1024*1024
 MAX_CACHE=512*1024*1024
 SCENE_HEAD=struct.Struct('!II')           # revision, count
 ENTRY=struct.Struct('!IIiiHHB')           # id, epoch, x, y, w, h, flags
-ALPHA,SHADOW,FRAME=1,2,4                  # flags; SHADOW and FRAME are shadow-v1's
-GLASS=24
-TITLE=8
-TOOLBAR=16
-DARK=24
-TITLE_HEIGHT=30
-TOOLBAR_HEIGHT=27
-SHADOW_REACH=12
+ALPHA,FLOATING,FRAME,ACTIVE,DEEP=1,2,4,32,64  # flags; chrome-v1 has FLOATING, FRAME and ACTIVE
+GLASS=24                                  # glass-v3, over ALPHA
+LIGHT,DARK=8,16
 TILE_HEAD=struct.Struct('!IIHHHHB')        # id, epoch, x, y, w, h, encoding
-BACKGROUND=0xff1e3a5c
-PLACEHOLDER=0xffe0e0e0
 
 def rect_intersection(a,b):
     x=max(a[0],b[0]);y=max(a[1],b[1]);r=min(a[0]+a[2],b[0]+b[2]);d=min(a[1]+a[3],b[1]+b[3])
@@ -46,16 +41,9 @@ def decode_scene(raw,cache_limit=DEFAULT_CACHE,pixel_format='RGB332'):
     entries=[];ids=set();need=0
     for i in range(n):
         e=ENTRY.unpack_from(raw,SCENE_HEAD.size+i*ENTRY.size);ident,epoch,x,y,w,h,flags=e
-        if not ident or not epoch or ident in ids or not 0<w<=8192 or not 0<h<=8192 or flags>31 or flags&FRAME and flags&SHADOW or not -32768<=x<=32768 or not -32768<=y<=32768:raise ValueError('scene descriptor')
-        if flags&GLASS and (flags&ALPHA or w<3 or h<TITLE_HEIGHT+2):raise ValueError('glass descriptor')
-        ids.add(ident);need+=w*h*(4+step+(flags&ALPHA));entries.append(e)
+        if not ident or not epoch or ident in ids or not 0<w<=8192 or not 0<h<=8192 or flags>127 or flags&FRAME and flags&(FLOATING|ACTIVE) or not -32768<=x<=32768 or not -32768<=y<=32768:raise ValueError('scene descriptor')
+        if flags&GLASS==GLASS or flags&GLASS and not flags&ALPHA:raise ValueError('glass descriptor')
+        ids.add(ident);need+=w*h*(4+(2 if flags&DEEP else step)+(flags&ALPHA));entries.append(e)
     if entries and entries[-1][6]&FRAME:raise ValueError('scene descriptor')
     if need>cache_limit:raise ValueError('client window cache limit')
     return revision,entries
-
-def shadow(outline,x,y):
-    """shadow-v1: the alpha of premultiplied black at (x, y) under the shadow of outline (l, t, r, b)."""
-    l,t,r,b=outline
-    if l<=x<r and t<=y<b:return 0
-    reach=lambda u,a,z:max(0,min(SHADOW_REACH,min(u,z)-max(u-SHADOW_REACH,a)))
-    return reach(x,l,r)*reach(y,t,b)

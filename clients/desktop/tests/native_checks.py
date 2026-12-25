@@ -47,7 +47,7 @@ def launch(harness, argv):
     assert result.returncode == 0, result.stderr
     end = start + 10
     while True:
-        # The host's frame pieces come with the window; they aren't the app's.
+        # The host's frame comes with the window; it isn't the app's.
         fresh = [w for w in harness.status()['scene']['windows']
                  if w['id'] not in before and w['app_id'] != 'shell:frame']
         if fresh:
@@ -163,6 +163,10 @@ def ime_text(harness, viewer, win, offset, name):
     harness.record(name, text='中文', rectangle=box, observation=observed)
 
 
+# In Notepad's text, below the title and the tools.
+TEXT = (40, 100)
+
+
 def check_input(harness, viewer):
     """GTK 4 and notepad commits, plus clipboard transfers in both directions."""
     control = viewer.control
@@ -182,7 +186,7 @@ def check_input(harness, viewer):
 
         note, _ = launch(harness, ['builtin:notepad', document])
         note = separate(harness, control, note, gtk)
-        ime_text(harness, viewer, note, (20, 60), 'ime-notepad')
+        ime_text(harness, viewer, note, TEXT, 'ime-notepad')
         clear(control)
         control.request('type', text='native to gtk')
         assert selected_text(control) == 'native to gtk'
@@ -193,7 +197,7 @@ def check_input(harness, viewer):
         clear(control)
         control.request('type', text='gtk to native')
         assert selected_text(control) == 'gtk to native'
-        focus(control, note, (20, 60))
+        focus(control, note, TEXT)
         clear(control)
         key(control, 47, 29)
         assert selected_text(control) == 'gtk to native'
@@ -209,7 +213,7 @@ def check_input(harness, viewer):
                        directions=['native to gtk', 'gtk to native'])
     finally:
         if note is not None and (current := window(harness, note['id'])):
-            focus(control, current, (20, 60))
+            focus(control, current, TEXT)
             key(control, 31, 29)
             control.request('wait', idle_ms=200)
             x, y, width, _ = current['rect']

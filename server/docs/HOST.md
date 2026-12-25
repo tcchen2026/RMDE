@@ -239,7 +239,7 @@ animation and font settings, and the theme, from GSettings
   - `gtk-theme='RMDE'`;
   - in `org.gnome.desktop.wm.preferences`,
     `button-layout=':minimize,maximize,close'`, so GTK title bars show
-    the three buttons of every RemoteDE frame (GNOME's default shows only
+    the three buttons of every RMDE frame (GNOME's default shows only
     close; seen on bear, 2026-10-28).
 - It compiles the directory with `glib-compile-schemas` and points
   `GSETTINGS_SCHEMA_DIR` at it. Overrides change only defaults, so the
@@ -432,22 +432,24 @@ the scheduled time even if pixels from the old size are still pending.
 flattened, or one `xdg_popup` stacked above its parent. Its content is the
 xdg window geometry. Client-side shadows outside the geometry are dropped,
 which saves bandwidth and alpha; the viewer draws its own instead
-(`shadow-v1`). A window is opaque unless its surfaces have
-non-opaque parts inside the geometry. With `shadow-v1` the host flags
-each window's shadow (`Window::casts_shadow`), and its frame pieces, which
-`stack_frames` keeps just under it, as FRAME.
+(`chrome-v1`). A window is opaque unless its surfaces have
+non-opaque parts inside the geometry. With `chrome-v1` the host flags
+floating windows (`Window::floating`), the active one, and as FRAME the
+title bar that `stack_frames` keeps just under its window.
 
-When the viewer requests `glass-v2`, the kit marks the frame and any
-frosted toolbar or dark client area. The compositor knows their extent
-from the surface material. A cell behind a frosted area stays eligible
-for scheduling and delivery. Opaque areas still occlude. On attachment
-the kit repaints the affected surfaces before the first tiles go out.
+When the viewer requests `glass-v3`, built-in windows get a canvas with
+alpha, and the kit leaves the frame's ground clear. The app says which parts
+it draws solid (`App::solid`). A cell behind the clear parts, or within
+the frost's reach of them, stays eligible for scheduling and delivery, and
+so does one behind a round corner (`Window::covers`). Every attachment
+repaints the built-in windows before the first pixels go out: as commands
+that start by filling the window, they need no tiles.
 
 SCENE carries at most 128 windows (windows-v1's limit): the topmost
 128 that are mapped and not minimized. The rest count as covered until
 they rise into the top 128, so a desktop with more windows never locks the
-viewer out. A frame the host draws takes four of them (its pieces), so
-about 25 framed windows show at once; the cut falls on the lowest.
+viewer out. A frame the host draws takes one of them, so about 64 framed
+windows show at once; the cut falls on the lowest.
 
 The viewer also budgets canonical and expanded pixels together (192 MiB
 by default). When adding a window would exceed that budget, RMDE minimizes
@@ -461,7 +463,7 @@ can use the same minimization policy on reattachment.
 **Window management:**
 
 - New toplevels cascade inside the work area. For server-side decorations,
-  the first Wayland configure reserves space for the title and borders.
+  the first Wayland configure reserves space for the title bar.
   Both client-drawn and host-drawn windows fit the work area on first
   display and desktop resize, subject to the application's minimum size.
 - A parented Wayland toplevel or managed X11 transient has its own

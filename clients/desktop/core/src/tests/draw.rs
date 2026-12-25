@@ -7,8 +7,8 @@ use crate::{
 };
 use rdproto::draw::{self, Draw, Op};
 use rdproto::{color, tile::PixelFormat};
-use rdui::widgets::{bar_height, Column, Dialog, Editor, List, Menu, StatusBar, TitleBar, Toolbar};
-use rdui::{Canvas, Context, Event, Key, Mods, Rect};
+use rdui::widgets::{title_height, Column, Dialog, Editor, List, Menu, MenuItem, Row, StatusBar, TitleBar, Toolbar, STATUS, TOOLS};
+use rdui::{Canvas, Context, Event, Icon, Key, Mods, Rect};
 use serde_json::json;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -67,7 +67,7 @@ fn fill(x: u16, y: u16, w: u16, h: u16, color: u8, alpha: u8) -> Op {
 }
 
 fn encode(window: u32, epoch: u32, ops: Vec<Op>) -> Vec<u8> {
-    Draw { window, epoch, ops }.encode(PixelFormat::Rgb332).unwrap()
+    Draw { window, epoch, more: false, ops }.encode(PixelFormat::Rgb332).unwrap()
 }
 
 /// The first difference, rather than a dump of two large buffers.
@@ -98,7 +98,7 @@ fn crop(raw: &[u8], width: i32, r: Rect, step: usize) -> Vec<u8> {
 }
 
 /// A built-in window as the host keeps it: the canvas, and the pixels the
-/// client holds (its XOR bases).
+/// client holds (its XOR bases). RGB565 whatever the profile.
 struct HostWindow {
     id: u32,
     x: i32,
@@ -107,22 +107,22 @@ struct HostWindow {
     sent: Vec<bool>,
 }
 
+const DEEP: PixelFormat = PixelFormat::Rgb565;
+
 impl HostWindow {
-    fn new(id: u32, x: i32, width: i32, height: i32, format: PixelFormat) -> Self {
-        let cells = cells(width, height).count();
-        let base = vec![0; (width * height) as usize * format.bytes_per_pixel(false)];
+    fn new(id: u32, x: i32, width: i32, height: i32) -> Self {
         Self {
             id,
             x,
             canvas: Canvas::new(width, height),
-            base,
-            sent: vec![false; cells],
+            base: vec![0; (width * height) as usize * 2],
+            sent: vec![false; cells(width, height).count()],
         }
     }
 
     fn entry(&self) -> data::Entry {
         let (w, h) = self.canvas.size();
-        (self.id, 1, self.x, 0, w as u16, h as u16, 0)
+        (self.id, 1, self.x, 0, w as u16, h as u16, 64)
     }
 }
 
@@ -132,6 +132,8 @@ struct Host {
     seq: u32,
     draws: usize,
     ops: Vec<Op>,
+    /// Commands to a part; more parts follow.
+    part: usize,
 }
 
 impl Host {
@@ -147,53 +149,38 @@ impl Host {
     fn sync(&mut self, w: &mut HostWindow) {
         let (ops, dirty) = w.canvas.take();
         let (width, height) = w.canvas.size();
-        let format = self.model.profile.pixel_format();
-        let step = format.bytes_per_pixel(false);
-        let converted: Vec<u8> = match format {
-            PixelFormat::Rgb332 => w.canvas.raw().chunks_exact(2)
-                .map(|p| color::rgb332(u16::from_le_bytes([p[0], p[1]]))).collect(),
-            PixelFormat::Rgb565 => w.canvas.raw().to_vec(),
-        };
+        let raw = w.canvas.raw().to_vec();
         match dirty {
             None => {
-                let mut batch: Vec<Op> = Vec::new();
-                let mut size = 10;
-                for op in ops {
-                    self.ops.push(op.clone());
-                    if batch.len() == 1024 || size + draw::size(&op, format) > wire::MAX_PAYLOAD {
-                        self.media(draw::KIND, Draw { window: w.id, epoch: 1, ops: std::mem::take(&mut batch) }.encode(format).unwrap());
-                        self.draws += 1;
-                        size = 10;
+                self.ops.extend(ops.iter().cloned());
+                let parts = ops.len().div_ceil(self.part);
+                for (i, part) in ops.chunks(self.part).enumerate() {
+                    let more = i + 1 < parts;
+                    self.model.frame(|_| ());
+                    self.media(draw::KIND, Draw { window: w.id, epoch: 1, more, ops: part.to_vec() }.encode(DEEP).unwrap());
+                    if more {
+                        assert_eq!(self.model.frame(|f| f.dirty), Some(None), "part {i} shows alone");
                     }
-                    size += draw::size(&op, format);
-                    batch.push(op);
-                }
-                if !batch.is_empty() {
-                    self.media(draw::KIND, Draw { window: w.id, epoch: 1, ops: batch }.encode(format).unwrap());
                     self.draws += 1;
                 }
             }
             Some(dirty) => {
                 for (i, cell) in cells(width, height).enumerate() {
-                    let raw = crop(&converted, width, cell, step);
-                    let old = crop(&w.base, width, cell, step);
-                    if cell.intersect(dirty).is_none() && raw == old {
+                    let new = crop(&raw, width, cell, 2);
+                    let old = crop(&w.base, width, cell, 2);
+                    if cell.intersect(dirty).is_none() && new == old {
                         continue;
                     }
                     let base = w.sent[i].then_some(old.as_slice());
-                    self.media(wire::WINDOW_TILE, tile(w.id, 1, cell, &raw, base));
+                    self.media(wire::WINDOW_TILE, tile(w.id, 1, cell, &new, base));
                     w.sent[i] = true;
                 }
             }
         }
-        w.base = converted.clone();
-        same(
-            &self.model.windows[&w.id].raw,
-            &converted,
-            "canonical bytes",
-        );
+        same(&self.model.windows[&w.id].raw, &raw, "canonical bytes");
         // Composition after the damage matches the canvas too.
-        let expected = tile::expand(&converted, false, format);
+        let expected = tile::expand(&raw, false, DEEP);
+        w.base = raw;
         let row = width as usize * 4;
         self.model
             .frame(|f| {
@@ -229,25 +216,27 @@ fn typed(text: &str) -> Event {
 
 fn notepad(host: &mut Host, w: &mut HostWindow) {
     let (width, height) = w.canvas.size();
-    let bar = bar_height();
+    let top = title_height() + TOOLS;
     let c = &mut w.canvas;
-    let mut title = TitleBar::new("notes.txt — Notepad");
+    let mut title = TitleBar::new("notes.txt — Notepad").with_icon(Icon::Notepad);
     title.layout(width, height);
     title.paint(c);
-    let mut tools = Toolbar::new(&["Open", "Save", "Save as", "Find"]);
-    tools.place(Rect::new(0, bar, width, bar));
+    let mut tools = Toolbar::new().icon(Icon::Open, "Open").icon(Icon::Save, "Save").separator().word("Find", "");
+    tools.place(Rect::new(0, title_height(), width, TOOLS));
     tools.paint(c);
     let mut text = "RMDE Mono, 8x17 cells.\n\tTabs line up at eight cells.\n中文、日本語、한국어 take two cells each.\n┌──────┬──────┐\n│ box  │ draw │\n└──────┴──────┘\nThe quick brown fox jumps over the lazy dog.".to_string();
     for i in 1..=60 {
         text += &format!("\nline {i}: ─┼─ 世界 {}", "▒".repeat(i % 7));
     }
     let mut editor = Editor::new(&text);
-    editor.place(Rect::new(0, 2 * bar, width, height - 3 * bar));
+    editor.set_numbers(true);
+    editor.place(Rect::new(0, top, width, height - top - STATUS));
     editor.set_focused(true);
     editor.paint(c);
     let mut status = StatusBar::new();
-    status.place(Rect::new(0, height - bar, width, bar));
-    status.set("Ln 1, Col 1   UTF-8   LF");
+    status.place(Rect::new(0, height - STATUS, width, STATUS));
+    status.set("Ln 1, Col 1");
+    status.set_right("UTF-8   LF");
     status.paint(c);
     host.sync(w);
 
@@ -262,7 +251,7 @@ fn notepad(host: &mut Host, w: &mut HostWindow) {
         }
         editor.paint(&mut w.canvas);
         let (line, column) = editor.position();
-        status.set(&format!("Ln {line}, Col {column}   UTF-8   LF"));
+        status.set(&format!("Ln {line}, Col {column}"));
         status.paint(&mut w.canvas);
         host.sync(w);
     };
@@ -294,30 +283,18 @@ fn notepad(host: &mut Host, w: &mut HostWindow) {
         step(host, w, &[key(Key::Down)]);
     }
     step(host, w, &[key(Key::PageDown)]);
-    step(
-        host,
-        w,
-        &[Event::Wheel {
-            x: 100,
-            y: 100,
-            lines: -2,
-        }],
-    );
+    let wheel = |lines| Event::Wheel { x: 100, y: 150, lines, mods: Mods::default() };
+    step(host, w, &[wheel(-6)]);
     step(host, w, &[key(Key::PageUp), key(Key::Up)]);
     // A long line scrolls sideways: the whole view repaints.
     step(host, w, &[Event::Input("x".repeat(100))]);
     step(host, w, &[key(Key::Home)]);
-    // An icon goes as tiles, XOR against what DRAW left there; a scroll
+    // A picture goes as tiles, XOR against what DRAW left there; a scroll
     // then copies the cells they set.
-    let icon = Rect::new(300, 2 * bar + 3 * rdui::cell().1 + 2, 13, 11);
-    w.canvas.pixels(icon, &[0x1C; 13 * 11]);
+    let icon = Rect::new(300, top + 53, 13, 11);
+    w.canvas.pixels(icon, &[0x1C1F; 13 * 11]);
     host.sync(w);
-    let wheel = Event::Wheel {
-        x: 100,
-        y: 100,
-        lines: 1,
-    };
-    step(host, w, &[wheel]);
+    step(host, w, &[wheel(3)]);
     title.set_title("*notes.txt — Notepad ▒");
     title.paint(&mut w.canvas);
     host.sync(w);
@@ -340,45 +317,25 @@ fn notepad(host: &mut Host, w: &mut HostWindow) {
 
 fn files(host: &mut Host, w: &mut HostWindow) {
     let (width, height) = w.canvas.size();
-    let bar = bar_height();
     let c = &mut w.canvas;
-    let mut title = TitleBar::new("/home/bear — Files");
+    let mut title = TitleBar::new("/home/bear — Files").with_icon(Icon::Folder);
     title.layout(width, height);
     title.paint(c);
-    let mut list = List::new(vec![
-        Column {
-            title: "Name".into(),
-            width: 0,
-            right: false,
-        },
-        Column {
-            title: "Size".into(),
-            width: 9,
-            right: true,
-        },
-        Column {
-            title: "Modified".into(),
-            width: 16,
-            right: false,
-        },
-    ]);
-    list.place(Rect::new(0, bar, width, height - 2 * bar));
-    let mut names = vec!["..".to_string(), "Documents/".into(), "照片.jpg".into()];
+    let column = |title: &str, width, right| Column { title: title.into(), width, right };
+    let mut list = List::new(vec![column("Name", 0, false), column("Size", 9, true), column("Modified", 16, false)]).with_many();
+    list.place(Rect::new(0, title_height(), width, height - title_height() - STATUS));
+    let mut names = vec!["Documents".to_string(), "照片.jpg".into()];
     names.extend(
         (0..80).map(|i| format!("file {i:02} ┼ 文件 with a long name that will not fit.txt")),
     );
     let rows = names.iter().enumerate().map(|(i, n)| {
-        vec![
-            n.clone(),
-            format!("{} KB", i * 37),
-            "2026-10-27 09:14".into(),
-        ]
+        Row::new(if i == 0 { Icon::Folder } else { Icon::File }, vec![n.clone(), format!("{} KB", i * 37), "2026-10-27 09:14".into()])
     });
     list.set_rows(rows.collect());
     list.set_focused(true);
     list.paint(c);
     let mut status = StatusBar::new();
-    status.place(Rect::new(0, height - bar, width, bar));
+    status.place(Rect::new(0, height - STATUS, width, STATUS));
     status.set("Copying photos: 120 of 340 files    Esc cancels");
     status.set_progress(Some(0.35));
     status.paint(c);
@@ -399,18 +356,19 @@ fn files(host: &mut Host, w: &mut HostWindow) {
     list.event(&Event::Wheel {
         x: 50,
         y: 100,
-        lines: 3,
+        lines: 9,
+        mods: Mods::default(),
     });
     list.paint(&mut w.canvas);
     host.sync(w);
-    let mut menu = Menu::new(&[
-        ("Open", "Enter"),
-        ("-", ""),
-        ("Rename", "F2"),
-        ("Delete", "Del"),
-        ("New folder", "Ctrl+Shift+N"),
+    let mut menu = Menu::new(vec![
+        MenuItem::new("Open").icon(Icon::Open).keys("Enter"),
+        MenuItem::separator(),
+        MenuItem::new("Rename…").icon(Icon::Rename).keys("F2"),
+        MenuItem::new("Paste").enabled(false),
+        MenuItem::new("New folder").on(true),
     ]);
-    menu.open_at(120, 3 * bar + 10, Rect::new(0, 0, width, height));
+    menu.open_at(120, 100, Rect::new(0, 0, width, height));
     menu.paint(&mut w.canvas);
     host.sync(w);
     for _ in 0..2 {
@@ -449,20 +407,14 @@ fn small(host: &mut Host, w: &mut HostWindow) {
 
 #[test]
 fn draw_frames_from_rdui_canvases_give_the_hosts_pixels() {
-    for profile in [wire::Profile::Low, wire::Profile::Medium] {
-        let mut host = Host {
-            model: welcomed(&["draw-v1"]),
-            seq: 0,
-            draws: 0,
-            ops: Vec::new(),
-        };
+    for (profile, part) in [(wire::Profile::Low, usize::MAX), (wire::Profile::Medium, 5)] {
+        let mut host = Host { model: welcomed(&["draw-v1"]), seq: 0, draws: 0, ops: Vec::new(), part };
         host.model.profile = profile;
-        let format = profile.pixel_format();
         assert!(host.model.draw);
         let mut windows = [
-            HostWindow::new(1, 0, 640, 400, format),
-            HostWindow::new(2, 640, 640, 400, format),
-            HostWindow::new(3, 1280, 333, 211, format),
+            HostWindow::new(1, 0, 640, 400),
+            HostWindow::new(2, 640, 640, 400),
+            HostWindow::new(3, 1280, 333, 211),
         ];
         let entries: Vec<_> = windows.iter().map(HostWindow::entry).collect();
         host.media(wire::SCENE, scene(1, &entries));
@@ -470,26 +422,39 @@ fn draw_frames_from_rdui_canvases_give_the_hosts_pixels() {
         notepad(&mut host, a);
         files(&mut host, b);
         small(&mut host, c);
-        let texts: String = host
-            .ops
-            .iter()
-            .filter_map(|op| match op {
-                Op::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        let copies = host
-            .ops
-            .iter()
-            .filter(|op| matches!(op, Op::Copy { .. }))
-            .count();
-        assert!(copies >= 40, "{copies} copies");
+        let mut texts = String::new();
+        let (mut copies, mut icons, mut rounds) = (0, 0, 0);
+        for op in &host.ops {
+            match op {
+                Op::Text { text, .. } => texts += text,
+                Op::Copy { .. } => copies += 1,
+                Op::Icon { .. } => icons += 1,
+                Op::Round { .. } => rounds += 1,
+                Op::Fill { .. } => {}
+            }
+        }
+        assert!(copies >= 40 && icons >= 40 && rounds >= 10, "{copies} copies, {icons} icons, {rounds} rounds");
         for c in ['中', '한', '┼', '▒', 'あ', '終'] {
             assert!(texts.contains(c), "{c}");
         }
         assert!(host.draws >= 80, "{} DRAW frames", host.draws);
         assert_eq!(u64::from(host.seq), host.model.media_frames);
     }
+}
+
+#[test]
+fn tiles_show_what_a_draw_left_to_its_next_part() {
+    let mut model = one_window(&["draw-v1"]);
+    model.frame(|_| ());
+    let part = |seq, color, more| packet(draw::KIND, seq, Draw { window: 1, epoch: 1, more, ops: vec![fill(64, 0, 36, 40, color, 255)] }
+        .encode(PixelFormat::Rgb332).unwrap());
+    model.apply(part(3, 0xE0, true)).unwrap();
+    assert_eq!(model.frame(|f| f.dirty), Some(None));
+    model.apply(packet(wire::WINDOW_TILE, 4, tile(1, 1, Rect::new(0, 32, 64, 8), &[0; 512], None))).unwrap();
+    model.frame(|f| {
+        assert_eq!(f.dirty.map(|r| (r.x, r.width)), Some((0, 128)));
+        assert_eq!(f.bgra[70 * 4..71 * 4], [0, 0, 255, 255]);
+    }).unwrap();
 }
 
 /// One 100x40 window (2x2 cells, the right and bottom ones partial), with
@@ -518,13 +483,7 @@ fn one_window(extensions: &[&str]) -> Model {
 fn malformed_draw_is_rejected_without_change() {
     let ops = vec![
         fill(0, 0, 10, 10, 0xE0, 255),
-        Op::Text {
-            x: 2,
-            y: 2,
-            color: 0,
-            alpha: 255,
-            text: "ok 中".into(),
-        },
+        Op::Text { x: 2, y: 2, color: 0, style: 0, text: "ok 中".into() },
     ];
     let good = encode(1, 1, ops.clone());
     let mut model = one_window(&["draw-v1"]);
@@ -535,19 +494,19 @@ fn malformed_draw_is_rejected_without_change() {
         ("zero window", encode(0, 1, ops.clone()), 3),
         ("truncated", good[..good.len() - 1].to_vec(), 3),
         ("trailing byte", [&good[..], &[0]].concat(), 3),
-        ("short header", good[..9].to_vec(), 3),
+        ("short header", good[..draw::HEADER].to_vec(), 3),
         ("sequence gap", good.clone(), 4),
     ];
     // The first op is valid: nothing applies unless the whole DRAW does.
     let mut unknown = good.clone();
-    unknown[10 + draw::size(&ops[0], PixelFormat::Rgb332)] = 9;
+    unknown[draw::HEADER + draw::size(&ops[0], PixelFormat::Rgb332)] = 9;
     cases.push(("unknown op", unknown, 3));
     let mut utf8 = good.clone();
     let last = utf8.len() - 1;
     utf8[last] = 0xFF;
     cases.push(("invalid UTF-8", utf8, 3));
     let mut empty = encode(1, 1, vec![fill(0, 0, 1, 1, 0, 0)]);
-    empty[10 + 5..10 + 7].copy_from_slice(&[0, 0]);
+    empty[draw::HEADER + 5..draw::HEADER + 7].copy_from_slice(&[0, 0]);
     cases.push(("empty FILL", empty, 3));
     for (name, payload, seq) in cases {
         let error = model.apply(packet(draw::KIND, seq, payload)).unwrap_err();
@@ -632,13 +591,7 @@ fn draw_on_alpha_windows_writes_colour_and_alpha_pairs() {
             dx: 30,
             dy: 5,
         },
-        Op::Text {
-            x: -3,
-            y: 20,
-            color: 0xE0,
-            alpha: 255,
-            text: "a中\u{0E01}".into(),
-        },
+        Op::Text { x: -3, y: 20, color: 0xF800, style: draw::BOLD, text: "a中\u{0E01}".into() },
     ];
     model
         .apply(packet(draw::KIND, 2, encode(1, 1, ops.clone())))
@@ -717,7 +670,7 @@ fn draw_on_a_screen_lane_waits_for_its_scene_and_is_acknowledged_like_tiles() {
         .unwrap();
     // A malformed DRAW is the host's bug on a lane too.
     assert!(model
-        .apply_lane(1, packet(draw::KIND, 7, vec![0; 9]))
+        .apply_lane(1, packet(draw::KIND, 7, vec![0; 8]))
         .unwrap_err()
         .contains("DRAW"));
 }

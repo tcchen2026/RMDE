@@ -5,6 +5,9 @@ import ctypes.util
 import struct
 import subprocess
 import time
+from pathlib import Path
+
+GOLDEN = (320, 200, (Path(__file__).resolve().parents[1] / 'core/tests/support/golden.bgra').read_bytes())
 
 
 def xdotool(*args):
@@ -57,6 +60,13 @@ def region(image, x, y, width, height):
     rows = [pixels[((y + row) * image_width + x) * 4:((y + row) * image_width + x + width) * 4] for row in range(height)]
     # xwd's fourth byte is padding; the client's canvas is opaque.
     return bytes(b for i, b in enumerate(b''.join(rows)) if i % 4 != 3)
+
+
+def shows_golden(image, x=0, y=0, *, resized=False):
+    """Whether the fake host's picture is at (x, y). The wallpaper follows the
+    desktop's size, so at another size only the first window compares."""
+    width, height = (128, 96) if resized else GOLDEN[:2]
+    return region(image, x, y, width, height) == region(GOLDEN, 0, 0, width, height)
 
 
 def save_screenshot(window, path, *, screen=False):

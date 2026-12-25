@@ -41,8 +41,9 @@ fn ask_logoff(bridge: &mut Bridge, desktop: &Desktop) {
     let popup = status["scene"]["windows"].as_array().unwrap().iter()
         .find(|w| w["app_id"] == "shell:popup").unwrap();
     let r = &popup["rect"];
-    let (x, y) = (r[0].as_i64().unwrap() as i32 + 50,
-        (r[1].as_i64().unwrap() + r[3].as_i64().unwrap()) as i32 - 15);
+    // Log off is the last tool along the bottom.
+    let (x, y) = ((r[0].as_i64().unwrap() + r[2].as_i64().unwrap()) as i32 - 40,
+        (r[1].as_i64().unwrap() + r[3].as_i64().unwrap()) as i32 - 25);
     click(bridge, x, y, true);
     click(bridge, x, y, false);
     wait(bridge, desktop, |s| s["scene"]["windows"].as_array().unwrap().iter()
@@ -101,10 +102,11 @@ fn h6_taskbar_minimizes_restores_maximizes_and_closes_an_app() {
     click(&mut bridge, x, y, true);
     click(&mut bridge, x, y, false);
     wait(&mut bridge, &desktop, |s| !minimized(s));
-    menu(&mut bridge, &desktop, 2);
+    // Notepad, Pin to taskbar, Minimize, Maximize, Close; separators are skipped.
+    menu(&mut bridge, &desktop, 4);
     wait(&mut bridge, &desktop, |s| s["scene"]["windows"].as_array().unwrap().iter()
         .any(|w| w["app_id"] == "builtin:notepad" && w["rect"] == json!([0,0,1920,1080-rdapps::shell::Taskbar::height()])));
-    menu(&mut bridge, &desktop, 4); // Close, after Pin to taskbar; separators are skipped.
+    menu(&mut bridge, &desktop, 5);
     wait(&mut bridge, &desktop, |s| !has(s, "builtin:notepad"));
 }
 
@@ -118,7 +120,7 @@ fn with_dialog(backend: &str) -> (Desktop, Bridge, Value, Value) {
     let status = wait(&mut bridge, &desktop, |s| s["scene"]["windows"].as_array().unwrap()
         .iter().any(|w| w["title"] == "Startup wizard" && w["focused"] == true
             && w["parent"].is_number() && w["rect"][1].as_i64().unwrap()
-                >= i64::from(rdui::widgets::title_height() + rdui::widgets::BORDER)));
+                >= i64::from(rdui::widgets::title_height())));
     let windows = status["scene"]["windows"].as_array().unwrap();
     let dialog = windows.iter().find(|w| w["title"] == "Startup wizard").unwrap();
     let parent = windows.iter().find(|w| w["id"] == dialog["parent"]).unwrap();
@@ -168,7 +170,7 @@ fn h6_close_button_and_alt_f4_target_the_dialog_and_keep_its_parent() {
 
 #[test]
 fn h6_fullscreen_preserves_maximization_and_a_growing_window_keeps_its_caption() {
-    use rdui::widgets::{title_height, BORDER};
+    use rdui::widgets::title_height;
     for backend in ["wayland", "x11"] {
         let desktop = Desktop::new(None);
         let mut bridge = desktop.bridge();
@@ -178,8 +180,8 @@ fn h6_fullscreen_preserves_maximization_and_a_growing_window_keeps_its_caption()
         let title = "Window states";
         let initial = wait(&mut bridge, &desktop, |s| rect(s, title)[2].is_number());
         let normal = rect(&initial, title);
-        let maximized = |width, height| json!([BORDER, title_height() + BORDER,
-            width - 2 * BORDER, height - rdapps::shell::Taskbar::height() - title_height() - 2 * BORDER]);
+        let maximized = |width, height| json!([0, title_height(),
+            width, height - rdapps::shell::Taskbar::height() - title_height()]);
         let next = |bridge: &mut Bridge| {
             for down in [true, false] { click(bridge, 200, 150, down); }
         };
@@ -198,7 +200,7 @@ fn h6_fullscreen_preserves_maximization_and_a_growing_window_keeps_its_caption()
         let grown = wait(&mut bridge, &desktop, |s| {
             let r = rect(s, title);
             r[2].as_i64().is_some_and(|width| width >= 1100
-                && r[0].as_i64().unwrap() + width == i64::from(960 - BORDER))
+                && r[0].as_i64().unwrap() + width == 960)
         });
         let window = grown["scene"]["windows"].as_array().unwrap().iter()
             .find(|w| w["title"] == title).unwrap();
@@ -210,11 +212,11 @@ fn h6_fullscreen_preserves_maximization_and_a_growing_window_keeps_its_caption()
 
 #[test]
 fn h6_dialog_fits_the_work_area_after_maximize_resize_and_restore() {
-    use rdui::widgets::{title_height, BORDER};
+    use rdui::widgets::title_height;
     for backend in ["wayland", "x11"] {
         let (desktop, mut bridge, parent, dialog) = with_dialog(backend);
-        let room = |width, height| json!([BORDER, title_height() + BORDER,
-            width - 2 * BORDER, height - rdapps::shell::Taskbar::height() - title_height() - 2 * BORDER]);
+        let room = |width, height| json!([0, title_height(),
+            width, height - rdapps::shell::Taskbar::height() - title_height()]);
         caption(&mut bridge, &dialog, 1);
         let large = wait(&mut bridge, &desktop, |s| rect(s, "Startup wizard") == room(1920, 1080));
         assert_eq!(rect(&large, "Main window"), parent["rect"]);
@@ -228,7 +230,7 @@ fn h6_dialog_fits_the_work_area_after_maximize_resize_and_restore() {
             .any(|w| w["id"] == dialog["id"] && w["maximized"] == false));
         assert_eq!(rect(&state, "Startup wizard"), room(640, 480));
         chord(&mut bridge, 125, 106); // Win+Right
-        wait(&mut bridge, &desktop, |s| rect(s, "Startup wizard")[0] == 320 + BORDER);
+        wait(&mut bridge, &desktop, |s| rect(s, "Startup wizard")[0] == 320);
         chord(&mut bridge, 125, 108); // Win+Down restores the fitted size.
         wait(&mut bridge, &desktop, |s| rect(s, "Startup wizard") == room(640, 480));
         chord(&mut bridge, 125, 103); // Win+Up, then click the very last pixel.
@@ -474,7 +476,7 @@ fn h6_force_quit_still_checks_ownership_and_waits_for_term() {
 fn h6_a_notification_does_not_intercept_the_active_dialog_close_button() {
     let (desktop, mut bridge, parent, dialog) = with_dialog("wayland");
     bridge.command(json!({"op":"desktop_size","width":640,"height":480,"scale":1}));
-    wait(&mut bridge, &desktop, |s| rect(s, "Startup wizard")[2] == 640 - 2 * rdui::widgets::BORDER);
+    wait(&mut bridge, &desktop, |s| rect(s, "Startup wizard")[2] == 640);
     let result = Command::new("notify-send")
         .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/xdg/bus", desktop.path.display()))
         .args(["--app-name=H6 probe", "New notification"]).output().unwrap();

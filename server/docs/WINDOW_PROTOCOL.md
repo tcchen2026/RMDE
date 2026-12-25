@@ -85,10 +85,10 @@ names it doesn't know. Defined so far:
 
   Capture rounds 8-bit channels to the nearest RGB565 level. For low,
   those colours pass through the shared perceptual `rdproto::color::rgb332`
-  table. DRAW's FILL and TEXT colour fields use the same conversion on
-  low; on RGB565 attachments only those fields grow to two little-endian
-  bytes. Other DRAW fields retain their size and network byte order.
-  Composition never modifies either format's canonical bytes.
+  table. A window with the DEEP flag in [SCENE](#scene-12) is RGB565 in
+  every profile. Built-in windows are: their smoothed text needs shades,
+  and as commands they cost the same. Composition never modifies either
+  format's canonical bytes.
 
   The attachment selects startup text-smoothing defaults: on for high,
   off otherwise. Existing apps are not promised a live change; H2 adds
@@ -195,44 +195,62 @@ names it doesn't know. Defined so far:
   - The ceiling is the smaller of HELLO's `max_bps`, `server_max_bps`
     and the negotiated profile's budget, if any.
   - `status` reports `rate`, `min_rtt_ms` and `in_flight` for tests.
-- **`draw-v1`** (N2, H5s). Drawing commands for built-in apps and verified
-  raster copies for ordinary apps. See `docs/NATIVE.md` and the host
-  design's streaming section.
+- **`draw-v1`**. Drawing commands for built-in apps and verified raster
+  copies for ordinary apps. See `docs/NATIVE.md` and the host design's
+  streaming section.
   - HELLO carries `"draw_font": "<hex SHA-256>"`, the hash of the client's
-    embedded strike (`rddraw::STRIKE_SHA256`). The host accepts `draw-v1`
-    only if its own strike has that hash.
+    embedded strike, icons and icon colours (`rddraw::ART_SHA256`). The host
+    accepts `draw-v1` only if it equals its own, so both sides draw the same
+    pixels.
   - **DRAW (18), media:** it shares the media sequence with SCENE and
-    WINDOW_TILE and is acknowledged by APPLIED. Header `!IIH`: `window_id`,
-    `content_epoch`, `op_count`, then the ops, each a one-byte
-    code and a body (`proto/src/draw.rs`):
+    WINDOW_TILE, and is acknowledged like them. The header is `!IIB`:
+    `window_id, content_epoch, flags`. Commands follow to the end.
+    - Flag bit 0, PACKED: the rest is `!I`, the commands' size from 1 to
+      65536 bytes, and one independent LZ4 block of them. The host packs
+      from 256 bytes, when it helps.
+    - Flag bit 1, MORE: the change goes on in the window's next DRAW. The
+      client applies this part at once, but shows its area only with the
+      next DRAW without MORE, or with the next tile of that window. The host
+      splits a large change so that each part fits what a slow link admits.
+    - Any other flag is a protocol error.
 
-    | Op | Body | Effect |
-    | --- | --- | --- |
-    | 1 FILL | `!HHHHBB` x, y, w, h, colour, alpha | The rectangle's pixels get the colour (RGB332) and the alpha. |
-    | 2 COPY | `!HHHHhh` x, y, w, h, dx, dy | The rectangle moves by (dx, dy), as if through a temporary buffer. |
-    | 3 TEXT | `!hhBBH` x, y, colour, alpha, length, then UTF-8 (at most 4096 bytes) | From the top-left of the first cell, each character's set bits get the colour and the alpha; characters advance by their cells (one, or two for wide ones). |
+  | Op | Command | Body |
+  | --- | --- | --- |
+  | 1 | FILL | `!HHHH` x, y, w, h; colour; `!B` alpha: every pixel gets both |
+  | 2 | COPY | `!HHHHhh` x, y, w, h, dx, dy: moves the rectangle, as if through a temporary buffer |
+  | 3 | TEXT | `!hh` x, y of the first cell; colour; `!BH` style, byte count (1 to 4096); UTF-8. Style is a sum of 1 bold and 2 italic |
+  | 4 | ROUND | `!HHHHB` x, y, w, h, corner radius; colour; `!B` alpha: tints the rectangle |
+  | 5 | ICON | `!hhBB` x, y, icon number, size in pixels (16, 20, 24 or 32); colour for the parts that have none of their own |
 
-  The table shows RGB332 bodies. In RGB565 attachments, replace each
-  colour byte in FILL and TEXT with a little-endian 16-bit word; all
-  other fields keep their size and byte order.
+  A colour is one RGB332 byte, or a little-endian RGB565 word for an RGB565
+  window. All other fields are in network byte order.
 
-  - Ops apply in order to the window's canonical storage (RGB332 or RGB565, plus A8
-    when the window has alpha), clipped to the window, exactly as
-    `rddraw::Surface` does. A character the strike lacks draws as a box.
-    Afterwards the changed pixels are the XOR base for later tiles.
+  - Ops apply in order to the window's canonical storage, clipped to the
+    window, exactly as `rddraw::Surface` does. Afterwards the changed
+    pixels are the XOR base for later tiles, and a cell that one op wrote
+    whole is valid even if the client had nothing of it. So a window whose
+    first command fills it needs no tiles first.
+  - TEXT, ROUND and ICON blend. For coverage `c` from 0 to 255, each
+    channel of an RGB565 pixel becomes `(old * (255 - c) + new * c + 127) / 255`
+    in its own 5 or 6 bits, and alpha the same towards 255. That is
+    source-over for premultiplied colour. RGB332 has no shades to blend
+    with: there a pixel takes the colour from `c = 128` on.
+  - ROUND's radius is at most half of either side. A corner pixel's
+    coverage is the share of 8×8 sample points inside the disc, times the
+    command's alpha. A character the strike lacks draws as a hollow box.
+    An unknown icon or size draws nothing.
   - The window and its epoch must match the latest SCENE, as for
-    WINDOW_TILE; anything else, an unknown op, a short body or invalid
-    UTF-8 is a protocol error.
+    WINDOW_TILE; anything else, an unknown op or style, a cut-off command or
+    invalid UTF-8 is a protocol error. Nothing of a bad DRAW applies.
   - The host sends DRAW only when every pixel an op reads is already in
-    sync on the client: COPY reads its source, TEXT the cells it draws
-    over, FILL nothing. Otherwise, or when tiles are smaller, it sends
-    tiles. A message stays within RDH1's payload limit, which bounds the
-    work one DRAW asks of the client.
-  - With `lanes-v1`, DRAW follows its window's lane. A small built-in
-    DRAW of the focused window is interactive. A scroll COPY goes on
-    the same lane as the raster damage it reduces, before residual tiles.
-    If the lane is dropped before APPLIED, every changed destination
-    cell needs a replacement, including partially copied cells.
+    sync on the client or written by an earlier op of the same change.
+    Otherwise, or when tiles are smaller, it sends tiles.
+  - With `lanes-v1`, DRAW follows its window's lane, and the parts of one
+    change stay on one lane. A small built-in DRAW of the focused window is
+    interactive. A scroll COPY goes on the same lane as the raster damage it
+    reduces, before residual tiles. If the lane is dropped before APPLIED,
+    every changed destination cell needs a replacement, including partially
+    copied cells.
 - **`lanes-v1`** (draft; job T2). A persistent control connection and a
   disposable screen connection, from the user's idea (2026-10-27). Why:
   TCP delivers in order, so one lost segment of bulk pixels holds every
@@ -334,56 +352,35 @@ names it doesn't know. Defined so far:
   else of the desktop's shell (taskbar, Start menu, notices) is drawn by
   the host as built-in windows (`docs/DESKTOP.md`), so it needs no
   extension.
-- **`shadow-v1`.** Windows cast a soft shadow to the right and below,
-  which the client draws, so it costs no bytes. The last byte of each
-  SCENE entry becomes flags: bit 0 is alpha as before, bit 1 SHADOW (the
-  window casts a shadow), bit 2 FRAME (the entry is part of the frame of
-  the next entry above that isn't one). A FRAME entry
-  has no SHADOW bit and is never the last entry; the host draws frames
-  as four entries (`server/docs/HOST.md`), and FRAME makes them and their
-  window one shape, so the shadow has no seams. Without `shadow-v1`
-  bits 1 and 2 must be zero.
+- **`chrome-v1`.** Windows float: the client rounds their corners and
+  draws a hairline and a shadow around them, at no cost to the link. Three
+  SCENE flags say which. FLOATING marks a window that has them; the host
+  sets it on every window except the taskbar, the snap preview, and
+  maximized and full-screen windows. FRAME marks an entry that is part of
+  the next entry above that isn't one: the host's title bar sits right
+  under the window it belongs to. A FRAME entry is never the last one, and
+  has neither FLOATING nor ACTIVE. ACTIVE marks the active window, whose
+  shadow is deeper. Without `chrome-v1` all three must be zero.
 
-  A window's outline is the bounding box of its entry and the FRAME
-  entries just under it, (l, t) to (r, b), exclusive. With SHADOW, the
-  client composes, just before the lowest of those entries,
-  premultiplied black whose alpha at desktop pixel (x, y) outside the
-  outline is `reach(x, l, r) * reach(y, t, b)`, where
-  `reach(u, a, z) = clamp(min(u, z) - max(u - 12, a), 0, 12)`; inside the
-  outline it is 0. So it reaches 12 pixels past the right and bottom
-  edges, is at most 144/255 dark, and fades in near the top and left
-  (`rdproto::scene::shadow`). It blends like any premultiplied pixel, so
-  the reference composes it as two layers, right of and below the
-  outline. The host flags every window except the taskbar, frames,
-  maximized and full-screen windows.
-- **`glass-v2`** is optional. Bits 3 and 4 of the SCENE flags, read as a
-  two-bit integer, select the material. The descriptor stays 21 bytes.
-  Zero means opaque styling. Other values require an opaque entry of at
-  least 3 by 32 pixels. The effect starts at local (1, 1), excludes the
-  one-pixel border and is clipped to the interior.
+  A window's outline is the bounding box of its entry and the FRAME entries
+  just under it, so the frame and the window round and shade as one. The
+  corners show what is behind them, so the host counts cells there as
+  visible. [ARCHITECTURE.md](../../clients/desktop/docs/ARCHITECTURE.md#the-look)
+  gives the exact pixels.
+- **`glass-v3`** is optional, and off unless the user turns it on. Bits 3
+  and 4 of the SCENE flags, read as a two-bit integer, say what shows
+  behind the window's translucent pixels: 0 the desktop below as it is, 1
+  that desktop frosted to a light surface, 2 frosted to a dark one. 3 is a
+  protocol error, and so are 1 and 2 without ALPHA.
 
-  | Value | Frosted area | Fill marker in RGB565 / RGB332 |
-  | --- | --- | --- |
-  | 1 | Top 30 pixels (caption) | `0xb6df` / `0xbb` |
-  | 2 | Caption and the next 27 pixels (toolbar) | `0xb6df` / `0xbb` |
-  | 3 | Caption and all remaining interior rows | Caption as above, body `0x200a` / `0x21` |
+  The window's own pixels carry ordinary premultiplied alpha, so text and
+  controls stay sharp and the host decides what is clear. The host keeps
+  cells under a glass window eligible for delivery, except those more than
+  64 pixels inside a part it draws solid: the frost gathers from that far.
+  Only a client that asks for `glass-v3` gets glass; others get the same
+  windows opaque.
 
-  The host keeps underlying cells eligible for delivery. The viewer
-  displays the blurred backdrop only at the matching fill pixels. It
-  preserves other pixels, including text and controls. DRAW and tile
-  updates keep the original marker bytes in the canonical image.
-
-  Clip the frosted area to the desktop. On the already composed backdrop do
-  two passes of a radius-six horizontal then vertical box filter per BGR
-  channel. Clip each kernel to the visible area and round the average to
-  nearest, ties up, after each axis. The viewer adds its own tint and
-  illumination, using coordinates relative to the full title strip even
-  when the window is clipped. See the [client composition notes](../../clients/desktop/docs/ARCHITECTURE.md#title-bar-lighting).
-  The client recomputes the effect when underlying windows change or move.
-
-The host implements
-`wheel-v1` and `keymap-v1` from H1, `repeat-v1` from H1's review,
-`resize-v1` from RZ, `pacing-v1` from HP and `shadow-v1` from W8.
+The host implements all of these.
 
 ### Shared text clipboard
 
@@ -462,8 +459,16 @@ Header `!II`: revision, count. Then count entries `!IIiiHHB`:
 
 `window_id, content_epoch, x, y, width, height, flags`
 
-Flag bit 0 indicates that pixels carry A8. Bits 1 and 2 require
-`shadow-v1`. Bits 3 and 4 require `glass-v2`. All higher bits must be zero.
+| Bits | Flag | Meaning |
+| --- | --- | --- |
+| 0 | ALPHA | Pixels carry A8, their colour premultiplied |
+| 1 | FLOATING | Round corners, a hairline and a shadow (`chrome-v1`) |
+| 2 | FRAME | Part of the next entry above that isn't one (`chrome-v1`) |
+| 3–4 | GLASS | 0 none, 1 light, 2 dark (`glass-v3`) |
+| 5 | ACTIVE | The active window (`chrome-v1`) |
+| 6 | DEEP | Pixels are RGB565 whatever the profile |
+
+Bit 7 must be zero.
 
 Entries are bottom-to-top. This is one complete atomic geometry snapshot. Absent IDs
 are destroyed/unmapped and release viewer caches. Remapping can get a new ID. IDs are
@@ -475,7 +480,7 @@ Each entry is 21 bytes; even 128 entries plus headers fit within 4 KiB. Titles a
 input ownership need not be transmitted to compose a canvas. Server geometry remains
 authoritative; remote inputs still carry desktop coordinates and controller generation.
 
-Moves/z-order and shadow flags preserve epoch and cached content. Resize, pixel format, a new surface
+Moves, z-order and the flags other than ALPHA and DEEP preserve epoch and cached content. Resize, pixel format, a new surface
 object under a reused local key, or changed opaque-region interpretation resets epoch.
 The first pixels in the new epoch must be replacements. No dependent old-epoch tile
 can appear after the new scene: a single ordered immutable queue enforces this.
@@ -660,7 +665,7 @@ Full occlusion and offscreen tests use server geometry and definite opacity; no 
 scan or image classifier. Visibility is rebuilt only when geometry/order/opacity changes.
 
 One upper rectangle must fully cover the relevant viewport-clipped rectangle to cull
-it. Multiple partial occluders are not unioned: safe over-transmission is allowed.
+it. Round corners and glass don't count as covering what shows through them. Multiple partial occluders are not unioned: safe over-transmission is allowed.
 Partially visible edge cells are transmitted whole. Hidden dirty cells keep their last
 sent base. Reveal adds priority and compares newest source pixels against THAT base,
 never against a newer server-only frame. New clients have no hidden-cell bases.
@@ -714,11 +719,13 @@ bandwidth estimate just because the sender held back data.
 ## Composition and recovery
 
 Viewer uses one canvas, not native OS top-level windows. Integer placement, clip,
-opaque copies and premultiplied source-over use the existing C kernel. Only dirty output
+opaque copies and premultiplied source-over give the same pixels everywhere. Only dirty output
 blocks repaint. Moves dirty old/new coverage, shadows included; close/reorder dirties affected bounds.
 Layer drawing never changes canonical delta state.
-Where no window covers it, the desktop is a deep blue, (30, 58, 92) or `#1e3a5c`
-(`rdproto::scene::DESKTOP_BGRA`); the reference and every client compose on it.
+An opaque window shows (224, 224, 224) where its pixels haven't arrived; one with
+alpha shows nothing there. Behind all windows is the client's own wallpaper.
+[ARCHITECTURE.md](../../clients/desktop/docs/ARCHITECTURE.md#the-look) defines it;
+the Python reference draws the same pixels.
 
 Manual refresh invalidates sent bases and sends replacements for visible cells.
 Disconnect/replacement discards all delivery caches. Session/application pixels persist.

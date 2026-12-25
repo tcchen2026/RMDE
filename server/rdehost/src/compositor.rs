@@ -227,6 +227,13 @@ pub struct Compositor {
     pub builtins: BTreeMap<u64, Builtin>,
     /// The built-in window a press went to, until every button is up.
     builtin_grab: Option<u64>,
+    /// The built-in window the pointer is over, to tell it when it leaves.
+    builtin_hover: Option<u64>,
+    /// The built-in app whose menu took the keyboard. It still counts as
+    /// focused, and doesn't hear of the change.
+    menu_owner: Option<u64>,
+    /// Wheel movement that doesn't make a line yet, and for which window.
+    wheel_rest: (u64, i32),
     /// Where maximized built-in windows return to.
     builtin_restore: BTreeMap<u64, Rect>,
     /// Windows snapped to the work area's left or right half (true), and
@@ -357,6 +364,9 @@ impl Compositor {
             kde_decorations,
             builtins: BTreeMap::new(),
             builtin_grab: None,
+            builtin_hover: None,
+            menu_owner: None,
+            wheel_rest: (0, 0),
             builtin_restore: BTreeMap::new(),
             snapped: BTreeMap::new(),
             builtin_events: VecDeque::new(),
@@ -491,6 +501,20 @@ impl Compositor {
             }
         }
         self.stack_shell();
+        // An app's menu leaves the app as it is; going anywhere else from
+        // the menu is when it loses the focus.
+        let owner = self.menu_window(key);
+        if let Some(app) = self.menu_owner.take() {
+            if app == key {
+                builtins.retain(|&(k, _)| k != app);
+            } else if owner != Some(app) {
+                builtins.push((app, false));
+            }
+        }
+        if let Some(app) = owner {
+            builtins.retain(|&(k, _)| k != app);
+            self.menu_owner = Some(app);
+        }
         // A built-in window takes the keyboard from every Wayland surface.
         let root = self.managed.get(&key).map(|m| match &m.role {
             Role::X11(window) => KeyboardFocus::X11(window.clone()),
@@ -508,7 +532,8 @@ impl Compositor {
     /// menu (an xdg popup) has the keyboard, which stays active, as on
     /// Windows.
     fn active(&self) -> Option<u64> {
-        self.popup_owner(self.windows.iter().find(|w| w.focused)?.key)
+        let key = self.windows.iter().find(|w| w.focused)?.key;
+        self.popup_owner(self.menu_window(key).unwrap_or(key))
     }
 
     /// Stop at the first toplevel. A dialog is the owner of its own menus.
@@ -660,7 +685,7 @@ impl Compositor {
                 || index < first
                 || !w.mapped
                 || w.minimized
-                || covered(&self.windows, index, w.bounds(), self.viewport);
+                || covered(&self.windows, index, w.bounds(), self.viewport, true);
             let Some(m) = self.managed.get_mut(&w.key) else {
                 continue;
             };
@@ -855,10 +880,15 @@ impl Compositor {
             let Some(w) = self.windows.iter().find(|w| w.key == key) else {
                 return;
             };
-            let lines = if dy == 0 { 0 } else { dy.signum() * (dy.abs() / 120).max(1) };
+            // Three lines a notch of 120, whole ones only: a touchpad sends
+            // many small steps.
+            let (last, rest) = self.wheel_rest;
+            let rest = if last == key && rest.signum() * dy.signum() >= 0 { rest } else { 0 } + dy * 3;
+            self.wheel_rest = (key, rest % 120);
+            let lines = rest / 120;
             if lines != 0 {
-                let (x, y) = (x - w.x, y - w.y);
-                self.builtin_send(key, rdui::Event::Wheel { x, y, lines });
+                let (x, y, mods) = (x - w.x, y - w.y, self.mods());
+                self.builtin_send(key, rdui::Event::Wheel { x, y, lines, mods });
             }
             return;
         }
@@ -1049,6 +1079,7 @@ impl Compositor {
             pointer.frame(self);
             return self.builtin_pointer(x, y, button);
         }
+        self.builtin_leave(None);
         let mut hit = self.hit(x, y);
         if let Some((key, _, _)) = &hit {
             self.input_activity(*key);
@@ -1386,6 +1417,7 @@ impl Compositor {
 
     fn install_selection(&mut self, text: String, version: Option<u64>) {
         self.retire_viewer_selection();
+        rdapps::files::clipboard_changed(version.is_none().then_some(text.as_str()));
         self.copied = false;
         self.clipboard_x11 = false;
         self.clipboard = text.clone();
@@ -1778,16 +1810,17 @@ impl Compositor {
         key
     }
 
+    /// A viewer attached, one that draws glass or not. Draws every built-in
+    /// window again: the commands show it whole to a viewer that has nothing
+    /// yet, in a fraction of its pixels' bytes.
     pub fn viewer_glass(&mut self, enabled: bool) {
-        if self.glass == enabled {
-            return;
-        }
         self.glass = enabled;
-        for window in &mut self.windows {
-            let Some(app) = self.builtins.get_mut(&window.key) else { continue };
-            if let Some(material) = app.set_glass(enabled) {
-                window.glass = material;
-                window.pixels = Arc::new(app.pixels().to_vec());
+        let keys: Vec<u64> = self.builtins.keys().copied().collect();
+        for key in keys {
+            if let Some(b) = self.builtins.get_mut(&key) {
+                b.set_glass(enabled);
+                let (width, height) = b.size();
+                self.builtin_send(key, rdui::Event::Resize { width, height });
             }
         }
     }
@@ -1795,12 +1828,13 @@ impl Compositor {
     fn insert_builtin(&mut self, mut builtin: Builtin, app_id: &str) -> u64 {
         let key = self.next_key;
         self.next_key += 1;
+        if self.glass {
+            builtin.set_glass(true);
+            builtin.repaint();
+        }
         let (w, h) = builtin.size();
         let area = self.work_area();
         let mut window = Window::new(key, w as u16, h as u16, builtin.alpha());
-        if self.glass {
-            window.glass = builtin.set_glass(true).unwrap_or_default();
-        }
         // New windows cascade; the shell and frames don't count.
         let count = self.windows.iter()
             .filter(|w| !self.desktop_shell.windows.contains_key(&w.key) && !self.is_frame(w.key)).count();
@@ -1811,16 +1845,17 @@ impl Compositor {
             window.y.clamp(0, (area.h - h).max(0)),
         );
         window.app_id = app_id.into();
-        window.title = builtin.title();
-        window.pixels = Arc::new(builtin.pixels().to_vec());
+        window.deep = true;
         self.windows.push(window);
         self.builtins.insert(key, builtin);
-        self.damage.push((key, Rect::new(0, 0, w, h)));
+        self.builtin_sync(key);
         self.stack_shell();
         key
     }
 
     fn remove_builtin(&mut self, key: u64) {
+        let owner = self.menu_window(key);
+        let menus: Vec<u64> = self.menus(key);
         let shell = self.desktop_shell.windows.remove(&key).is_some();
         self.builtins.remove(&key);
         self.builtin_restore.remove(&key);
@@ -1831,10 +1866,22 @@ impl Compositor {
         if self.grab.as_ref().is_some_and(|g| g.key == key) {
             self.grab = None;
         }
+        if self.builtin_hover == Some(key) {
+            self.builtin_hover = None;
+        }
+        if self.menu_owner == Some(key) {
+            self.menu_owner = None;
+        }
         let focused = self.windows.iter().any(|w| w.key == key && w.focused);
         self.windows.retain(|w| w.key != key);
+        for menu in menus {
+            self.remove_builtin(menu);
+        }
         if focused {
-            self.focus_next();
+            match owner.filter(|&k| self.windows.iter().any(|w| w.key == k && !w.minimized)) {
+                Some(owner) => self.focus(owner),
+                None => self.focus_next(),
+            }
         }
         if shell { self.layout_shell(); }
     }
@@ -1863,7 +1910,7 @@ impl Compositor {
             return;
         };
         let outcome = match *event {
-            rdui::Event::Down { x, y, button, .. } => b.down(x, y, button),
+            rdui::Event::Down { x, y, button, mods, .. } => b.down(x, y, button, mods),
             ref e => b.event(e),
         };
         let Some(cx) = outcome else {
@@ -1881,6 +1928,9 @@ impl Compositor {
         if let Some(text) = cx.copy {
             self.clipboard_set(text);
             self.copied = true;
+        }
+        if let Some(menu) = cx.menu {
+            self.open_app_menu(key, menu);
         }
         if let Some(action) = cx.files {
             self.file_actions.push((key, action));
@@ -1914,28 +1964,53 @@ impl Compositor {
         }
     }
 
-    /// Copies the app's canvas into its window and records the damage.
+    /// Copies what the app changed into its window and records the damage.
     fn builtin_sync(&mut self, key: u64) {
         let Some(b) = self.builtins.get_mut(&key) else {
             return;
         };
         let (w, h) = b.size();
+        let (alpha, glass, solid, title) = (b.alpha(), b.glass(), b.solid(), b.title());
         let changed = b.changed.take();
-        let title = b.title();
-        let pixels = Arc::new(b.pixels().to_vec());
         let Some(window) = self.windows.iter_mut().find(|win| win.key == key) else {
             return;
         };
-        if (i32::from(window.signature.width), i32::from(window.signature.height)) != (w, h) {
-            window.signature.width = w as u16;
-            window.signature.height = h as u16;
-            window.stride = w as usize * (2 + usize::from(window.signature.alpha));
-        }
-        window.pixels = pixels;
         window.title = title;
-        if let Some(rect) = changed {
-            self.damage.push((key, rect));
+        (window.glass, window.solid) = (glass, solid);
+        let Some(rect) = changed.and_then(|r| r.intersection(Rect::new(0, 0, w, h))) else {
+            return;
+        };
+        let step = 2 + usize::from(alpha);
+        let stride = w as usize * step;
+        if (i32::from(window.signature.width), i32::from(window.signature.height), window.pixel_alpha) != (w, h, alpha) {
+            (window.signature.width, window.signature.height) = (w as u16, h as u16);
+            (window.signature.alpha, window.pixel_alpha) = (alpha, alpha);
+            window.stride = stride;
+            window.pixels = Arc::new(b.pixels().to_vec());
+        } else {
+            let pixels = Arc::make_mut(&mut window.pixels);
+            for y in rect.y as usize..(rect.y + rect.h) as usize {
+                let row = y * stride + rect.x as usize * step..y * stride + (rect.x + rect.w) as usize * step;
+                pixels[row.clone()].copy_from_slice(&b.pixels()[row]);
+            }
         }
+        self.damage.push((key, rect));
+    }
+
+    /// The pointer is over `key` now: the built-in window it was over
+    /// hears that it left.
+    fn builtin_leave(&mut self, key: Option<u64>) {
+        if self.builtin_hover == key {
+            return;
+        }
+        if let Some(old) = std::mem::replace(&mut self.builtin_hover, key) {
+            self.builtin_send(old, rdui::Event::Leave);
+        }
+    }
+
+    fn mods(&self) -> rdui::Mods {
+        let m = self.seat.get_keyboard().unwrap().modifier_state();
+        rdui::Mods { ctrl: m.ctrl, shift: m.shift, alt: m.alt }
     }
 
     /// The pointer over, or grabbed by, a built-in window.
@@ -1966,6 +2041,7 @@ impl Compositor {
         };
         let bounds = w.bounds();
         let (wx, wy) = (x - bounds.x, y - bounds.y);
+        self.builtin_leave(Some(key));
         match button {
             None => self.builtin_send(key, rdui::Event::Move { x: wx, y: wy }),
             Some((code, true)) => {
@@ -1979,8 +2055,10 @@ impl Compositor {
                 }
                 self.builtin_grab = Some(key);
                 if let Some(button) = mouse_button(code) {
-                    let clicks = 1;
-                    self.builtin_send(key, rdui::Event::Down { x: wx, y: wy, button, clicks });
+                    let (clicks, mods) = (1, self.mods());
+                    // Controls light up under the pointer, wherever it came from.
+                    self.builtin_send(key, rdui::Event::Move { x: wx, y: wy });
+                    self.builtin_send(key, rdui::Event::Down { x: wx, y: wy, button, clicks, mods });
                 }
             }
             Some((code, false)) => {
@@ -1997,9 +2075,8 @@ impl Compositor {
     /// A built-in window takes `rect`: its app paints the new size, which
     /// goes as tiles under a new epoch.
     fn builtin_resize(&mut self, key: u64, rect: Rect) {
-        let (cw, ch) = rdui::cell();
         let (min_w, min_h) = if self.desktop_shell.windows.contains_key(&key) || self.is_frame(key) { (1, 1) }
-            else { (crate::builtin::MIN_CELLS.0 * cw, crate::builtin::MIN_CELLS.1 * ch) };
+            else { crate::builtin::MIN };
         let (w, h) = (rect.w.max(min_w).min(u16::MAX.into()), rect.h.max(min_h).min(u16::MAX.into()));
         if let Some(window) = self.window(key) {
             (window.x, window.y) = (rect.x, rect.y);
@@ -2020,6 +2097,8 @@ impl Compositor {
         } else {
             self.builtin_restore.remove(&key).unwrap_or(bounds)
         };
+        let maximized = self.windows.iter().any(|w| w.key == key && w.maximized);
+        self.builtin_send(key, rdui::Event::Maximized(maximized));
         self.builtin_resize(key, rect);
     }
 
@@ -2070,7 +2149,10 @@ impl Compositor {
                 if let Role::X11(window) = &m.role { let _ = window.set_maximized(false); }
                 m.restore.take()
             }
-            None => self.builtin_restore.remove(&key),
+            None => {
+                self.builtin_send(key, rdui::Event::Maximized(false));
+                self.builtin_restore.remove(&key)
+            }
         }
     }
 
@@ -2116,7 +2198,7 @@ impl Compositor {
 
     /// The apps' descriptors, to poll for reading.
     pub fn builtin_fds(&self) -> Vec<(u64, std::os::fd::RawFd)> {
-        self.builtins.iter().filter_map(|(&k, b)| Some((k, b.fd()?))).collect()
+        self.builtins.iter().flat_map(|(&k, b)| b.fds().into_iter().map(move |fd| (k, fd))).collect()
     }
 
     /// The earliest timer an app asked for.
@@ -2582,6 +2664,7 @@ impl SelectionHandler for Compositor {
     ) {
         self.forward_selection(ty, source.as_ref().map(SelectionSource::mime_types));
         if ty == SelectionTarget::Clipboard {
+            rdapps::files::clipboard_changed(None);
             self.clipboard_x11 = false;
             self.retire_viewer_selection();
             self.copied = false;

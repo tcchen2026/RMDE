@@ -59,7 +59,8 @@ class Protocol(unittest.TestCase):
         raw = {key: bytes(value['raw']) for key, value in canvas.windows.items()}
         canvas.compose()
         self.assertEqual(seq, 16)
-        self.assertEqual(canvas.desktop, (FIXTURES / 'golden.bgra').read_bytes())
+        golden = Path(__file__).resolve().parents[3] / 'clients/desktop/core/tests/support/golden.bgra'
+        self.assertEqual(canvas.desktop, golden.read_bytes())
         for key, value in canvas.windows.items():
             self.assertEqual(value['raw'], raw[key])
             self.assertEqual(raw[key], (FIXTURES / f'window{key}.raw').read_bytes())

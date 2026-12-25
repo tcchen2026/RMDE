@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A context menu: a column of commands over the window, for a right click
-//! or Shift+F10. Up and Down move, Enter or a click chooses, Escape or a
-//! click elsewhere closes it. The app paints it last and sends it events
-//! first, and repaints what it covered once it closes.
-use super::{bar_height, PAD};
-use crate::{cell, fit, theme, width, Canvas, Event, Key, Rect};
+//! A menu: a column of commands. Up and Down move, Enter or a click
+//! chooses, Escape or a click elsewhere closes it. The host opens an app's
+//! menus in windows of their own (`Context::menu`).
+use super::{cut, Look, CURVE, DARK, PAPER, ROW};
+use crate::{cell, width, Canvas, Event, Icon, Key, Rect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
@@ -12,131 +11,198 @@ pub enum MenuAction {
     Dismiss,
 }
 
-struct Item {
-    label: String,
-    shortcut: String,
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuItem {
+    /// Empty for a separator.
+    pub label: String,
+    /// Its keys, at the right.
+    pub keys: String,
+    pub icon: Option<Icon>,
+    /// A setting that is on.
+    pub on: bool,
+    pub disabled: bool,
+}
+
+impl MenuItem {
+    pub fn new(label: &str) -> Self {
+        Self { label: label.into(), ..Self::default() }
+    }
+    pub fn separator() -> Self {
+        Self::default()
+    }
+    pub fn keys(mut self, keys: &str) -> Self {
+        self.keys = keys.into();
+        self
+    }
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+    pub fn on(mut self, on: bool) -> Self {
+        self.on = on;
+        self
+    }
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.disabled = !enabled;
+        self
+    }
+    fn usable(&self) -> bool {
+        !self.label.is_empty() && !self.disabled
+    }
 }
 
 pub struct Menu {
     pub rect: Rect,
-    items: Vec<Item>,
+    items: Vec<MenuItem>,
+    look: Look,
+    /// The first item shown, when they don't all fit.
+    first: usize,
     hover: Option<usize>,
     painted: Option<usize>,
     dirty: bool,
-    dark: bool,
 }
 
-/// A separator's height.
-const RULE: i32 = 2 * PAD + 1;
+/// A separator's height, and the space above and below the items.
+const RULE: i32 = 9;
+const EDGE: i32 = 5;
 
 impl Menu {
-    /// `items` are (label, shortcut); a label "-" is a separator.
-    pub fn new(items: &[(&str, &str)]) -> Self {
-        let items = items.iter().map(|(l, s)| Item { label: l.to_string(), shortcut: s.to_string() }).collect();
-        Self { rect: Rect::default(), items, hover: None, painted: None, dirty: true, dark: false }
+    pub fn new(items: Vec<MenuItem>) -> Self {
+        Self { rect: Rect::default(), items, look: PAPER, first: 0, hover: None, painted: None, dirty: true }
     }
 
-    /// The shell's colours: charcoal, as Windows 10's dark menus.
+    /// The shell's colours.
     pub fn set_dark(&mut self) {
-        self.dark = true;
+        self.look = DARK;
         self.dirty = true;
     }
 
-    fn separator(&self, i: usize) -> bool {
-        self.items[i].label == "-"
+    fn height(&self, i: usize) -> i32 {
+        if self.items[i].label.is_empty() { RULE } else { ROW }
     }
 
-    fn height(&self, i: usize) -> i32 {
-        if self.separator(i) {
-            RULE
-        } else {
-            bar_height()
-        }
+    /// Icons and ticks share a column, if any item has one.
+    fn indent(&self) -> i32 {
+        if self.items.iter().any(|i| i.icon.is_some() || i.on) { 38 } else { 14 }
+    }
+
+    /// The size that shows every item.
+    pub fn natural_size(&self) -> (i32, i32) {
+        let cw = cell().0;
+        let cells = self.items.iter().map(|i| width(&i.label) + if i.keys.is_empty() { 0 } else { 4 + width(&i.keys) }).max().unwrap_or(0);
+        let h = (0..self.items.len()).map(|i| self.height(i)).sum::<i32>();
+        ((cells * cw + self.indent() + 18).max(150), h + 2 * EDGE)
+    }
+
+    pub fn place(&mut self, r: Rect) {
+        self.rect = r;
+        self.dirty = true;
     }
 
     /// Opens with its corner at (x, y), moved to stay inside `window`.
     pub fn open_at(&mut self, x: i32, y: i32, window: Rect) {
-        let cw = cell().0;
-        let cells = self.items.iter().map(|i| width(&i.label) + if i.shortcut.is_empty() { 0 } else { 4 + width(&i.shortcut) }).max().unwrap_or(0);
-        // Three cells before a label and two after it, inside the border.
-        let w = ((cells + 5) * cw + 2).max(16 * cw).min(window.w);
-        let h = ((0..self.items.len()).map(|i| self.height(i)).sum::<i32>() + 2 * PAD).min(window.h);
+        let (w, h) = self.natural_size();
+        let (w, h) = (w.min(window.w), h.min(window.h));
         let x = x.min(window.x + window.w - w).max(window.x);
         let y = y.min(window.y + window.h - h).max(window.y);
-        self.rect = Rect::new(x, y, w, h);
         self.hover = None;
-        self.dirty = true;
+        self.first = 0;
+        self.place(Rect::new(x, y, w, h));
     }
 
-    fn row_rect(&self, i: usize) -> Rect {
-        let y = self.rect.y + PAD + (0..i).map(|j| self.height(j)).sum::<i32>();
-        Rect::new(self.rect.x + 1, y, self.rect.w - 2, self.height(i))
+    /// The items in view, with their rows.
+    fn rows(&self) -> Vec<(usize, Rect)> {
+        let bottom = self.rect.y + self.rect.h - EDGE;
+        let mut y = self.rect.y + EDGE;
+        (self.first..self.items.len()).map_while(|i| {
+            let r = Rect::new(self.rect.x, y, self.rect.w, self.height(i));
+            y += r.h;
+            (y <= bottom).then_some((i, r))
+        }).collect()
     }
 
     fn row_at(&self, x: i32, y: i32) -> Option<usize> {
-        (0..self.items.len()).find(|&i| !self.separator(i) && self.row_rect(i).contains(x, y) && self.rect.contains(x, y))
+        self.rows().into_iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| i).filter(|&i| self.items[i].usable())
     }
 
-    /// The next item from `hover` in `step`'s direction, past separators.
-    fn step(&self, step: isize) -> Option<usize> {
+    /// Lights the next usable item in `step`'s direction, in view.
+    fn step(&mut self, step: isize) {
         let n = self.items.len() as isize;
         let start = self.hover.map_or(if step > 0 { -1 } else { n }, |h| h as isize);
-        (1..=n).map(|k| (start + k * step).rem_euclid(n) as usize).find(|&i| !self.separator(i))
+        let to = (1..=n).map(|k| (start + k * step).rem_euclid(n) as usize).find(|&i| self.items[i].usable());
+        self.hover = to;
+        while let Some(to) = to {
+            let rows = self.rows();
+            if to < self.first {
+                self.first = to;
+            } else if rows.last().is_some_and(|&(last, _)| to > last) && self.first < to {
+                self.first += 1;
+            } else {
+                break;
+            }
+            self.dirty = true;
+        }
     }
 
     pub fn event(&mut self, e: &Event) -> Option<MenuAction> {
         match *e {
-            Event::Key { key: Key::Escape, .. } => Some(MenuAction::Dismiss),
-            Event::Key { key: Key::Up, .. } => {
-                self.hover = self.step(-1);
-                None
+            Event::Key { key: Key::Escape, .. } => return Some(MenuAction::Dismiss),
+            Event::Key { key: Key::Up, .. } => self.step(-1),
+            Event::Key { key: Key::Down, .. } => self.step(1),
+            Event::Key { key: Key::Enter, .. } => return self.hover.map(MenuAction::Chosen),
+            Event::Move { x, y } => self.hover = self.row_at(x, y),
+            Event::Leave => self.hover = None,
+            Event::Wheel { lines, .. } => {
+                let fits = self.rows().last().is_none_or(|&(last, _)| last + 1 == self.items.len());
+                if lines < 0 && self.first > 0 {
+                    self.first -= 1;
+                } else if lines > 0 && !fits {
+                    self.first += 1;
+                } else {
+                    return None;
+                }
+                self.hover = None;
+                self.dirty = true;
             }
-            Event::Key { key: Key::Down, .. } => {
-                self.hover = self.step(1);
-                None
-            }
-            Event::Key { key: Key::Enter, .. } => self.hover.map(MenuAction::Chosen),
-            Event::Move { x, y } => {
-                self.hover = self.row_at(x, y);
-                None
-            }
-            Event::Down { x, y, .. } if !self.rect.contains(x, y) => Some(MenuAction::Dismiss),
-            Event::Down { x, y, .. } => self.row_at(x, y).map(MenuAction::Chosen),
-            _ => None,
+            Event::Down { x, y, .. } if !self.rect.contains(x, y) => return Some(MenuAction::Dismiss),
+            Event::Down { x, y, .. } => return self.row_at(x, y).map(MenuAction::Chosen),
+            _ => {}
         }
+        None
     }
 
     pub fn paint(&mut self, c: &mut Canvas) {
         let full = std::mem::take(&mut self.dirty);
-        // Background, line, text, shortcut, and the lit row.
-        let [ground, line, ink, muted, lit_row] = if self.dark {
-            [theme::SHELL, theme::SHELL_LIT, theme::LIGHT, theme::SHELL_MUTED, theme::SHELL_LIT]
-        } else {
-            [theme::BACKGROUND, theme::LINE, theme::TEXT, theme::MUTED, theme::SELECTION]
-        };
+        let (look, (cw, ch)) = (self.look, cell());
         if full {
-            c.fill(self.rect, ground);
-            super::frame(c, self.rect, 1, line);
+            c.surface(self.rect, look.ground);
         }
-        for i in 0..self.items.len() {
+        for (i, r) in self.rows() {
             let lit = self.hover == Some(i);
             if !full && !lit && self.painted != Some(i) {
                 continue;
             }
-            let r = self.row_rect(i);
-            if self.separator(i) {
-                c.fill(Rect::new(r.x + PAD, r.y + PAD, r.w - 2 * PAD, 1), line);
+            let item = &self.items[i];
+            if item.label.is_empty() {
+                c.fill(Rect::new(r.x + 12, r.y + RULE / 2, r.w - 24, 1), look.line);
                 continue;
             }
-            c.fill(r, if lit { lit_row } else { ground });
-            let (cw, ch) = cell();
-            let y = r.y + (r.h - ch) / 2;
-            let item = &self.items[i];
-            c.text(r.x + 3 * cw, y, ink, fit(&item.label, r.w / cw - 5).0);
-            if !item.shortcut.is_empty() {
-                let sx = r.x + r.w - (width(&item.shortcut) + 2) * cw;
-                c.text(sx, y, muted, &item.shortcut);
+            if !full {
+                c.surface(r, look.ground);
             }
+            if lit {
+                c.tint(Rect::new(r.x + EDGE, r.y, r.w - 2 * EDGE, r.h), CURVE, look.hover.0, look.hover.1);
+            }
+            let (ink, muted) = if item.disabled { (look.faint, look.faint) } else { (look.text, look.muted) };
+            let icon = if item.on { Some(Icon::Check) } else { item.icon };
+            if let Some(icon) = icon {
+                c.icon(r.x + 14, r.y + (r.h - 16) / 2, 16, icon, ink);
+            }
+            let y = r.y + (r.h - ch) / 2;
+            let keys = r.x + r.w - 16 - width(&item.keys) * cw;
+            let x = r.x + self.indent();
+            c.text(x, y, ink, &cut(&item.label, ((keys - x) / cw).max(0)));
+            c.text(keys, y, muted, &item.keys);
         }
         self.painted = self.hover;
     }
@@ -147,30 +213,50 @@ mod tests {
     use super::*;
     use crate::{Button, Mods};
 
+    fn key(key: Key) -> Event {
+        Event::Key { key, mods: Mods::default(), text: None }
+    }
+
     #[test]
-    fn keys_skip_separators_and_clicks_choose_or_dismiss() {
-        let mut m = Menu::new(&[("Open", "Enter"), ("-", ""), ("Rename", "F2"), ("Delete", "Del")]);
+    fn keys_skip_separators_and_disabled_items_and_clicks_choose_or_dismiss() {
+        let mut m = Menu::new(vec![
+            MenuItem::new("Open").keys("Enter"), MenuItem::separator(), MenuItem::new("Paste").enabled(false),
+            MenuItem::new("Rename").keys("F2").icon(Icon::Rename), MenuItem::new("Hidden files").on(true),
+        ]);
         m.open_at(600, 380, Rect::new(0, 0, 640, 400));
         // Moved inside the window.
         assert!(m.rect.x + m.rect.w <= 640 && m.rect.y + m.rect.h <= 400);
         let mut c = Canvas::new(640, 400);
         m.paint(&mut c);
-        let key = |key| Event::Key { key, mods: Mods::default(), text: None };
         m.event(&key(Key::Down));
         m.event(&key(Key::Down));
-        assert_eq!(m.event(&key(Key::Enter)), Some(MenuAction::Chosen(2)));
+        assert_eq!(m.event(&key(Key::Enter)), Some(MenuAction::Chosen(3)));
         m.event(&key(Key::Up));
         m.event(&key(Key::Up));
-        assert_eq!(m.hover, Some(3));
+        assert_eq!(m.hover, Some(4));
         m.paint(&mut c);
-        let r = m.row_rect(0);
-        assert_eq!(m.event(&Event::Move { x: r.x + 5, y: r.y + 5 }), None);
+        let rows = m.rows();
+        let down = |r: Rect| Event::Down { x: r.x + 5, y: r.y + 2, button: Button::Left, clicks: 1, mods: Mods::default() };
+        assert_eq!(m.event(&Event::Move { x: rows[0].1.x + 5, y: rows[0].1.y + 5 }), None);
         assert_eq!(m.hover, Some(0));
-        let separator = m.row_rect(1);
-        let down = |x, y| Event::Down { x, y, button: Button::Left, clicks: 1 };
-        assert_eq!(m.event(&down(separator.x + 5, separator.y + 2)), None);
-        assert_eq!(m.event(&down(r.x + 5, r.y + 5)), Some(MenuAction::Chosen(0)));
-        assert_eq!(m.event(&down(0, 0)), Some(MenuAction::Dismiss));
+        assert_eq!(m.event(&down(rows[1].1)), None);
+        assert_eq!(m.event(&down(rows[2].1)), None, "disabled");
+        assert_eq!(m.event(&down(rows[0].1)), Some(MenuAction::Chosen(0)));
+        assert_eq!(m.event(&down(Rect::default())), Some(MenuAction::Dismiss));
         assert_eq!(m.event(&key(Key::Escape)), Some(MenuAction::Dismiss));
+    }
+
+    #[test]
+    fn a_long_menu_scrolls_to_the_chosen_item() {
+        let mut m = Menu::new((0..40).map(|i| MenuItem::new(&format!("Item {i}"))).collect());
+        m.open_at(0, 0, Rect::new(0, 0, 300, 200));
+        assert_eq!(m.rect.h, 200);
+        m.event(&key(Key::Up));
+        assert_eq!(m.hover, Some(39));
+        assert_eq!(m.rows().last().unwrap().0, 39);
+        m.event(&key(Key::Down));
+        assert_eq!((m.hover, m.first), (Some(0), 0));
+        m.event(&Event::Wheel { x: 5, y: 5, lines: 1, mods: Mods::default() });
+        assert_eq!(m.first, 1);
     }
 }

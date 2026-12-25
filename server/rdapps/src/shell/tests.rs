@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::notices::EDGE;
+use super::taskbar::{rtt_moved, Slot};
 use super::*;
-use rdui::Mods;
+use rdui::{App, Button, Canvas, Context, Event, Glass, Key, Mods, Rect};
+use std::time::{Duration, Instant};
 
 fn window(key: u64, title: &str, focused: bool) -> ShellWindow {
     ShellWindow { key, title: title.into(), app_id: String::new(), focused, minimized: false, maximized: false, responding: true }
@@ -42,7 +45,7 @@ fn desktop() -> Shared {
 }
 
 fn open(app: &mut dyn App, (w, h): (i32, i32)) -> Canvas {
-    let mut c = Canvas::new(w, h);
+    let mut c = if app.alpha() { Canvas::with_alpha(w, h) } else { Canvas::new(w, h) };
     app.event(&Event::Resize { width: w, height: h }, &mut Context::default());
     app.paint(&mut c);
     c
@@ -69,7 +72,7 @@ fn slots(bar: &Taskbar) -> Vec<Slot> {
 
 fn click(bar: &mut Taskbar, r: Rect, button: Button) {
     let (x, y) = (r.x + 4, r.y + 4);
-    bar.event(&Event::Down { x, y, button, clicks: 1 }, &mut Context::default());
+    bar.event(&Event::Down { x, y, button, clicks: 1, mods: Mods::default() }, &mut Context::default());
     bar.event(&Event::Up { x, y, button }, &mut Context::default());
 }
 
@@ -102,10 +105,11 @@ fn pinned_apps_launch_from_the_taskbar_and_their_windows_take_their_place() {
     let mut cx = Context::default();
     menu.event(&key(Key::Up), &mut cx);
     menu.event(&key(Key::Enter), &mut cx);
+    // Terminal, Unpin, a rule, Minimize…
     let mut menu = WindowMenu::new(d.clone(), 1).unwrap();
     let size = menu.size();
     open(&mut menu, size);
-    for k in [Key::Down, Key::Down, Key::Down, Key::Enter] {
+    for k in [Key::Down, Key::Down, Key::Enter] {
         menu.event(&key(k), &mut cx);
     }
     assert_eq!(
@@ -209,23 +213,31 @@ fn start_menu_browses_by_category_and_searches_everything() {
     assert_eq!(menu.apps.selected(), Some(2));
     d.borrow_mut().apps.pop();
     // Log Off asks the host; losing the focus closes the menu.
-    let mut menu = StartMenu::new(d.clone());
-    open(&mut menu, StartMenu::size());
-    let off = menu.log_off();
-    let mut cx = Context::default();
-    menu.event(&Event::Down { x: off.x + 4, y: off.y + 4, button: Button::Left, clicks: 1 }, &mut cx);
-    assert!(cx.close);
-    assert_eq!(d.borrow_mut().actions.drain(..).collect::<Vec<_>>(), [ShellAction::LogOff]);
-    let other = menu.disconnect();
-    assert_eq!((off.x + off.w, off.y), (other.x, other.y));
-    let mut cx = Context::default();
-    menu.event(&Event::Down { x: other.x + 4, y: other.y + 4, button: Button::Left, clicks: 1 }, &mut cx);
-    assert!(cx.close);
-    assert_eq!(d.borrow_mut().actions.drain(..).collect::<Vec<_>>(), [ShellAction::Disconnect]);
+    for (tool, action) in [(0, ShellAction::Disconnect), (1, ShellAction::LogOff)] {
+        let mut menu = StartMenu::new(d.clone());
+        open(&mut menu, StartMenu::size());
+        let r = menu.session.place_of(tool);
+        let mut cx = Context::default();
+        menu.event(&Event::Down { x: r.x + 4, y: r.y + 4, button: Button::Left, clicks: 1, mods: Mods::default() }, &mut cx);
+        assert!(!cx.close, "a press alone does nothing");
+        menu.event(&Event::Up { x: r.x + 4, y: r.y + 4, button: Button::Left }, &mut cx);
+        assert!(cx.close);
+        assert_eq!(d.borrow_mut().actions.drain(..).collect::<Vec<_>>(), [action]);
+    }
     let mut cx = Context::default();
     menu.event(&Event::Focus(false), &mut cx);
     assert!(cx.close);
     menu.paint(&mut c);
+}
+
+#[test]
+fn start_puts_names_that_begin_with_the_words_first() {
+    let d = desktop();
+    d.borrow_mut().apps.push(Launcher { keywords: "note".into(), ..app("a.desktop", "Aardvark", "Office") });
+    let mut menu = StartMenu::new(d);
+    open(&mut menu, StartMenu::size());
+    menu.event(&Event::Input("note".into()), &mut Context::default());
+    assert_eq!(menu.shown, ["builtin:notepad", "a.desktop"]);
 }
 
 #[test]
@@ -234,31 +246,50 @@ fn an_apps_right_click_menu_in_start_opens_or_pins_it() {
     let mut menu = StartMenu::new(d.clone());
     let mut c = open(&mut menu, StartMenu::size());
     let row = menu.apps.rect;
-    let (x, y) = (row.x + 8, row.y + 4);
-    let right = Event::Down { x, y, button: Button::Right, clicks: 1 };
+    let right = Event::Down { x: row.x + 8, y: row.y + 4, button: Button::Right, clicks: 1, mods: Mods::default() };
     let mut cx = Context::default();
     menu.event(&right, &mut cx);
-    assert!(menu.menu.is_some() && !cx.close, "a right click opens a menu, not the app");
+    assert!(!cx.close, "a right click opens a menu, not the app");
+    let labels: Vec<String> = cx.menu.unwrap().items.into_iter().map(|i| i.label).collect();
+    assert_eq!(labels, ["Open", "", "Pin to taskbar"]);
     assert!(d.borrow().actions.is_empty());
     let id = menu.shown[0].clone();
-    // Open, a rule, Pin to taskbar: Up from the end pins, and Start stays.
-    for k in [Key::Up, Key::Enter] {
-        menu.event(&key(k), &mut cx);
-    }
-    assert!(menu.menu.is_none() && !cx.close);
+    // Pinning keeps Start open.
+    let mut cx = Context::default();
+    menu.event(&Event::Menu(Some(2)), &mut cx);
+    assert!(!cx.close);
     assert_eq!(d.borrow_mut().actions.drain(..).collect::<Vec<_>>(), [ShellAction::Pin(id.clone(), true)]);
     menu.paint(&mut c);
     d.borrow_mut().pinned.push(id.clone());
+    let mut cx = Context::default();
     menu.event(&right, &mut cx);
-    assert_eq!(menu.menu.as_ref().unwrap().1, id);
-    menu.paint(&mut c);
-    menu.event(&key(Key::Escape), &mut cx);
-    assert!(menu.menu.is_none() && !cx.close, "Escape closes only the menu");
-    menu.event(&right, &mut cx);
-    menu.event(&key(Key::Down), &mut cx);
-    menu.event(&key(Key::Enter), &mut cx);
+    assert_eq!(cx.menu.unwrap().items[2].label, "Unpin from taskbar");
+    let mut cx = Context::default();
+    menu.event(&Event::Menu(None), &mut cx);
+    assert!(!cx.close && d.borrow().actions.is_empty());
+    menu.event(&right, &mut Context::default());
+    menu.event(&Event::Menu(Some(0)), &mut cx);
     assert!(cx.close);
     assert_eq!(d.borrow_mut().actions.drain(..).collect::<Vec<_>>(), [ShellAction::Launch(id)]);
+}
+
+#[test]
+fn an_apps_menu_answers_once_however_it_ends() {
+    let d = desktop();
+    let items = || vec![rdui::widgets::MenuItem::new("One"), rdui::widgets::MenuItem::new("Two")];
+    for (events, item) in [
+        (vec![key(Key::Down), key(Key::Down), key(Key::Enter), Event::Focus(false)], Some(1)),
+        (vec![key(Key::Escape), Event::Close], None),
+        (vec![Event::Focus(false)], None),
+    ] {
+        let mut menu = AppMenu::new(d.clone(), 7, items(), Glass::Light);
+        let size = menu.size();
+        open(&mut menu, size);
+        let mut cx = Context::default();
+        events.iter().for_each(|e| menu.event(e, &mut cx));
+        assert!(cx.close);
+        assert_eq!(d.borrow_mut().actions.drain(..).collect::<Vec<_>>(), [ShellAction::Chosen { window: 7, item }]);
+    }
 }
 
 #[test]
@@ -313,29 +344,49 @@ fn the_tray_ignores_round_trip_noise_on_a_fast_link() {
 #[test]
 fn the_switcher_lights_the_hosts_choice_and_scrolls_to_it() {
     let desktop = desktop();
-    let row = cell().1 + 2 * PAD;
-    assert_eq!(Switcher::size(2, 1000).1, 2 * row + 4 * PAD);
-    assert_eq!(Switcher::size(40, 3 * row + 4 * PAD).1, 3 * row + 4 * PAD, "as many rows as fit");
+    let row = Switcher::row(0).h;
+    assert_eq!(Switcher::size(2, 1000).1, 2 * row + 2 * EDGE);
+    assert_eq!(Switcher::size(40, 3 * row + 2 * EDGE).1, 3 * row + 2 * EDGE, "as many rows as fit");
     desktop.borrow_mut().switch = Some(1);
     let size = Switcher::size(2, 1000);
     let mut switcher = Switcher::new(desktop.clone());
     let mut canvas = open(&mut switcher, size);
-    let lit = |canvas: &Canvas, row_index: i32| {
-        let at = ((2 * PAD + row_index * row + 1) * size.0 + 2 * PAD + 4) as usize * 2;
-        u16::from_le_bytes([canvas.raw()[at], canvas.raw()[at + 1]])
+    // A pixel of each row that only its light changes.
+    let lit = |canvas: &Canvas, i: usize| {
+        let r = Switcher::row(i);
+        let at = ((r.y + 4) * size.0 + r.x + r.w - 10) as usize * 2;
+        u16::from_le_bytes([canvas.raw()[at], canvas.raw()[at + 1]]) != theme::SHELL
     };
-    assert_eq!((lit(&canvas, 0), lit(&canvas, 1)), (theme::SHELL, theme::SHELL_LIT));
+    assert_eq!((lit(&canvas, 0), lit(&canvas, 1)), (false, true));
     canvas.take();
     switcher.paint(&mut canvas);
     assert!(canvas.take().0.is_empty(), "nothing changed, nothing drawn");
     desktop.borrow_mut().switch = Some(0);
     switcher.paint(&mut canvas);
-    assert_eq!((lit(&canvas, 0), lit(&canvas, 1)), (theme::SHELL_LIT, theme::SHELL));
-    // Two rows for two windows; the choice past them scrolls into view.
-    let small = (size.0, row + 4 * PAD);
+    assert_eq!((lit(&canvas, 0), lit(&canvas, 1)), (true, false));
+    let fresh = open(&mut Switcher::new(desktop.clone()), size);
+    assert!(canvas.raw() == fresh.raw());
+    // Two windows and room for one; the choice past it scrolls into view.
     let mut switcher = Switcher::new(desktop.clone());
     desktop.borrow_mut().switch = Some(1);
-    let canvas = open(&mut switcher, small);
-    let at = ((2 * PAD + 1) * small.0 + 2 * PAD + 4) as usize * 2;
-    assert_eq!(u16::from_le_bytes([canvas.raw()[at], canvas.raw()[at + 1]]), theme::SHELL_LIT);
+    let canvas = open(&mut switcher, (size.0, row + 2 * EDGE));
+    assert!(lit(&canvas, 0));
+}
+
+#[test]
+fn hovering_repaints_only_the_buttons_it_leaves_and_enters() {
+    let d = desktop();
+    let mut bar = Taskbar::new(d.clone());
+    let mut c = open(&mut bar, (900, Taskbar::height()));
+    let plain = c.raw().to_vec();
+    let _ = c.take();
+    let at = bar.buttons()[0].1;
+    bar.event(&Event::Move { x: at.x + 5, y: 9 }, &mut Context::default());
+    bar.paint(&mut c);
+    let (ops, _) = c.take();
+    let bytes: usize = ops.iter().map(|op| rdproto::draw::size(op, rdproto::tile::PixelFormat::Rgb565)).sum();
+    assert!((20..100).contains(&bytes), "{bytes}: {ops:?}");
+    bar.event(&Event::Leave, &mut Context::default());
+    bar.paint(&mut c);
+    assert!(c.raw() == plain);
 }
