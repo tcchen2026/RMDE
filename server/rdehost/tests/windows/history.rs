@@ -5,7 +5,7 @@ use rdehost::delivery::SCREEN;
 use rdproto::history::{self, KEEP, RECALL, SLOTS};
 use std::collections::VecDeque;
 
-fn noise(x: u32, y: u32) -> u32 {
+pub(super) fn noise(x: u32, y: u32) -> u32 {
     (x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77)).wrapping_mul(0xC2B2_AE3D) >> 7
 }
 
@@ -23,19 +23,19 @@ fn page(w: &mut Window, number: u32) {
 }
 
 /// A host and a viewer with two lanes, whose packets arrive when a test says.
-struct Link {
-    h: Harness,
+pub(super) struct Link {
+    pub h: Harness,
     now: Instant,
-    wire: [VecDeque<protocol::Packet>; 2],
+    pub wire: [VecDeque<protocol::Packet>; 2],
     parsers: [protocol::Parser; 2],
     /// The number of the screen lane.
     number: u32,
     /// Each packet's encoding, 0 for others, and its cells and bytes.
-    sent: Vec<(u8, usize, usize)>,
+    pub sent: Vec<(u8, usize, usize)>,
 }
 
 impl Link {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let mut h = Harness::new();
         h.canvas.lane_token = Some("test".into());
         // Scrolls copy pixels.
@@ -48,12 +48,12 @@ impl Link {
         Self { h, now, wire: Default::default(), parsers: Default::default(), number: 1, sent: Vec::new() }
     }
 
-    fn open(&mut self, key: u64, w: u16, h: u16, number: u32) {
+    pub fn open(&mut self, key: u64, w: u16, h: u16, number: u32) {
         self.h.add(key, key as i32 * 40, key as i32 * 30, w, h, [0; 4], false);
         page(self.h.windows.last_mut().unwrap(), number);
     }
 
-    fn change(&mut self, index: usize, paint: impl Fn(&mut Window)) {
+    pub fn change(&mut self, index: usize, paint: impl Fn(&mut Window)) {
         let w = &mut self.h.windows[index];
         paint(w);
         self.h.stream.pixels_changed(w, w.bounds().offset(-w.x, -w.y), self.h.tick);
@@ -67,7 +67,7 @@ impl Link {
         self.h.stream.pixels_changed(w, Rect::new(x as i32, y as i32, 4, 1), self.h.tick);
     }
 
-    fn pass(&mut self) {
+    pub fn pass(&mut self) {
         let h = &mut self.h;
         // A commit now and then, so nothing counts as an animation.
         h.tick += 5;
@@ -88,7 +88,7 @@ impl Link {
     }
 
     /// The next packets of a lane arrive. The host may never hear of it.
-    fn arrive(&mut self, lane: usize, count: usize, heard: bool) {
+    pub fn arrive(&mut self, lane: usize, count: usize, heard: bool) {
         for _ in 0..count {
             let Some(p) = self.wire[lane].pop_front() else { return };
             let seq = p.seq;
@@ -110,7 +110,7 @@ impl Link {
     }
 
     /// Lets everything arrive, and then time pass until nothing is due.
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         for _ in 0..8 {
             loop {
                 for lane in [CONTROL, SCREEN] {
@@ -128,7 +128,7 @@ impl Link {
 
     /// The viewer has the pixels that the host thinks it has, and those are
     /// the window's wherever it shows.
-    fn check(&self) {
+    pub fn check(&self) {
         for w in &self.h.windows {
             let record = &self.h.stream.records[&w.key];
             let shown = &self.h.canvas.windows[&record.id];
@@ -143,7 +143,17 @@ impl Link {
         }
     }
 
-    fn bytes(&self, tags: &[u8]) -> usize {
+    /// The screen lane dies. Some of its last packets made it.
+    pub fn lose_screen(&mut self, some: usize) {
+        self.arrive(SCREEN, some, false);
+        self.wire[SCREEN].clear();
+        let cells = self.h.flow.reset_screen(self.number, true);
+        self.h.stream.screen_reset(&cells);
+        self.number += 1;
+        self.parsers[SCREEN] = Default::default();
+    }
+
+    pub fn bytes(&self, tags: &[u8]) -> usize {
         self.sent.iter().filter(|s| tags.contains(&s.0)).map(|s| s.2).sum()
     }
 }
@@ -323,16 +333,7 @@ fn lanes_scenes_and_pages_in_any_order_end_with_the_right_pixels() {
                     l.open(old.key, width, 320, number);
                 }
                 10 => l.h.windows.iter_mut().enumerate().for_each(|(i, w)| w.focused = i == index),
-                11 if roll(3) == 0 => {
-                    // The lane dies. Some of its last packets made it.
-                    let some = roll(4) as usize;
-                    l.arrive(SCREEN, some, false);
-                    l.wire[SCREEN].clear();
-                    let cells = l.h.flow.reset_screen(l.number, true);
-                    l.h.stream.screen_reset(&cells);
-                    l.number += 1;
-                    l.parsers[SCREEN] = Default::default();
-                }
+                11 => l.lose_screen(roll(4) as usize),
                 12..15 => l.now += Duration::from_millis(roll(1200).into()),
                 _ => {
                     let lane = roll(2) as usize;

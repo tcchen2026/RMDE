@@ -1,5 +1,84 @@
 # Codec evaluation
 
+## What packets teach in windows-v1 (2026-12-26)
+
+Joint cells used to start from an empty model in every packet. Now a packet
+[goes on](../server/docs/WINDOW_PROTOCOL.md#joint-cells) with what the last one
+in its slot has taught: patterns, colours and the odds of every decision. The
+replay is that of the next section, with four more recordings, of Chinese text
+in a browser and a terminal. Nothing was tuned on those. The link has 1 MB/s,
+both columns keep cells, and every frame matched.
+
+| Capture | RGB565 before / after | RGB332 before / after |
+| --- | ---: | ---: |
+| Terminal | 164,792 / 115,525 | 164,753 / 114,702 |
+| Terminal, AA on | 198,967 / 123,110 | 172,478 / 119,355 |
+| Terminal flood | 672,158 / 449,182 | 674,088 / 450,906 |
+| Editor | 119,295 / 99,732 | 94,477 / 76,588 |
+| Editor, AA on | 203,521 / 134,598 | 123,311 / 93,220 |
+| File manager | 30,709 / 25,870 | 25,453 / 21,936 |
+| Browser | 701,240 / 620,983 | 312,100 / 274,559 |
+| Browser, AA on | 764,943 / 643,686 | 332,452 / 286,498 |
+| Photograph | 841,009 / 787,497 | 260,692 / 253,760 |
+| LibreOffice Writer | 155,520 / 115,663 | 147,903 / 110,359 |
+| LibreOffice Writer, AA on | 345,423 / 175,445 | 234,389 / 156,846 |
+| LibreOffice Calc | 108,290 / 72,240 | 102,473 / 67,170 |
+| LibreOffice Calc, AA on | 139,696 / 80,991 | 108,085 / 71,730 |
+| Chromium | 326,474 / 276,006 | 190,882 / 154,349 |
+| Chromium, AA on | 386,803 / 295,236 | 212,177 / 165,233 |
+| xterm | 86,889 / 66,841 | 87,877 / 66,492 |
+| xterm, AA on | 149,511 / 96,312 | 121,004 / 88,003 |
+| PDF viewer | 800,449 / 367,125 | 384,634 / 219,752 |
+| PDF viewer, AA on | 804,487 / 368,741 | 375,445 / 218,883 |
+| Chromium, Chinese | 483,845 / 374,484 | 346,663 / 256,503 |
+| Chromium, Chinese, AA on | 1,276,878 / 691,817 | 669,749 / 387,503 |
+| Terminal, Chinese | 388,354 / 199,616 | 389,652 / 200,185 |
+| Terminal, Chinese, AA on | 1,796,271 / 464,134 | 833,257 / 283,842 |
+| All | 10,945,524 / 6,644,834 | 6,363,994 / 4,138,374 |
+
+That is 39% less in RGB565 and 35% less in RGB332. Some steps, as the mean for
+RGB565:
+
+| Step | Samples | Before | After |
+| --- | ---: | ---: | ---: |
+| Typing in the terminal | 73 | 90 | 70 |
+| Typing in the terminal, AA on | 73 | 123 | 75 |
+| Terminal page, AA on | 10 | 9,025 | 5,178 |
+| Typing in the editor, AA on | 49 | 385 | 243 |
+| Editor page, AA on | 6 | 10,543 | 6,177 |
+| Typing in Writer, AA on | 50 | 1,120 | 569 |
+| Writer page, AA on | 5 | 24,305 | 10,297 |
+| Terminal page, Chinese | 6 | 40,617 | 19,041 |
+
+**Memory** decides the sizes, because the host mostly runs on a VPS with 256 to
+512 MB. The states don't belong to windows. There are at most two of 0.5 MB,
+however many windows there are, and the packets of all windows use them in
+turn. In exchange, coding reads the viewer's pixels where they are and no
+longer copies them. The most that a pass takes on top of what the stream keeps
+fell from 18.0 to 4.8 MB, most of which is the new page itself.
+
+**Time.** For the 1,324 frames of all captures the host took 11.3 s of one core
+of a Ryzen 7 9850X3D instead of 11.8, and the client's model 4.4 s instead of
+5.8. No small processor was measured.
+
+What the choices are worth, over all captures in RGB565 and without limits on
+time, where the committed coder before this took 8,733,527 bytes:
+
+| Choice | Bytes |
+| --- | ---: |
+| 2^16, 2^17 or 2^18 patterns (0.2, 0.4 or 0.8 MB) | −21, −25 or −28% |
+| Learning from up to 64, 256 or 1,024 old cells | −16, −21 or −26% |
+| Two windows by turns in one slot, not in two | 0 to +6% |
+
+The middle row is from an earlier version with larger tables. Wide contexts help
+where there are only two colours, narrow ones elsewhere, so the model looks at
+41 pixels or 11. Naming colours by number in the tables would halve them, but
+highlighted code has too many colours for that.
+
+The test decoder in C was written from the specification alone. It decoded
+every packet of all 23 captures in both formats and ended with the same
+pictures.
+
 ## Kept cells in windows-v1 (2026-12-26)
 
 The viewer now [keeps cells](../server/docs/WINDOW_PROTOCOL.md#kept-cells)
@@ -41,9 +120,9 @@ fell from 9.2 to 8.4 s and that of the client's model from 4.7 to 3.5 s.
 [WINDOW_TILE encoding 8](../server/docs/WINDOW_PROTOCOL.md#joint-cells)
 now codes the changed cells of an update together, with a model that
 predicts each pixel. It replaces the colour masks and pattern patches
-measured further down, which are gone. Each packet
-still decodes on its own: it can learn from pixels that the viewer has,
-but no state survives it.
+measured further down, which are gone. At this time each packet still decoded on
+its own: it could learn from pixels that the viewer has, but no state
+survived it.
 
 The replay takes 588 frames from nine captures of whole windows of about
 1920×1080: a terminal, an editor and a browser, each with antialiasing on

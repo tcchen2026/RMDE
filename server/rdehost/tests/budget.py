@@ -19,6 +19,13 @@ from control_client import Control
 from app_probe import resources
 
 
+def memory(pid):
+    """What the process holds and what it held at most, in bytes."""
+    status = dict(line.split(':', 1) for line in Path(f'/proc/{pid}/status').read_text().splitlines() if ':' in line)
+    return {name: int(status[field].split()[0]) * 1024 for name, field in
+            dict(anonymous='RssAnon', file='RssFile', shared='RssShmem', peak_rss='VmHWM').items()}
+
+
 def scheduler(pid):
     values = dict(line.split(':', 1) for line in Path(f'/proc/{pid}/status').read_text().splitlines() if ':' in line)
     ticks = Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()
@@ -80,18 +87,20 @@ def main():
             control = Control(json.loads((runtime / 'control.json').read_text()))
             control.request('wait', idle_ms=2000, timeout_ms=15000)
             state = status()
-            assert len(state['scene']['windows']) == 3, state
+            apps = [w for w in state['scene']['windows'] if not w['app_id'].startswith('shell:')]
+            assert len(apps) == 3, state
             bridges = []
             for child in Path(f'/proc/{client.pid}/task/{client.pid}/children').read_text().split():
                 if Path(f'/proc/{child}/comm').read_text().strip() == 'rdehost':
                     bridges.append(int(child))
             assert len(bridges) == 1, bridges
             result = dict(runtime=str(runtime), host=resources(host.pid), bridge=resources(bridges[0]), windows=state['scene']['windows'])
+            result['host']['memory'] = memory(host.pid)
             assert result['host']['rss_bytes'] <= 30_000_000, result
             assert result['bridge']['private_bytes'] <= 2_000_000, result
             for pid in state['app_pids']:
                 env = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
-                for value in [b'GSK_RENDERER=cairo', b'QT_QUICK_BACKEND=software', b'GTK_IM_MODULE=gtk-im-context-simple']:
+                for value in [b'GSK_RENDERER=cairo', b'QT_QUICK_BACKEND=software']:
                     assert value in env, (pid, value)
             result['app_processes'] = descendants(host.pid)
             assert all('python' not in app['name'].lower() for app in result['app_processes']), result

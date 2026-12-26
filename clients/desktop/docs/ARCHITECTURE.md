@@ -252,9 +252,11 @@ Model and pixels follow the Python reference decoder
   Encoding 8 has many [joint cells](../../../server/docs/WINDOW_PROTOCOL.md#joint-cells).
   `rdproto::cells` decodes them with the same model that coded them. It
   names the cells it learns from, which must already be initialized, and
-  works on copies. The model writes all cells of a valid packet or none.
-  Other cells keep their bytes, damage state and XOR eligibility. A packet
-  has at most 1024 cells, so a hostile one costs a bounded amount of work.
+  reads those where they are. The model writes all cells of a valid packet or
+  none. Other cells keep their bytes, damage state and XOR eligibility. A packet
+  writes at most 256 cells and learns from 1024, so a hostile one costs a
+  bounded amount of work. What packets teach stays in up to seven slots of at
+  most 0.9 MB until the connection ends. The host decides which it uses.
   Encodings 9 and 10 [keep cells](../../../server/docs/WINDOW_PROTOCOL.md#kept-cells)
   and bring them back. The model holds up to 8192 of them until the
   connection ends: at most 16 MiB in RGB332, 32 MiB in RGB565 and half as

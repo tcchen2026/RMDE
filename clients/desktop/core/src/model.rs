@@ -86,17 +86,20 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    /// A cell's canonical bytes, unless it still shows a placeholder.
+    /// A cell's canonical bytes where they are, unless it still shows a
+    /// placeholder.
+    fn view(&self, cell: usize) -> Option<cells::View<'_>> {
+        let (cols, step) = (self.width.div_ceil(64), self.format.bytes_per_pixel(self.alpha));
+        let start = (cell / cols * 32 * self.width + cell % cols * 64) * step;
+        (*self.seen.get(cell)?).then(|| cells::View { bytes: &self.raw[start..], stride: self.width * step })
+    }
+
+    /// The same as bytes of its own.
     pub fn cell(&self, cell: usize) -> Option<Vec<u8>> {
-        let cols = self.width.div_ceil(64);
-        if !self.seen[cell] {
-            return None;
-        }
-        let (x, y) = (cell % cols * 64, cell / cols * 32);
-        let step = self.format.bytes_per_pixel(self.alpha);
-        let rows = (y..self.height.min(y + 32)).map(|row| (row * self.width + x) * step);
-        let line = (self.width - x).min(64) * step;
-        Some(rows.flat_map(|start| &self.raw[start..start + line]).copied().collect())
+        let view = self.view(cell)?;
+        let (cols, step) = (self.width.div_ceil(64), self.format.bytes_per_pixel(self.alpha));
+        let (w, h) = ((self.width - cell % cols * 64).min(64), (self.height - cell / cols * 32).min(32));
+        Some(view.bytes.chunks(view.stride).take(h).flat_map(|row| &row[..w * step]).copied().collect())
     }
 
     fn replace_cell(&mut self, x: usize, y: usize, raw: &[u8]) {
@@ -187,6 +190,8 @@ pub(crate) struct Model {
     pub windows: BTreeMap<u32, Window>,
     /// What the host had it keep, by slot: a cell's kind and bytes.
     history: BTreeMap<usize, ((usize, usize, tile::PixelFormat, bool), Vec<u8>)>,
+    /// What joint packets have taught, by slot.
+    taught: [Option<cells::State>; cells::SLOTS],
     pub clipboard: Clipboard,
     pub sharing: Option<crate::clipboard::Sharing>,
     pub wheel: bool,
@@ -454,7 +459,10 @@ impl Model {
             wire::LANE if self.lane_token.is_some() => {
                 let v = object(&packet.payload)?;
                 match v["closed"].as_u64().and_then(|n| u32::try_from(n).ok()) {
-                    Some(lane) if lane > 0 => Ok(Applied::LaneClosed(lane)),
+                    Some(lane) if lane > 0 => {
+                        self.forget_lanes(lane + 1);
+                        Ok(Applied::LaneClosed(lane))
+                    }
                     _ => Err("invalid LANE".into()),
                 }
             }
@@ -574,12 +582,20 @@ impl Model {
         }
         *last = packet.seq;
         self.media_frames += 1;
+        self.forget_lanes(lane);
         self.lane_frame(Waiting {
             lane,
             sequence: packet.seq,
             kind: packet.kind,
             data: packet.payload,
         })
+    }
+
+    /// The host has dropped the screen lanes before this one. What still
+    /// waits of them comes again, and must not undo what follows.
+    fn forget_lanes(&mut self, before: u32) {
+        self.waiting.retain(|frame| frame.lane >= before);
+        self.waiting_bytes = self.waiting.iter().map(|frame| frame.data.len()).sum();
     }
 
     /// A screen frame applies now, waits for its SCENE, or is dropped
@@ -675,7 +691,7 @@ impl Model {
             let shape = cells::Shape { width: window.width, height: window.height, format: window.format, alpha: window.alpha };
             let rows = y / 32..(y + h).div_ceil(32);
             let cells = if data[16] == cells::TAG {
-                cells::decode(&data[17..], shape, rows, |cell| window.cell(cell))?
+                cells::decode(&data[17..], shape, rows, &mut self.taught, |cell| window.view(cell))?
             } else {
                 let pairs = history::decode(&data[17..], rows.start * cols..rows.end * cols)?;
                 if data[16] == history::KEEP {

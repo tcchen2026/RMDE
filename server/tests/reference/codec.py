@@ -14,10 +14,17 @@ class Codec:
         self.lz.LZ4_decompress_safe.restype=C.c_int
         self.p.rd_window_expand.argtypes=[C.c_void_p]+[C.c_int]*4+[C.c_void_p]+[C.c_int]*4
         self.p.rd_window_expand.restype=C.c_int
-        self.p.rd_cells.argtypes=[C.c_void_p,C.c_size_t]+[C.c_int]*6+[C.c_void_p]*3
+        self.p.rd_viewer.restype=C.c_void_p
+        self.p.rd_viewer_free.argtypes=[C.c_void_p]
+        # What joint cells have taught, by slot.
+        self.viewer=self.p.rd_viewer()
+        if not self.viewer:raise MemoryError()
+        self.p.rd_cells.argtypes=[C.c_void_p,C.c_void_p,C.c_size_t]+[C.c_int]*6+[C.c_void_p]*3
         self.p.rd_cells.restype=C.c_int
         self.p.rd_slots.argtypes=[C.c_void_p,C.c_size_t,C.c_int,C.c_int,C.c_void_p]
         self.p.rd_slots.restype=C.c_int
+    def __del__(self):
+        if getattr(self,'viewer',None):self.p.rd_viewer_free(self.viewer)
     def window_expand(self,data,w,h,alpha,dst,dw,dh,x,y,pixel_format='RGB332'):
         step=color_bytes(pixel_format)
         if len(data)!=w*h*(step+alpha) or len(dst)!=dw*dh*4:raise ValueError('window expand length')
@@ -30,7 +37,7 @@ class Codec:
         changed=(C.c_uint8*len(places))()
         raw=(C.c_uint8*len(window['raw'])).from_buffer(window['raw'])
         alpha=int(bool(window['alpha']))
-        if self.p.rd_cells(data,len(data),window['w'],window['h'],y,h,window['step']-alpha,alpha,raw,valid,changed)<0:
+        if self.p.rd_cells(self.viewer,data,len(data),window['w'],window['h'],y,h,window['step']-alpha,alpha,raw,valid,changed)<0:
             raise ValueError('invalid joint cells')
         return [place for place,new in zip(places,changed) if new]
     def slots(self,data,first,end):

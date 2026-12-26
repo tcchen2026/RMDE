@@ -288,15 +288,15 @@ off software OpenGL, which is very slow on ARMv6.
 
 **Codec.** [`windows-v1`](WINDOW_PROTOCOL.md) uses RGB332 on low and
 RGB565 on other profiles. Changed cells share packets that a small adaptive
-model codes closely. It starts afresh in each and frees its memory, at most a
-few MB, when the packet is done. A slow processor gets fewer cells to
-learn from. A host that is slow for its link measures that and sends
-single cells with a palette or an LZ4 block instead, which cost it far less.
-Scrolls copy pixels that the viewer has. It also keeps up to 8192 cells that
-stayed on the screen for a while, so another tab, a page or a menu can come back
-for a few bytes. The host has no copy of those, only hashes that take
-about 0.6 MB.
-An optional [VP8 stream](#software-vp8) handles sustained motion.
+model codes closely. What they teach stays for the next ones, in at most two
+states of 0.5 MB for all windows. Coding reads the viewer's and the window's
+pixels where they are. A slow processor gets fewer cells to learn from. A
+host that is slow for its link measures that and sends single cells with a
+palette or an LZ4 block instead, which cost it far less. Scrolls copy pixels
+that the viewer has. It also keeps up to 8192 cells that stayed on the screen
+for a while, so another tab, a page or a menu can come back for a few bytes.
+The host has no copy of those, only hashes that take about 0.6 MB. An optional
+[VP8 stream](#software-vp8) handles sustained motion.
 
 **Desktop size** defaults to 1280x720 on hosts with less than 1 GB of RAM,
 and a client's `resize-v1` request is capped at 1920x1080 there. When

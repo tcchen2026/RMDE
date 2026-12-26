@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 mod cells;
 mod history;
 mod scroll;
+mod taught;
 mod video;
 
 fn cpu_time() -> Duration {
@@ -336,9 +337,13 @@ impl Flow {
     }
     /// Whether `n` more media bytes may go on `lane` now.
     fn admits(&self, lane: usize, n: usize) -> bool {
-        let flight = self.flight() + n <= self.flight_limit()
-            || (lane == CONTROL && self.screen && self.lanes[CONTROL].flight + n <= CONTROL_FLIGHT);
-        n as f64 <= self.tokens && self.lanes[lane].queued + n <= self.burst_bytes() && flight
+        n as f64 <= self.tokens && self.lanes[lane].queued + n <= self.burst_bytes() && self.fits(lane, n, self.flight_limit())
+    }
+    /// Whether n more bytes keep those on the way within a limit. The screen
+    /// lane can't take control's own part.
+    fn fits(&self, lane: usize, n: usize, limit: usize) -> bool {
+        self.flight() + n <= limit
+            || (lane == CONTROL && self.screen && self.lanes[CONTROL].flight + n <= CONTROL_FLIGHT)
     }
     /// Queues a media frame on `lane`, or returns false when pacing doesn't
     /// admit it now.
@@ -361,8 +366,13 @@ impl Flow {
         cells: Vec<(u64, usize)>,
         now: Instant,
     ) -> Result<bool> {
+        Ok(self.admits(lane, 16 + payload.len()) && self.overdraw(lane, kind, payload, cells, now)?)
+    }
+    /// A frame that had room when it was begun and may have outgrown it a
+    /// bit. The next one waits longer for that.
+    fn overdraw(&mut self, lane: usize, kind: u8, payload: &[u8], cells: Vec<(u64, usize)>, now: Instant) -> Result<bool> {
         let n = 16 + payload.len();
-        if !self.admits(lane, n) {
+        if !self.fits(lane, n, self.credit) {
             return Ok(false);
         }
         let l = &mut self.lanes[lane];
@@ -1265,6 +1275,7 @@ pub struct WindowStream {
     pub(crate) cache_limit: usize,
     pub stats: Stats,
     pace: cells::Pace,
+    taught: taught::Taught,
     history: history::History,
     video: video::Video,
 }
@@ -1332,6 +1343,7 @@ impl WindowStream {
             cache_limit,
             stats: Stats::default(),
             pace: cells::Pace::default(),
+            taught: taught::Taught::default(),
             history: history::History::default(),
             video: video::Video::default(),
         }
@@ -1391,6 +1403,7 @@ impl WindowStream {
     pub fn screen_reset(&mut self, cells: &[(u64, usize)]) {
         self.video.reset_screen(&mut self.records);
         self.history.screen_reset();
+        self.taught.screen_reset();
         for r in self.records.values_mut() {
             r.last[SCREEN] = 0;
             r.scroll_until = None;
@@ -1452,6 +1465,7 @@ impl WindowStream {
     pub fn refresh(&mut self) {
         self.video.stop();
         self.history.clear();
+        self.taught.clear();
         for r in self.records.values_mut() {
             r.motion = video::Watch::default();
             r.dirty.extend(
@@ -1536,7 +1550,9 @@ impl WindowStream {
                     record.probe_until = Some(now + Duration::from_secs(3));
                 }
             }
-            self.history.scene(|window| self.records.values().any(|r| (r.id, r.epoch) == window));
+            let exists = |window| self.records.values().any(|r| (r.id, r.epoch) == window);
+            self.history.scene(exists);
+            self.taught.scene(exists);
             self.sent_scene = Some(entries);
             self.revision = revision;
             self.stats.scene_messages += 1;
@@ -1575,6 +1591,7 @@ impl WindowStream {
     ) -> Result<()> {
         flow.input_limited = false;
         self.history.settle(flow);
+        self.taught.settle(flow);
         if !self.sync_scene(windows, viewport, flow, now)? {
             return Ok(());
         }
@@ -1765,6 +1782,7 @@ impl WindowStream {
                 flow,
                 stats: &mut self.stats,
                 pace: &mut self.pace,
+                taught: &mut self.taught,
                 now,
                 deadline,
                 pointer,

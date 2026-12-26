@@ -41,6 +41,10 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
-# Coding pixels takes an optimized build even where nothing else does.
+# A pass has a few milliseconds, so tests need some speed, and coding pixels
+# needs all of it.
+[profile.dev]
+opt-level = 1
+
 [profile.dev.package.rdproto]
 opt-level = 3

@@ -179,30 +179,30 @@ fn joint(model: &mut Model, seq: u32, (x, y, w, h): (u16, u16, u16, u16), body: 
 
 #[test]
 fn joint_cells_change_all_they_name_or_nothing() {
-    use rdproto::{cells::{Encoder, Shape}, tile::PixelFormat};
+    use rdproto::{cells::{Encoder, Shape, State}, tile::PixelFormat};
     let mut model = apply_fresh(&welcome(Profile::Medium));
     feed(&mut model, &mut wire::Parser::default(), &data::scene(1, 1, &[(1, 1, 5, 6, 129, 40, 1)])).unwrap();
     let shape = Shape { width: 129, height: 40, format: PixelFormat::Rgb565, alpha: true };
     let whole = (0, 0, 129, 40);
     // The first and the last cell of the upper row.
-    let flat = |v: u32| move |_: i32, _: i32, out: &mut [u32]| out.fill(v);
-    let paint = flat(0x7B_7B7B);
-    let mut encoder = Encoder::new(shape, &[0, 2], &[], &paint);
-    encoder.add(0, &[0x7B; 6144]);
-    encoder.add(2, &[0x7B; 96]);
-    let (first, rows) = encoder.finish().unwrap();
-    assert_eq!(rows, 0..1);
+    let paint = |_: i32, _: i32, out: &mut [u8]| out.fill(0x7B);
+    let mut encoder = Encoder::new(shape, &[0, 2], &[], 1, State::new(shape.format, 16), true, &paint);
+    encoder.add(0, vec![0x7B; 6144]);
+    encoder.add(2, vec![0x7B; 96]);
+    let packet = encoder.finish();
+    assert_eq!(packet.rows, 0..1);
+    let (first, state) = (packet.body, packet.state);
     let before = model.clone();
     for bounds in [(0, 0, 128, 32), (64, 0, 65, 32), (0, 1, 129, 32), (0, 0, 129, 31), (0, 0, 129, 0), (0, 0, 129, 41), (0, 40, 129, 0), (0, 32, 129, 32)] {
         assert!(joint(&mut model, 2, bounds, &first).is_err(), "{bounds:?}");
         assert_eq!(model, before, "{bounds:?}");
     }
     // A row of cells that ends above the rectangle's end.
-    let mut encoder = Encoder::new(shape, &[3], &[], &paint);
-    encoder.add(3, &[0x7B; 64 * 8 * 3]);
-    let (below, rows) = encoder.finish().unwrap();
-    assert_eq!(rows, 1..2);
-    assert!(joint(&mut model, 2, (0, 32, 129, 32), &below).is_err());
+    let mut encoder = Encoder::new(shape, &[3], &[], 1, State::new(shape.format, 16), true, &paint);
+    encoder.add(3, vec![0x7B; 64 * 8 * 3]);
+    let below = encoder.finish();
+    assert_eq!(below.rows, 1..2);
+    assert!(joint(&mut model, 2, (0, 32, 129, 32), &below.body).is_err());
     assert_eq!(model, before);
     for body in [&first[..1], &[&first[..], &[1; 6]].concat()] {
         assert!(joint(&mut model, 2, whole, body).is_err());
@@ -221,21 +221,45 @@ fn joint_cells_change_all_they_name_or_nothing() {
     delta[8..12].copy_from_slice(&3u32.to_be_bytes());
     assert!(feed(&mut model, &mut wire::Parser::default(), &delta).is_err(), "the cell between them is still unseen");
     assert_eq!(model, before);
+
+    // The next packet in that slot goes on from what this one taught, even
+    // in another window. No other slot can.
+    let scene = data::scene(3, 2, &[(1, 1, 5, 6, 129, 40, 1), (2, 1, 5, 6, 129, 40, 1)]);
+    feed(&mut model, &mut wire::Parser::default(), &scene).unwrap();
+    let before = model.clone();
+    for slot in [2, 1] {
+        let mut encoder = Encoder::new(shape, &[0, 2], &[], slot, state.clone(), false, &paint);
+        encoder.add(0, vec![0x7B; 6144]);
+        encoder.add(2, vec![0x7B; 96]);
+        let next = encoder.finish().body;
+        assert!(next.len() < first.len());
+        let mut frame = data::tile(2, 1, 0, 0, 129, 40, rdproto::cells::TAG, &next);
+        frame[8..12].copy_from_slice(&4u32.to_be_bytes());
+        let result = feed(&mut model, &mut wire::Parser::default(), &frame);
+        if slot == 1 {
+            result.unwrap();
+            assert_eq!(model.windows[&2].raw, model.windows[&1].raw);
+        } else {
+            assert!(result.unwrap_err().contains("go on from nothing"));
+            assert_eq!(model, before);
+        }
+    }
 }
 
 #[test]
 fn joint_cells_learn_only_from_cells_with_valid_pixels() {
-    use rdproto::{cells::{Encoder, Shape}, tile::PixelFormat};
+    use rdproto::{cells::{Encoder, Shape, State, View}, tile::PixelFormat};
     let mut model = apply_fresh(&welcome(Profile::Medium));
     feed(&mut model, &mut wire::Parser::default(), &data::scene(1, 1, &[(1, 1, 0, 0, 129, 40, 0)])).unwrap();
     let shape = Shape { width: 129, height: 40, format: PixelFormat::Rgb565, alpha: false };
-    let paint = |x: i32, y: i32, out: &mut [u32]| for (x, v) in (x..).zip(out) { *v = ((x ^ y) & 7) as u32 };
+    let paint = |x: i32, y: i32, out: &mut [u8]| for (x, p) in (x..).zip(out.chunks_exact_mut(2)) { p.copy_from_slice(&[((x ^ y) & 7) as u8, 0]) };
     let cell: Vec<u8> = (0..32).flat_map(|y| (0..64).flat_map(move |x| [((x ^ y) & 7) as u8, 0])).collect();
     // What the viewer has of a cell decides what the packet means.
     let from = |old: usize, raw: &[u8]| {
-        let mut encoder = Encoder::new(shape, &[1], &[(old, raw)], &paint);
-        encoder.add(1, &cell);
-        encoder.finish().unwrap().0
+        let view = View { bytes: raw, stride: 128 };
+        let mut encoder = Encoder::new(shape, &[1], &[(old, view)], 0, State::new(shape.format, 16), true, &paint);
+        encoder.add(1, cell.clone());
+        encoder.finish().body
     };
     let white = [0xFF; 4096];
     let before = model.clone();

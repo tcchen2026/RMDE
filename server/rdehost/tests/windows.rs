@@ -25,6 +25,8 @@ mod model;
 mod cursor;
 #[path = "windows/history.rs"]
 mod history;
+#[path = "windows/taught.rs"]
+mod taught;
 #[path = "windows/video.rs"]
 mod video;
 mod tests {
@@ -53,8 +55,12 @@ fn joint(p: &protocol::Packet) -> bool {
     p.kind == protocol::WINDOW_TILE && p.payload[16] == cells::TAG
 }
 
-/// The cells a packet writes, given those the viewer has.
-fn cells_of(p: &protocol::Packet, w: &Window, format: PixelFormat, base: &std::collections::BTreeMap<usize, Vec<u8>>) -> Vec<usize> {
+/// The states that a viewer holds.
+type Slots = [Option<cells::State>; cells::SLOTS];
+
+/// The cells a packet writes, given those the viewer has and what packets
+/// have taught it.
+fn cells_of(p: &protocol::Packet, w: &Window, format: PixelFormat, base: &std::collections::BTreeMap<usize, Vec<u8>>, slots: &mut Slots) -> Vec<usize> {
     assert_eq!(p.kind, protocol::WINDOW_TILE);
     let field = |i| usize::from(protocol::u16_at(&p.payload, i));
     let (x, y, height) = (field(8), field(10), field(14));
@@ -63,7 +69,9 @@ fn cells_of(p: &protocol::Packet, w: &Window, format: PixelFormat, base: &std::c
     }
     assert_eq!((x, field(12)), (0, w.signature.width.into()));
     let shape = cells::Shape { width: w.signature.width.into(), height: w.signature.height.into(), format, alpha: w.signature.alpha };
-    let cells = cells::decode(&p.payload[17..], shape, y / 32..(y + height).div_ceil(32), |t| base.get(&t).cloned()).unwrap();
+    let step = format.bytes_per_pixel(shape.alpha);
+    let view = |t: usize| base.get(&t).map(|bytes| cells::View { bytes, stride: shape.kind(t).0 * step });
+    let cells = cells::decode(&p.payload[17..], shape, y / 32..(y + height).div_ceil(32), slots, view).unwrap();
     cells.into_iter().map(|(t, _)| t).collect()
 }
 
@@ -246,7 +254,7 @@ fn the_first_packet_begins_at_the_pointer() {
     assert_eq!(parser.feed(&mut input).unwrap().unwrap().kind, protocol::SCENE);
     let first = parser.feed(&mut input).unwrap().unwrap();
     assert!(joint(&first));
-    let sent = cells_of(&first, &h.windows[0], PixelFormat::Rgb332, &Default::default());
+    let sent = cells_of(&first, &h.windows[0], PixelFormat::Rgb332, &Default::default(), &mut Slots::default());
     assert!(sent.len() > 16);
     let rect = h.windows[0].tile_rect(sent[0]).offset(-32, 25);
     assert!(rect.contains(Rect::new(1280, 660, 1, 1)), "{rect:?}");
@@ -272,7 +280,7 @@ fn a_photo_under_the_pointer_goes_before_the_rest() {
     let mut parser = protocol::Parser::default();
     let scene = parser.feed(&mut input).unwrap().unwrap();
     let first = parser.feed(&mut input).unwrap().unwrap();
-    let sent = cells_of(&first, &h.windows[0], PixelFormat::Rgb565, &Default::default());
+    let sent = cells_of(&first, &h.windows[0], PixelFormat::Rgb565, &Default::default(), &mut Slots::default());
     assert_eq!(h.windows[0].tile_rect(sent[0]), Rect::new(1216, 736, 64, 32));
     assert_eq!(h.stream.stats.window_tile_bytes as usize, bytes.len() - 16 - scene.payload.len());
 }
@@ -284,7 +292,7 @@ fn repeated_damage_under_the_pointer_does_not_starve_other_cells() {
     h.stream.pixel_format = PixelFormat::Rgb565;
     h.windows[0].focused = true;
     h.viewport = h.windows[0].bounds();
-    let mut seen = BTreeSet::new();
+    let (mut seen, mut slots) = (BTreeSet::new(), Slots::default());
     let mut seed = 5u32;
     for pass in 0..24 {
         // Noise, of which one pass sends a cell or two.
@@ -303,7 +311,7 @@ fn repeated_damage_under_the_pointer_does_not_starve_other_cells() {
         let mut parser = protocol::Parser::default();
         while let Some(p) = parser.feed(&mut input).unwrap() {
             if p.kind == protocol::WINDOW_TILE {
-                seen.extend(cells_of(&p, &h.windows[0], PixelFormat::Rgb565, &base));
+                seen.extend(cells_of(&p, &h.windows[0], PixelFormat::Rgb565, &base, &mut slots));
             }
         }
         h.flow.applied(CONTROL, h.flow.lanes[CONTROL].sequence, Instant::now()).unwrap();
@@ -972,9 +980,10 @@ fn lanes_send_a_focused_echo_on_control_bulk_on_screen_and_resend_after_a_reset(
     assert_eq!(flow.lanes[SCREEN].sequence, 1);
     let mut parser = protocol::Parser::default();
     let mut input = again[SCREEN].as_slice();
+    let mut slots = Slots::default();
     // Nothing of it leans on what the viewer may lack.
     let sent: Vec<_> = std::iter::from_fn(|| parser.feed(&mut input).unwrap())
-        .flat_map(|p| cells_of(&p, &windows[0], PixelFormat::Rgb332, &Default::default())).collect();
+        .flat_map(|p| cells_of(&p, &windows[0], PixelFormat::Rgb332, &Default::default(), &mut slots)).collect();
     assert_eq!(sent.len(), 32);
 }
 
@@ -1311,10 +1320,10 @@ fn lanes_reset_sends_lane_closed_before_any_replacement() {
         protocol::object(&third[CONTROL][0].payload).unwrap()["closed"],
         1
     );
-    // It leans only on the cells that arrived.
+    // It leans only on the cells that arrived, and on nothing learned.
     let kept = &stream.records[&1].base;
     let known = kept.iter().filter(|(t, _)| **t < 4).map(|(&t, raw)| (t, raw.clone())).collect();
-    let again: Vec<_> = third[CONTROL][1..].iter().flat_map(|p| cells_of(p, &windows[0], PixelFormat::Rgb332, &known)).collect();
+    let again: Vec<_> = third[CONTROL][1..].iter().flat_map(|p| cells_of(p, &windows[0], PixelFormat::Rgb332, &known, &mut Slots::default())).collect();
     assert_eq!(again, [4, 5]);
     // The lane's leftovers arrive before LANE, or after it and are ignored.
     feed(&mut early, SCREEN, stuck, &mut early_closed);

@@ -146,20 +146,29 @@ class Protocol(unittest.TestCase):
         packets = [bytes.fromhex(line) for line in CELLS.read_text().split()]
         width, height = 131, 45
         places = {(x, y) for x in (0, 64, 128) for y in (0, 32)}
+        head = S.TILE_HEAD.pack(1, 1, 0, 0, width, height, 8)
         for pixel_format, alpha in [('RGB565', 0), ('RGB332', 1)]:
-            canvas = WindowCanvas(320, 200, Codec(), pixel_format=pixel_format)
-            canvas.apply_scene(S.encode_scene(1, [(1, 1, 0, 0, width, height, alpha)]))
-            v = canvas.windows[1]
-            head = S.TILE_HEAD.pack(1, 1, 0, 0, width, height, 8)
+            def viewer(packets):
+                canvas = WindowCanvas(320, 200, Codec(), pixel_format=pixel_format)
+                canvas.apply_scene(S.encode_scene(1, [(1, 1, 0, 0, width, height, alpha)]))
+                for packet in packets:
+                    canvas.apply_tile(head + packet)
+                return canvas, canvas.windows[1]
+            canvas, v = viewer([])
+            applied = []
             for number in range(2):
                 expected = bytes(b for y in range(height) for x in range(width) for b in pixel(number, x, y, alpha))
                 while v['raw'] != expected:
-                    packet, before, seen = packets.pop(0), bytes(v['raw']), set(v['seen'])
-                    for bad in [packet[:1], bytes([packet[0] | 0x20]) + packet[1:], packet + bytes([1]*6)]:
+                    packet = packets.pop(0)
+                    # A packet can't go on from a slot with nothing in it.
+                    empty = bytes([packet[0] ^ (0x20 if packet[0] & 8 else 8)]) + packet[1:]
+                    for bad in [packet[:1], empty, packet + bytes([1]*6)]:
+                        other, w = viewer(applied)
                         with self.assertRaisesRegex(ValueError, 'invalid joint cells'):
-                            canvas.apply_tile(head + bad)
-                        self.assertEqual((v['raw'], v['seen']), (before, seen))
+                            other.apply_tile(head + bad)
+                        self.assertEqual((w['raw'], w['seen']), (v['raw'], v['seen']))
                     canvas.apply_tile(head + packet)
+                    applied.append(packet)
                 self.assertEqual(v['seen'], places)
         self.assertEqual(packets, [])
 

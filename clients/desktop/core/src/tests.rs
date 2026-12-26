@@ -97,7 +97,7 @@ fn lanes_wait_for_scene_and_decode_every_delta_in_order() {
     // Frames waiting for their SCENE aren't acknowledged until applied.
     assert_eq!(lane_tile(&mut model, 1, 1, 1, 1, 0, 1).unwrap(), []);
     assert_eq!(lane_tile(&mut model, 1, 2, 1, 1, 2, 3).unwrap(), []);
-    assert_eq!(lane_tile(&mut model, 2, 1, 2, 1, 0, 9).unwrap(), []);
+    assert_eq!(lane_tile(&mut model, 1, 3, 2, 1, 0, 9).unwrap(), []);
     assert!(model.windows.is_empty());
     feed(
         &mut model,
@@ -105,7 +105,7 @@ fn lanes_wait_for_scene_and_decode_every_delta_in_order() {
         &data::scene(1, 1, &[(1, 1, 0, 0, 64, 32, 0), (2, 1, 64, 0, 64, 32, 0)]),
     )
     .unwrap();
-    assert_eq!(model.lane_acks(), [(1, 2), (2, 1)]);
+    assert_eq!(model.lane_acks(), [(1, 3)]);
     assert_eq!(model.lane_acks(), []);
     assert_eq!(model.windows[&1].raw, vec![2; 2048]);
     assert_eq!(model.windows[&2].raw, vec![9; 2048]);
@@ -114,7 +114,7 @@ fn lanes_wait_for_scene_and_decode_every_delta_in_order() {
         .snapshot(|frame| {
             assert_eq!(
                 *frame.media_sequences,
-                [(0, 1), (1, 2), (2, 1)].into_iter().collect()
+                [(0, 1), (1, 3)].into_iter().collect()
             );
             assert_eq!(
                 frame
@@ -126,9 +126,30 @@ fn lanes_wait_for_scene_and_decode_every_delta_in_order() {
             );
         })
         .unwrap();
-    assert!(lane_tile(&mut model, 1, 4, 1, 1, 0, 8)
+    assert!(lane_tile(&mut model, 1, 5, 1, 1, 0, 8)
         .unwrap_err()
         .contains("sequence"));
+}
+
+#[test]
+fn nothing_of_a_dropped_lane_applies_after_a_newer_frame() {
+    let scene = data::scene(1, 1, &[(1, 1, 0, 0, 64, 32, 0), (2, 1, 64, 0, 64, 32, 0)]);
+    let show = |model: &mut Model| feed(model, &mut wire::Parser::default(), &scene).unwrap();
+    // The spare's first frame ends the lane before it.
+    let mut model = lane_model();
+    lane_tile(&mut model, 1, 1, 1, 1, 0, 1).unwrap();
+    lane_tile(&mut model, 2, 1, 2, 1, 0, 9).unwrap();
+    show(&mut model);
+    assert_eq!((model.windows[&1].raw[0], model.windows[&2].raw[0]), (0, 9));
+    // So does the host's word, though not that of a lane before.
+    let mut model = lane_model();
+    lane_tile(&mut model, 2, 1, 1, 1, 0, 1).unwrap();
+    for (closed, shown) in [(1, 1), (2, 0)] {
+        let mut model = model.clone();
+        feed(&mut model, &mut wire::Parser::default(), &data::frame(wire::LANE, 0, json!({ "closed": closed }).to_string().as_bytes())).unwrap();
+        show(&mut model);
+        assert_eq!(model.windows[&1].raw[0], shown);
+    }
 }
 
 #[test]

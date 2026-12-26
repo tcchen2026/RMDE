@@ -203,76 +203,47 @@ impl Window {
             clear(x, 0) || clear(x, bottom) || clear(0, y) || clear(right, y)
         })
     }
-    /// Fills in the pixels from (x, y) on to the right as numbers, and 0
-    /// outside the window.
-    pub(crate) fn row(&self, x: i32, y: i32, format: PixelFormat, out: &mut [u32]) {
-        out.fill(0);
-        let row = Rect::new(x, y, out.len() as i32, 1);
-        let Some(r) = row.intersection(Rect::new(0, 0, self.signature.width.into(), self.signature.height.into())) else { return };
-        let step = 2 + usize::from(self.pixel_alpha);
-        let start = self.offset + r.y as usize * self.stride + r.x as usize * step;
-        let Some(pixels) = self.pixels.get(start..start + r.w as usize * step) else { return };
-        for (v, p) in out[(r.x - x) as usize..].iter_mut().zip(pixels.chunks_exact(step)) {
-            let color = u16::from_le_bytes([p[0], p[1]]);
-            *v = match format {
-                PixelFormat::Rgb332 => color::rgb332(color).into(),
-                PixelFormat::Rgb565 => color.into(),
-            };
-            if self.signature.alpha {
-                *v |= u32::from(if self.pixel_alpha { p[2] } else { 255 }) << 16;
+    /// Reads the canonical bytes of some pixels of a row from (x, y) on. None
+    /// if the window has no such pixels.
+    fn read(&self, x: i32, y: i32, format: PixelFormat, out: &mut [u8]) -> Option<()> {
+        let (alpha, opaque) = (self.signature.alpha, &self.signature.opaque);
+        let (from, to) = (2 + usize::from(self.pixel_alpha), format.bytes_per_pixel(alpha));
+        let start = (y as usize).checked_mul(self.stride)?.checked_add(self.offset)?.checked_add(x as usize * from)?;
+        let pixels = self.pixels.get(start..start.checked_add(out.len() / to * from)?)?;
+        if format == PixelFormat::Rgb565 && self.pixel_alpha == alpha && (!alpha || opaque.is_empty()) {
+            out.copy_from_slice(pixels);
+            return Some(());
+        }
+        for ((x, p), out) in (x..).zip(pixels.chunks_exact(from)).zip(out.chunks_exact_mut(to)) {
+            match format {
+                PixelFormat::Rgb332 => out[0] = color::rgb332(u16::from_le_bytes([p[0], p[1]])),
+                PixelFormat::Rgb565 => out[..2].copy_from_slice(&p[..2]),
+            }
+            if alpha {
+                let solid = !self.pixel_alpha || opaque.iter().any(|o| o.contains(Rect::new(x, y, 1, 1)));
+                out[to - 1] = if solid { 255 } else { p[2] };
             }
         }
+        Some(())
+    }
+    /// Fills in the canonical bytes of the pixels from (x, y) on to the right,
+    /// and zeros outside the window.
+    pub(crate) fn row(&self, x: i32, y: i32, format: PixelFormat, out: &mut [u8]) {
+        out.fill(0);
+        let size = format.bytes_per_pixel(self.signature.alpha);
+        let row = Rect::new(x, y, (out.len() / size) as i32, 1);
+        let Some(r) = row.intersection(Rect::new(0, 0, self.signature.width.into(), self.signature.height.into())) else { return };
+        self.read(r.x, r.y, format, &mut out[(r.x - x) as usize * size..][..r.w as usize * size]);
     }
     pub fn cell(&self, r: Rect, format: PixelFormat) -> Result<Vec<u8>> {
-        let step = 2 + usize::from(self.pixel_alpha);
-        let full = Rect::new(
-            0,
-            0,
-            self.signature.width.into(),
-            self.signature.height.into(),
-        );
+        let full = Rect::new(0, 0, self.signature.width.into(), self.signature.height.into());
         if r.w <= 0 || r.h <= 0 || r.w > 64 || r.h > 32 || !full.contains(r) {
             return Err("window cell bounds".into());
         }
-        let mut out = Vec::with_capacity(
-            r.w as usize * r.h as usize * format.bytes_per_pixel(self.signature.alpha),
-        );
-        for y in r.y..r.y + r.h {
-            let start = (y as usize)
-                .checked_mul(self.stride)
-                .and_then(|n| n.checked_add(self.offset))
-                .and_then(|n| n.checked_add(r.x as usize * step));
-            let row = start
-                .and_then(|start| {
-                    start
-                        .checked_add(r.w as usize * step)
-                        .and_then(|end| self.pixels.get(start..end))
-                })
-                .ok_or("window cell storage bounds")?;
-            if format == PixelFormat::Rgb565 && self.pixel_alpha == self.signature.alpha
-                && (!self.signature.alpha || self.signature.opaque.is_empty())
-            {
-                out.extend_from_slice(row);
-                continue;
-            }
-            for (x, p) in row.chunks_exact(step).enumerate() {
-                match format {
-                    PixelFormat::Rgb332 => out.push(color::rgb332(u16::from_le_bytes([p[0], p[1]]))),
-                    PixelFormat::Rgb565 => out.extend_from_slice(&p[..2]),
-                }
-                if self.signature.alpha {
-                    let opaque = self
-                        .signature
-                        .opaque
-                        .iter()
-                        .any(|o| o.contains(Rect::new(r.x + x as i32, y, 1, 1)));
-                    out.push(if self.pixel_alpha && !opaque {
-                        p[2]
-                    } else {
-                        255
-                    });
-                }
-            }
+        let line = r.w as usize * format.bytes_per_pixel(self.signature.alpha);
+        let mut out = vec![0; line * r.h as usize];
+        for (y, row) in (r.y..).zip(out.chunks_exact_mut(line)) {
+            self.read(r.x, y, format, row).ok_or("window cell storage bounds")?;
         }
         Ok(out)
     }

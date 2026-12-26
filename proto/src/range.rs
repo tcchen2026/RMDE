@@ -45,6 +45,35 @@ const WEIGHTS: [u32; STEPS] = {
     weights
 };
 
+/// The odds in 65536 that a sum of evidence stands for, for each half from 0
+/// to 8. Below 0 they mirror these.
+const LIKELY: [i32; 17] = [
+    32768, 40793, 47911, 53581, 57724, 60565, 62428, 63615, 64357, 64816, 65097, 65269, 65374, 65438, 65476, 65500, 65514,
+];
+
+/// The odds for evidence in 256ths, from -2047 to 2047.
+const fn squash(x: i32) -> i32 {
+    let size = if x < 0 { -x } else { x };
+    let (at, rest) = ((size >> 7) as usize, size & 127);
+    let odds = LIKELY[at] + ((LIKELY[at + 1] - LIKELY[at]) * rest >> 7);
+    if x < 0 { 65536 - odds } else { odds }
+}
+
+/// The evidence that odds stand for, by their upper 12 bits: the least that
+/// gives as much.
+static EVIDENCE: [i16; 4096] = {
+    let mut evidence = [2047; 4096];
+    let (mut x, mut at) = (-2047, 0);
+    while x <= 2047 {
+        while at <= squash(x) >> 4 {
+            evidence[at as usize] = x as i16;
+            at += 1;
+        }
+        x += 1;
+    }
+    evidence
+};
+
 pub(crate) trait Coder {
     const WRITES: bool;
     fn code(&mut self, odds: u32, bit: bool) -> bool;
@@ -66,6 +95,24 @@ pub(crate) trait Coder {
         bit
     }
 
+    /// Codes with the evidence of several contexts, weighed in 65536ths by
+    /// how well each has done. `slow` says how slowly the weights change.
+    #[inline]
+    fn blend<const N: usize>(&mut self, bits: &mut [Bit], at: [usize; N], weights: &mut [i32; N], slow: u32, bit: bool) -> bool {
+        let evidence = at.map(|i| i32::from(EVIDENCE[(i32::from(bits[i][0]) + 0x8000) as usize >> 4]));
+        let sum: i64 = evidence.iter().zip(weights.iter()).map(|(&e, &w)| i64::from(e) * i64::from(w)).sum();
+        let odds = squash((sum >> 16).clamp(-2047, 2047) as i32);
+        let bit = self.code(odds.clamp(32, 0xFFFF - 32) as u32, bit);
+        let error = (i32::from(bit) << 16) - odds;
+        for (weight, e) in weights.iter_mut().zip(evidence) {
+            *weight += e * error + (1 << (slow - 1)) >> slow;
+        }
+        for i in at {
+            learn(&mut bits[i], bit);
+        }
+        bit
+    }
+
     /// `bits` bits, the odds of each following from those before it.
     #[inline]
     fn tree(&mut self, odds: &mut [Bit], bits: u32, v: u32) -> u32 {
@@ -79,6 +126,7 @@ pub(crate) trait Coder {
 
 /// Numbers that each follow as a step from the one before, from -1 on. No
 /// step can be 0.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Steps {
     back: Bit,
     length: [Bit; 16],
@@ -123,12 +171,6 @@ const TOP: u32 = 1 << 24;
 /// leaves that out, and zeros at the end too.
 pub(crate) struct Writer {
     out: Vec<u8>,
-    at: Mark,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Mark {
-    len: usize,
     low: u64,
     range: u32,
     /// The last byte, which a carry can still change, and how many 0xFF
@@ -139,42 +181,31 @@ pub(crate) struct Mark {
 
 impl Writer {
     pub fn new() -> Self {
-        Self { out: Vec::new(), at: Mark { len: 0, low: 0, range: u32::MAX, held: None, full: 0 } }
-    }
-
-    pub fn mark(&self) -> Mark {
-        Mark { len: self.out.len(), ..self.at }
-    }
-
-    pub fn back(&mut self, to: Mark) {
-        self.out.truncate(to.len);
-        self.at = to;
+        Self { out: Vec::new(), low: 0, range: u32::MAX, held: None, full: 0 }
     }
 
     #[cold]
     fn shift(&mut self) {
-        let m = &mut self.at;
-        if m.low < 0xFF00_0000 || m.low > u64::from(u32::MAX) {
-            let carry = (m.low >> 32) as u8;
-            self.out.extend(m.held.map(|held| held.wrapping_add(carry)));
-            self.out.extend(std::iter::repeat_n(0xFFu8.wrapping_add(carry), std::mem::take(&mut m.full)));
-            m.held = Some((m.low >> 24) as u8);
+        if self.low < 0xFF00_0000 || self.low > u64::from(u32::MAX) {
+            let carry = (self.low >> 32) as u8;
+            self.out.extend(self.held.map(|held| held.wrapping_add(carry)));
+            self.out.extend(std::iter::repeat_n(0xFFu8.wrapping_add(carry), std::mem::take(&mut self.full)));
+            self.held = Some((self.low >> 24) as u8);
         } else {
-            m.full += 1;
+            self.full += 1;
         }
-        m.low = (m.low & 0x00FF_FFFF) << 8;
+        self.low = (self.low & 0x00FF_FFFF) << 8;
     }
 
     /// The bytes so far, with the most that `finish` adds.
     pub fn size(&self) -> usize {
-        self.out.len() + self.at.full + 5
+        self.out.len() + self.full + 5
     }
 
     pub fn finish(mut self) -> Vec<u8> {
         // The roundest number that is left in the range.
-        let m = &mut self.at;
-        let end = |bits: u32| (m.low + (1 << bits) - 1) >> bits << bits;
-        m.low = [24, 16, 8, 0].map(end).into_iter().find(|end| end - m.low < u64::from(m.range)).unwrap();
+        let end = |bits: u32| (self.low + (1 << bits) - 1) >> bits << bits;
+        self.low = [24, 16, 8, 0].map(end).into_iter().find(|end| end - self.low < u64::from(self.range)).unwrap();
         for _ in 0..5 {
             self.shift();
         }
@@ -188,15 +219,15 @@ impl Coder for Writer {
     const WRITES: bool = true;
     #[inline]
     fn code(&mut self, odds: u32, bit: bool) -> bool {
-        let bound = (self.at.range >> 16) * odds;
+        let bound = (self.range >> 16) * odds;
         if bit {
-            self.at.range = bound;
+            self.range = bound;
         } else {
-            self.at.low += u64::from(bound);
-            self.at.range -= bound;
+            self.low += u64::from(bound);
+            self.range -= bound;
         }
-        while self.at.range < TOP {
-            self.at.range <<= 8;
+        while self.range < TOP {
+            self.range <<= 8;
             self.shift();
         }
         bit
@@ -268,6 +299,33 @@ mod tests {
             assert_eq!(reader.bit(&mut odds[i % 3], false), bit, "{i}");
         }
         assert!(reader.done() && reader.at <= out.len() + 5);
+    }
+
+    #[test]
+    fn evidence_and_odds_turn_into_each_other() {
+        for x in -2047..2047 {
+            assert!(squash(x) <= squash(x + 1), "{x}");
+            assert_eq!(squash(-x), 65536 - squash(x));
+        }
+        assert_eq!((EVIDENCE[0], EVIDENCE[2048], EVIDENCE[4095]), (-2047, 0, 2047));
+        for (p, &x) in EVIDENCE.iter().enumerate().skip(2).take(4090) {
+            assert!((0..64).contains(&(squash(x.into()) - p as i32 * 16)), "{p} {x}");
+        }
+    }
+
+    #[test]
+    fn a_blend_comes_to_trust_the_context_that_knows() {
+        // One context foretells every bit, one is noise and one says nothing.
+        let seen: Vec<_> = (0..20_000u32).map(|i| (i.wrapping_mul(0x9E37_79B1) >> 13 & 1 == 1, (i.wrapping_mul(0x85EB_CA77) >> 9 & 1) as usize)).collect();
+        let at = |bit: bool, noise: usize| [usize::from(bit), 2 + noise, 4];
+        let (mut out, mut bits, mut weights) = (Writer::new(), [Bit::default(); 5], [1 << 14; 3]);
+        for &(bit, noise) in &seen {
+            out.blend(&mut bits, at(bit, noise), &mut weights, 16, bit);
+        }
+        let out = out.finish();
+        assert!(out.len() < 60 && weights[0] > 2 * weights[1].abs().max(weights[2].abs()), "{} bytes, {weights:?}", out.len());
+        let (mut reader, mut bits, mut weights) = (Reader::new(&out), [Bit::default(); 5], [1 << 14; 3]);
+        assert!(seen.iter().all(|&(bit, noise)| reader.blend(&mut bits, at(bit, noise), &mut weights, 16, false) == bit));
     }
 
     #[test]

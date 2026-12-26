@@ -1,25 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Raster damage. Many cells share a packet that codes them closely. Where
-//! the link outruns the processor, each goes by itself and cheaply.
-use super::{cpu_time, Flow, Record, Stats, Window, CONTROL, SCREEN};
+//! Raster damage. Many cells share a packet that codes them closely and goes
+//! on from what an earlier one taught. Where the link outruns the processor,
+//! each goes by itself and cheaply.
+use super::{cpu_time, taught::Taught, Flow, Record, Stats, Window, CONTROL, SCREEN};
 use crate::window::Rect;
 use rdproto::{
-    cells::{Encoder, Shape, TAG},
+    cells::{Encoder, Shape, View, MAX_CELLS, MAX_LEARNED, TAG},
     tile::{self, PixelFormat},
     wire::{self, Result},
 };
 use std::time::{Duration, Instant};
 
-/// The most bytes and cells of one packet: more would only appear later.
+/// The most bytes of one packet: more would only appear later.
 const PACKET: usize = 24 * 1024;
-const CELLS: usize = 256;
 /// With more than this to send, a packet waits until it can be this long.
 const FEW: usize = 8;
 const WORTH: usize = 4096;
 /// What a frame's headers take.
 const HEADERS: usize = 16 + 17;
-/// The most to learn from: this many cells, for this long.
-const LEARN: usize = 512;
+/// The longest that a packet may take to learn from cells.
 const LEARN_TIME: f64 = 0.002;
 /// How many cells show what coding is worth, and how long that holds.
 const SOME: usize = 16;
@@ -46,13 +45,14 @@ impl Mean {
     }
 }
 
-/// What learning from a cell costs this processor, in seconds. It counts as
-/// a slow one until that is known, which it never is in tests.
-pub(super) struct Pace(Mean);
+/// What learning from a cell costs this processor, in seconds: just what
+/// begins where, or its patterns too. It counts as a slow one until that is
+/// known, which it never is in tests.
+pub(super) struct Pace([Mean; 2]);
 
 impl Default for Pace {
     fn default() -> Self {
-        Self(Mean::new(if cfg!(debug_assertions) { 1e-5 } else { 1e-3 }))
+        Self([1e-4, 1e-3].map(|cost| Mean::new(if cfg!(debug_assertions) { 1e-5 } else { cost })))
     }
 }
 
@@ -75,6 +75,11 @@ impl Worth {
     fn hurried(&self, rate: f64, now: Instant) -> bool {
         self.seconds.each() * rate > self.bytes.each() && self.looked.is_some_and(|at| now.saturating_duration_since(at) < HOLDS)
     }
+
+    /// Whether it saved anything lately.
+    pub fn some(&self) -> bool {
+        self.bytes.each() > 0.0
+    }
 }
 
 pub(super) struct Pass<'a> {
@@ -83,6 +88,7 @@ pub(super) struct Pass<'a> {
     pub flow: &'a mut Flow,
     pub stats: &'a mut Stats,
     pub pace: &'a mut Pace,
+    pub taught: &'a mut Taught,
     pub now: Instant,
     pub deadline: Duration,
     pub pointer: Option<usize>,
@@ -121,7 +127,7 @@ impl Pass<'_> {
             if room < HEADERS || cells.len() > FEW && room < WORTH.min(self.flow.burst_bytes() / 2) && !background {
                 return Ok(false);
             }
-            match self.packet(rec, &cells[..cells.len().min(CELLS)], room - HEADERS, background)? {
+            match self.packet(rec, &cells[..cells.len().min(MAX_CELLS)], room - HEADERS, background)? {
                 0 => return Ok(background),
                 n => cells = &cells[n..],
             }
@@ -129,7 +135,8 @@ impl Pass<'_> {
         Ok(true)
     }
 
-    /// Codes as many of the cells as fit and returns how many are done.
+    /// Codes cells until there is no room and returns how many are done. The
+    /// last one can take a bit more than that.
     fn packet(&mut self, rec: &mut Record, cells: &[usize], room: usize, background: bool) -> Result<usize> {
         let (w, format) = (self.window, self.format);
         let shape = Shape {
@@ -138,48 +145,51 @@ impl Pass<'_> {
             format,
             alpha: w.signature.alpha,
         };
-        let began = cpu_time();
-        let (mut fresh, mut same) = (Vec::new(), Vec::new());
+        let picture = |x: i32, y: i32, out: &mut [u8]| w.row(x, y, format, out);
+        let mut encoder = None;
+        let mut same = Vec::new();
+        let (mut raw, mut learned) = (0, Duration::ZERO);
         let mut done = 0;
-        let (mut size, mut coding) = (0, Duration::ZERO);
-        let coded = {
-            let old = self.known(rec, cells);
-            let picture = |x: i32, y: i32, out: &mut [u32]| w.row(x, y, format, out);
-            let mut encoder = Encoder::new(shape, cells, &old, &picture);
-            let learned = cpu_time();
-            measure(&mut self.pace.0, learned - began, old.len());
-            for &cell in cells {
-                if done > 0 && cpu_time() >= self.deadline {
-                    break;
-                }
-                let rect = w.tile_rect(cell);
-                let pixels = w.cell(rect, format)?;
-                self.stats.encoded_source_bytes += (rect.w * rect.h * 4) as u64;
-                self.stats.encode_attempts += 1;
-                if rec.base.get(&cell) == Some(&pixels) {
-                    same.push(cell);
-                } else {
-                    size = encoder.add(cell, &pixels);
-                    if size > room && !fresh.is_empty() {
-                        encoder.undo();
-                        break;
-                    }
-                    fresh.push((cell, pixels));
-                }
-                done += 1;
+        for &cell in cells {
+            if done > 0 && cpu_time() >= self.deadline {
+                break;
             }
-            coding = cpu_time() - learned;
-            encoder.finish()
-        };
+            let rect = w.tile_rect(cell);
+            let pixels = w.cell(rect, format)?;
+            self.stats.encoded_source_bytes += (rect.w * rect.h * 4) as u64;
+            self.stats.encode_attempts += 1;
+            done += 1;
+            if rec.base.get(&cell) == Some(&pixels) {
+                same.push(cell);
+                continue;
+            }
+            let (_, encoder) = encoder.get_or_insert_with(|| {
+                let began = cpu_time();
+                let (slot, state, study) = self.taught.take(rec, shape, self.flow);
+                let pace = &mut self.pace.0[usize::from(study)];
+                let old = known(rec, shape, cells, (LEARN_TIME / pace.each()) as usize);
+                let encoder = Encoder::new(shape, cells, &old, slot, state, study, &picture);
+                learned = cpu_time();
+                measure(pace, learned - began, old.len());
+                (slot, encoder)
+            });
+            raw += pixels.len();
+            let size = encoder.add(cell, pixels);
+            // The next one is likely to take what these did.
+            if size + size / encoder.count() > room {
+                break;
+            }
+        }
         self.stats.unchanged_tiles += same.len() as u64;
+        let packet = encoder.map(|(slot, encoder)| (slot, encoder.finish()));
         for cell in same {
             rec.dirty.remove(&cell);
             rec.revealed.remove(&cell);
         }
-        let Some((body, rows)) = coded else {
+        let Some((slot, packet)) = packet else {
             return Ok(done);
         };
-        debug_assert!(body.len() <= size);
+        let (body, fresh, coding) = (packet.body, packet.cells, cpu_time() - learned);
         // A key's echo says nothing about a page.
         if cells.len() > FEW {
             let mut alone = 0;
@@ -194,8 +204,13 @@ impl Pass<'_> {
             measure(&mut rec.worth.seconds, coding, fresh.len());
             rec.worth.looked = Some(self.now);
         }
-        // Noise gains nothing from company.
-        if body.len() >= fresh.iter().map(|f| f.1.len()).sum::<usize>() {
+        let top = packet.rows.start as i32 * 32;
+        let rect = Rect::new(0, top, shape.width as i32, (packet.rows.end as i32 * 32).min(shape.height as i32) - top);
+        let payload = rec.tile_payload(rect, TAG, &body);
+        let n = 16 + payload.len();
+        let marks = if rec.lane == CONTROL { Vec::new() } else { fresh.iter().map(|f| (w.key, f.0)).collect() };
+        // Noise gains nothing from company, and there must be credit for it all.
+        if body.len() >= raw || !self.flow.overdraw(rec.lane, wire::WINDOW_TILE, &payload, marks, self.now)? {
             for (cell, _) in fresh {
                 if !self.single(rec, cell, background)? {
                     return Ok(cells.iter().position(|c| *c == cell).unwrap_or(0));
@@ -203,17 +218,7 @@ impl Pass<'_> {
             }
             return Ok(done);
         }
-        let top = rows.start as i32 * 32;
-        let rect = Rect::new(0, top, shape.width as i32, (rows.end as i32 * 32).min(shape.height as i32) - top);
-        let payload = rec.tile_payload(rect, TAG, &body);
-        let n = 16 + payload.len();
-        if background && n as f64 > self.flow.background_tokens {
-            return Ok(0);
-        }
-        let marks = if rec.lane == CONTROL { Vec::new() } else { fresh.iter().map(|f| (w.key, f.0)).collect() };
-        if !self.flow.media_cells(rec.lane, wire::WINDOW_TILE, &payload, marks, self.now)? {
-            return Ok(0);
-        }
+        self.taught.give(slot, packet.state, rec, self.flow);
         if background {
             self.flow.background_tokens -= n as f64;
         }
@@ -230,26 +235,6 @@ impl Pass<'_> {
         }
         self.record(rec, n, priority);
         Ok(done)
-    }
-
-    /// The viewer's pixels to learn from: those that change, then those
-    /// nearest to the first of them.
-    fn known<'r>(&self, rec: &'r Record, cells: &[usize]) -> Vec<(usize, &'r [u8])> {
-        let most = ((LEARN_TIME / self.pace.0.each()) as usize).clamp(1, LEARN);
-        let base = |cell: usize| Some((cell, rec.base.get(&cell)?.as_slice()));
-        let mut old: Vec<_> = cells.iter().filter_map(|&cell| base(cell)).take(most).collect();
-        let changing: std::collections::BTreeSet<_> = cells.iter().copied().collect();
-        let first = cells[0];
-        let before = rec.base.range(..first).rev();
-        let after = rec.base.range(first..);
-        let more = most.min(32 + 2 * cells.len()).saturating_sub(old.len());
-        let mut near: Vec<_> = before.take(more).chain(after.take(more + cells.len())).map(|(&cell, _)| cell)
-            .filter(|cell| !changing.contains(cell)).collect();
-        near.sort_by_key(|cell| cell.abs_diff(first));
-        old.extend(near.into_iter().take(more).filter_map(base));
-        // Steps from one to the next cost nothing in this order.
-        old.sort_unstable_by_key(|old| old.0);
-        old
     }
 
     /// Admits one cell by itself. Only an admitted update moves its base.
@@ -294,6 +279,30 @@ impl Pass<'_> {
         self.stats.window_tile_bytes += n as u64;
         rec.motion.tile_bytes += n as u64;
     }
+}
+
+/// The viewer's pixels to learn from, for this many cells at most: those
+/// that change, then those nearest to the first of them.
+fn known<'r>(rec: &'r Record, shape: Shape, cells: &[usize], most: usize) -> Vec<(usize, View<'r>)> {
+    let most = most.clamp(1, MAX_LEARNED);
+    let step = shape.format.bytes_per_pixel(shape.alpha);
+    let base = |cell: usize| {
+        let bytes = rec.base.get(&cell)?.as_slice();
+        Some((cell, View { bytes, stride: shape.kind(cell).0 * step }))
+    };
+    let mut old: Vec<_> = cells.iter().filter_map(|&cell| base(cell)).take(most).collect();
+    let changing: std::collections::BTreeSet<_> = cells.iter().copied().collect();
+    let first = cells[0];
+    let before = rec.base.range(..first).rev();
+    let after = rec.base.range(first..);
+    let more = most.min(32 + 4 * cells.len()).saturating_sub(old.len());
+    let mut near: Vec<_> = before.take(more).chain(after.take(more + cells.len())).map(|(&cell, _)| cell)
+        .filter(|cell| !changing.contains(cell)).collect();
+    near.sort_by_key(|cell| cell.abs_diff(first));
+    old.extend(near.into_iter().take(more).filter_map(base));
+    // Steps from one to the next cost nothing in this order.
+    old.sort_unstable_by_key(|old| old.0);
+    old
 }
 
 /// An unoptimized build would say nothing about the processor.
