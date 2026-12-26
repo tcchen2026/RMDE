@@ -6,9 +6,12 @@
 //!
 //! A packet starts from nothing but pixels that the viewer already has, so
 //! losing one never spoils another. Encoder and decoder run one model over a
-//! `Coder`: where that writes, `bit` returns what it was given, and where it
-//! reads, what the packet says. docs/WINDOW_PROTOCOL.md has the format.
-use crate::{tile::PixelFormat, wire::Result};
+//! `Coder`. docs/WINDOW_PROTOCOL.md has the format.
+use crate::{
+    range::{Bit, Coder, Mark, Reader, Steps, Writer},
+    tile::PixelFormat,
+    wire::Result,
+};
 use std::ops::Range;
 
 pub const TAG: u8 = 8;
@@ -46,6 +49,12 @@ impl Shape {
         (x, y, CELL_W.min(self.width - x), CELL_H.min(self.height - y))
     }
 
+    /// What two cells must have in common for one to have the other's bytes.
+    pub fn kind(&self, cell: usize) -> (usize, usize, PixelFormat, bool) {
+        let (_, _, w, h) = self.place(cell);
+        (w, h, self.format, self.alpha)
+    }
+
     fn bytes(&self, cell: usize) -> usize {
         let (_, _, w, h) = self.place(cell);
         w * h * self.format.bytes_per_pixel(self.alpha)
@@ -71,241 +80,6 @@ impl Shape {
             }
         }
         out
-    }
-}
-
-/// The odds that a bit is set, from -32768 for never to 32767 for always,
-/// and how many bits they come from. Zero is even odds, so the many that a
-/// packet never uses cost nothing to make.
-type Bit = [i16; 2];
-
-const STEPS: usize = 64;
-/// How far a bit moves its odds, in 65536: much at first, then less.
-const RATES: [i32; STEPS] = {
-    let mut rates = [0; STEPS];
-    let mut n = 0;
-    while n < STEPS {
-        rates[n] = 0x20000 / (2 * n as i32 + 3);
-        n += 1;
-    }
-    rates
-};
-
-/// The odds in 65536.
-#[inline]
-fn odds(bit: &Bit) -> u32 {
-    (i32::from(bit[0]) + 0x8000).clamp(32, 0xFFFF - 32) as u32
-}
-
-#[inline]
-fn learn([odds, seen]: &mut Bit, bit: bool) {
-    let goal = if bit { 0x7FFF } else { -0x8000 };
-    let now = i32::from(*odds);
-    *odds = (now + ((goal - now) * RATES[*seen as usize % STEPS] >> 16)) as i16;
-    *seen += i16::from(*seen < STEPS as i16 - 1);
-}
-
-/// How far to trust a narrow context by the bits it has seen, in 16.
-const WEIGHTS: [u32; STEPS] = {
-    let mut weights = [0; STEPS];
-    let mut n = 0;
-    while n < STEPS {
-        weights[n] = 14 * n as u32 / (n as u32 + 8);
-        n += 1;
-    }
-    weights
-};
-
-trait Coder {
-    const WRITES: bool;
-    fn code(&mut self, odds: u32, bit: bool) -> bool;
-
-    #[inline]
-    fn bit(&mut self, p: &mut Bit, bit: bool) -> bool {
-        let bit = self.code(odds(p), bit);
-        learn(p, bit);
-        bit
-    }
-
-    /// Codes with a wide context until the narrow one knows more.
-    #[inline]
-    fn both(&mut self, wide: &mut Bit, narrow: &mut Bit, bit: bool) -> bool {
-        let weight = WEIGHTS[narrow[1] as usize % STEPS];
-        let bit = self.code((odds(wide) * (16 - weight) + odds(narrow) * weight) >> 4, bit);
-        learn(wide, bit);
-        learn(narrow, bit);
-        bit
-    }
-
-    /// `bits` bits, the odds of each following from those before it.
-    #[inline]
-    fn tree(&mut self, odds: &mut [Bit], bits: u32, v: u32) -> u32 {
-        let mut node = 1;
-        for i in (0..bits).rev() {
-            node = node << 1 | usize::from(self.bit(&mut odds[node], v >> i & 1 == 1));
-        }
-        node as u32 - (1 << bits)
-    }
-
-    /// How far back a shape is, below 65535: a length, then the bits below
-    /// the leading one, of which the first two follow a pattern.
-    fn distance(&mut self, odds: &mut [Bit; 160], v: u32) -> u32 {
-        let v = v + 1;
-        let bits = self.tree(&mut odds[..16], 4, 31 - v.leading_zeros());
-        let mut out = 1;
-        for i in (0..bits).rev() {
-            let place = match bits - 1 - i {
-                0 => 0,
-                1 => 2 + (out & 1) as usize,
-                _ => 4,
-            };
-            out = out << 1 | u32::from(self.bit(&mut odds[16 + bits as usize * 8 + place], v >> i & 1 == 1));
-        }
-        out - 1
-    }
-
-    /// The next cell's number, as a step from the last one's.
-    fn step(&mut self, odds: &mut [Bit; 40], last: &mut i32, cell: usize) -> usize {
-        let step = cell as i32 - *last;
-        let back = self.bit(&mut odds[0], step < 0);
-        let v = step.unsigned_abs();
-        let length = 31 - v.max(1).leading_zeros();
-        let mut n = 0;
-        while n < 16 && self.bit(&mut odds[1 + n as usize], n < length) {
-            n += 1;
-        }
-        let mut out = 1;
-        for i in (0..n).rev() {
-            out = out << 1 | i32::from(self.bit(&mut odds[20 + i as usize], v >> i & 1 == 1));
-        }
-        *last += if back { -out } else { out };
-        *last as usize
-    }
-}
-
-const TOP: u32 = 1 << 24;
-
-/// A range coder with carries. Its first byte would always be zero, so it
-/// leaves that out, and zeros at the end too.
-struct Writer {
-    out: Vec<u8>,
-    at: Mark,
-}
-
-#[derive(Clone, Copy)]
-struct Mark {
-    len: usize,
-    low: u64,
-    range: u32,
-    /// The last byte, which a carry can still change, and how many 0xFF
-    /// bytes follow it.
-    held: Option<u8>,
-    full: usize,
-}
-
-impl Writer {
-    fn new() -> Self {
-        Self { out: Vec::new(), at: Mark { len: 0, low: 0, range: u32::MAX, held: None, full: 0 } }
-    }
-
-    fn mark(&self) -> Mark {
-        Mark { len: self.out.len(), ..self.at }
-    }
-
-    fn back(&mut self, to: Mark) {
-        self.out.truncate(to.len);
-        self.at = to;
-    }
-
-    #[cold]
-    fn shift(&mut self) {
-        let m = &mut self.at;
-        if m.low < 0xFF00_0000 || m.low > u64::from(u32::MAX) {
-            let carry = (m.low >> 32) as u8;
-            self.out.extend(m.held.map(|held| held.wrapping_add(carry)));
-            self.out.extend(std::iter::repeat_n(0xFFu8.wrapping_add(carry), std::mem::take(&mut m.full)));
-            m.held = Some((m.low >> 24) as u8);
-        } else {
-            m.full += 1;
-        }
-        m.low = (m.low & 0x00FF_FFFF) << 8;
-    }
-
-    /// The bytes so far, with the most that `finish` adds.
-    fn size(&self) -> usize {
-        self.out.len() + self.at.full + 5
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        // The roundest number that is left in the range.
-        let m = &mut self.at;
-        let end = |bits: u32| (m.low + (1 << bits) - 1) >> bits << bits;
-        m.low = [24, 16, 8, 0].map(end).into_iter().find(|end| end - m.low < u64::from(m.range)).unwrap();
-        for _ in 0..5 {
-            self.shift();
-        }
-        let len = self.out.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        self.out.truncate(len);
-        self.out
-    }
-}
-
-impl Coder for Writer {
-    const WRITES: bool = true;
-    #[inline]
-    fn code(&mut self, odds: u32, bit: bool) -> bool {
-        let bound = (self.at.range >> 16) * odds;
-        if bit {
-            self.at.range = bound;
-        } else {
-            self.at.low += u64::from(bound);
-            self.at.range -= bound;
-        }
-        while self.at.range < TOP {
-            self.at.range <<= 8;
-            self.shift();
-        }
-        bit
-    }
-}
-
-struct Reader<'a> {
-    input: &'a [u8],
-    at: usize,
-    code: u32,
-    range: u32,
-}
-
-impl<'a> Reader<'a> {
-    fn new(input: &'a [u8]) -> Self {
-        let mut reader = Self { input, at: 0, code: 0, range: u32::MAX };
-        (0..4).for_each(|_| reader.shift());
-        reader
-    }
-
-    fn shift(&mut self) {
-        self.code = self.code << 8 | u32::from(self.input.get(self.at).copied().unwrap_or(0));
-        self.at += 1;
-    }
-}
-
-impl Coder for Reader<'_> {
-    const WRITES: bool = false;
-    #[inline]
-    fn code(&mut self, odds: u32, _: bool) -> bool {
-        let bound = (self.range >> 16) * odds;
-        let bit = self.code < bound;
-        if bit {
-            self.range = bound;
-        } else {
-            self.code -= bound;
-            self.range -= bound;
-        }
-        while self.range < TOP {
-            self.range <<= 8;
-            self.shift();
-        }
-        bit
     }
 }
 
@@ -503,7 +277,8 @@ const BESIDE: usize = 6;
 
 /// Every adaptive bit, by what it decides.
 struct Odds {
-    step: [Bit; 40],
+    more: Bit,
+    steps: Steps,
     picture: [Bit; 2],
     same: [Bit; 3 * 16],
     same_beside: [Bit; 3 * 64],
@@ -532,7 +307,7 @@ impl Odds {
     fn new() -> Self {
         let even = Bit::default();
         Self {
-            step: [even; 40], picture: [even; 2], same: [even; 3 * 16], same_beside: [even; 3 * 64], kept: [even; 16], kept_beside: [even; 64],
+            more: even, steps: Steps::default(), picture: [even; 2], same: [even; 3 * 16], same_beside: [even; 3 * 64], kept: [even; 16], kept_beside: [even; 64],
             piece: [even; 6], piece_beside: [even; 6 * 4], first: [even; 6 * 3 * 3 * 3 * 2], first_near: vec![even; 6 * 3 * 3 * 3 * 8 * 6 * 4], later: [even; 4 * 6 * 8 * 4],
             start: [even; 2], distance: [even; 160], near: [even; 5 * 4 * 2], ranked: [even; 8], rank: [even; RANKS], like: even,
             alpha: [even; 256], channels: [[[even; 64]; 3]; 5], shade: Vec::new(),
@@ -862,7 +637,7 @@ impl Model {
             let found = if C::WRITES { find(self, place.at) } else { None };
             if c.bit(&mut self.odds.start[usize::from(place.moved.born > 0)], found.is_some()) {
                 let last = self.starts.len() - 1;
-                let back = c.distance(&mut self.odds.distance, found.map_or(0, |k| (last - k) as u32)) as usize;
+                let back = distance(c, &mut self.odds.distance, found.map_or(0, |k| (last - k) as u32)) as usize;
                 let from = self.starts[last - back.min(last)];
                 let m = Move { born: (last as u32 + 1) << 1 | from & 1, by: (from >> 1) as i32 - place.at as i32 };
                 return (self.sheet.follow(place.at, m), m);
@@ -970,6 +745,23 @@ fn widths(format: PixelFormat) -> [u32; 3] {
 /// What a flat or evenly sloping surface would have next.
 fn smooth(w: i32, n: i32, nw: i32) -> i32 {
     (w + n - nw).clamp(w.min(n), w.max(n))
+}
+
+/// How far back a shape is, below 65535: a length, then the bits below
+/// the leading one, of which the first two follow a pattern.
+fn distance<C: Coder>(c: &mut C, odds: &mut [Bit; 160], v: u32) -> u32 {
+    let v = v + 1;
+    let bits = c.tree(&mut odds[..16], 4, 31 - v.leading_zeros());
+    let mut out = 1;
+    for i in (0..bits).rev() {
+        let place = match bits - 1 - i {
+            0 => 0,
+            1 => 2 + (out & 1) as usize,
+            _ => 4,
+        };
+        out = out << 1 | u32::from(c.bit(&mut odds[16 + bits as usize * 8 + place], v >> i & 1 == 1));
+    }
+    out - 1
 }
 
 /// A distance from -`most` to `most` - 1.
@@ -1092,7 +884,6 @@ pub struct Encoder<'a> {
     bits: u32,
     rows: Range<usize>,
     count: usize,
-    last: i32,
     mark: Mark,
 }
 
@@ -1108,18 +899,18 @@ impl<'a> Encoder<'a> {
         let rows = first..last + 1;
         let mut model = Model::new(Sheet::new(shape, &rows), bits);
         let mut out = Writer::new();
-        let mut last = -1;
         for &(cell, raw) in old {
             assert!(model.sheet.mark(cell, true));
-            out.bit(&mut model.odds.step[39], true);
-            out.step(&mut model.odds.step, &mut last, cell);
+            out.bit(&mut model.odds.more, true);
+            model.odds.steps.next(&mut out, cell);
             model.learn(cell, &shape.unpack(cell, raw));
         }
         if old.len() < MAX_CELLS {
-            out.bit(&mut model.odds.step[39], false);
+            out.bit(&mut model.odds.more, false);
         }
+        model.odds.steps.again();
         let (finder, mark) = (Finder::new(&model), out.mark());
-        Self { model, out, finder, picture, bits, rows, count: 0, last: -1, mark }
+        Self { model, out, finder, picture, bits, rows, count: 0, mark }
     }
 
     /// Adds a cell's new bytes and returns the most that the packet can be
@@ -1127,7 +918,7 @@ impl<'a> Encoder<'a> {
     pub fn add(&mut self, cell: usize, raw: &[u8]) -> usize {
         assert!(self.count < MAX_CELLS && self.model.sheet.mark(cell, false));
         self.mark = self.out.mark();
-        self.out.step(&mut self.model.odds.step, &mut self.last, cell);
+        self.model.odds.steps.next(&mut self.out, cell);
         let shape = self.model.sheet.shape;
         let (x, y, ..) = shape.place(cell);
         self.finder.enter(self.model.sheet.place(cell).0, (x, y), self.picture);
@@ -1163,12 +954,11 @@ pub fn decode(data: &[u8], shape: Shape, rows: Range<usize>, mut old: impl FnMut
     }
     let mut c = Reader::new(body);
     let mut model = Model::new(Sheet::new(shape, &rows), bits);
-    let mut last = -1;
     for learned in 0..=MAX_CELLS {
-        if learned == MAX_CELLS || !c.bit(&mut model.odds.step[39], false) {
+        if learned == MAX_CELLS || !c.bit(&mut model.odds.more, false) {
             break;
         }
-        let cell = c.step(&mut model.odds.step, &mut last, 0);
+        let cell = model.odds.steps.next(&mut c, 0);
         if !model.sheet.mark(cell, true) {
             return Err("invalid cell to learn from".into());
         }
@@ -1176,16 +966,16 @@ pub fn decode(data: &[u8], shape: Shape, rows: Range<usize>, mut old: impl FnMut
         model.learn(cell, &shape.unpack(cell, &raw));
     }
     let mut out = Vec::with_capacity(count + 1);
-    last = -1;
+    model.odds.steps.again();
     for _ in 0..=count {
-        let cell = c.step(&mut model.odds.step, &mut last, 0);
+        let cell = model.odds.steps.next(&mut c, 0);
         if !model.sheet.mark(cell, false) {
             return Err("invalid cell".into());
         }
         model.cell(&mut c, cell, &[0; AREA], &mut |_, _| None);
         out.push((cell, model.sheet.pack(cell)));
     }
-    if c.at < body.len() {
+    if !c.done() {
         return Err("bytes after the last cell".into());
     }
     Ok(out)
@@ -1373,23 +1163,5 @@ mod tests {
             }
             let _ = decode(&bad, shape, 0..3, have);
         }
-    }
-
-    #[test]
-    fn carries_reach_back_through_full_bytes() {
-        // Likely bits push `low` up against carries again and again.
-        let mut out = Writer::new();
-        let bits: Vec<_> = (0..40_000).map(|i| noise(i, i / 7) % 97 == 0).collect();
-        let mut odds = [Bit::default(); 3];
-        for (i, &bit) in bits.iter().enumerate() {
-            out.bit(&mut odds[i % 3], bit);
-        }
-        let out = out.finish();
-        let mut reader = Reader::new(&out);
-        let mut odds = [Bit::default(); 3];
-        for (i, &bit) in bits.iter().enumerate() {
-            assert_eq!(reader.bit(&mut odds[i % 3], false), bit, "{i}");
-        }
-        assert!(reader.at >= out.len() && reader.at <= out.len() + 5);
     }
 }

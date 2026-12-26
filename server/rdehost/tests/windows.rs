@@ -23,6 +23,8 @@ mod clipboard;
 mod model;
 #[path = "../../../clients/desktop/core/src/cursor.rs"]
 mod cursor;
+#[path = "windows/history.rs"]
+mod history;
 #[path = "windows/video.rs"]
 mod video;
 mod tests {

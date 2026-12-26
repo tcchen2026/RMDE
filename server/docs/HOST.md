@@ -292,7 +292,10 @@ model codes closely. It starts afresh in each and frees its memory, at most a
 few MB, when the packet is done. A slow processor gets fewer cells to
 learn from. A host that is slow for its link measures that and sends
 single cells with a palette or an LZ4 block instead, which cost it far less.
-Scrolls copy pixels that the viewer has.
+Scrolls copy pixels that the viewer has. It also keeps up to 8192 cells that
+stayed on the screen for a while, so another tab, a page or a menu can come back
+for a few bytes. The host has no copy of those, only hashes that take
+about 0.6 MB.
 An optional [VP8 stream](#software-vp8) handles sustained motion.
 
 **Desktop size** defaults to 1280x720 on hosts with less than 1 GB of RAM,

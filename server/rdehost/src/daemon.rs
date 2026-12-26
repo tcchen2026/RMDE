@@ -218,11 +218,11 @@ struct Host {
 pub fn run(options: Options, user: Identity) -> Result<()> {
     lifecycle::directory(&options.runtime, user.uid, true)?;
     let _lock = lifecycle::lock(&options.runtime, "daemon.lock")?;
-    // Keep large surface allocations out of glibc's growing heap during
-    // resize. Configure the daemon once, before any threads are running.
+    // Keep surfaces and the coder's buffers out of glibc's growing heap, as
+    // musl does. Configure the daemon once, before any threads are running.
     #[cfg(target_env = "gnu")]
     unsafe {
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 2 * 1024 * 1024);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
     }
     // Apps lower only their own soft limit before exec.
     unsafe {
@@ -758,7 +758,7 @@ impl Host {
                     if let Some(fd) = stream.video_fd() {
                         wanted.push((fd, Interest::READ));
                     }
-                    if let Some(at) = stream.video_deadline().filter(|&at| at > now) {
+                    if let Some(at) = stream.deadline().filter(|&at| at > now) {
                         sooner(at);
                     }
                     let work = !c.clipboard.is_empty()

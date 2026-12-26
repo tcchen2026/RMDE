@@ -1,11 +1,47 @@
 # Codec evaluation
 
+## Kept cells in windows-v1 (2026-12-26)
+
+The viewer now [keeps cells](../server/docs/WINDOW_PROTOCOL.md#kept-cells)
+that stayed on the screen, and the host brings them back when a window
+shows them again. The replay is that of the next section with a clock: 200
+ms pass after a key or a wheel notch and 1.2 s after anything else. Both
+columns have joint cells, for a link of 1 MB/s. Every frame matched.
+
+| Capture | RGB565 before / after | RGB332 before / after |
+| --- | ---: | ---: |
+| Terminal | 180,105 / 164,255 | 179,895 / 164,606 |
+| Terminal, AA on | 216,726 / 197,891 | 184,351 / 171,757 |
+| Terminal flood | 668,723 / 671,147 | 668,079 / 671,719 |
+| Editor | 206,180 / 119,932 | 147,389 / 92,324 |
+| Editor, AA on | 331,009 / 199,433 | 193,143 / 124,264 |
+| File manager | 31,856 / 30,561 | 26,229 / 25,353 |
+| Browser | 1,814,448 / 699,075 | 728,888 / 311,105 |
+| Browser, AA on | 1,966,495 / 765,247 | 772,138 / 330,049 |
+| Photograph | 1,089,973 / 840,955 | 338,812 / 260,862 |
+| LibreOffice Writer | 159,893 / 156,156 | 153,200 / 149,333 |
+| LibreOffice Writer, AA on | 353,787 / 338,819 | 240,809 / 233,115 |
+| LibreOffice Calc | 141,402 / 107,135 | 133,783 / 99,818 |
+| LibreOffice Calc, AA on | 168,691 / 133,954 | 131,912 / 102,513 |
+| Chromium | 373,884 / 325,204 | 235,928 / 189,266 |
+| Chromium, AA on | 469,134 / 378,590 | 269,406 / 209,430 |
+| xterm | 107,806 / 87,512 | 107,068 / 86,622 |
+| xterm, AA on | 176,028 / 149,383 | 141,975 / 120,587 |
+| PDF viewer | 795,066 / 757,285 | 370,946 / 371,085 |
+| PDF viewer, AA on | 792,788 / 776,620 | 370,768 / 365,068 |
+
+All of them together took 31% fewer bytes in RGB565 and 24% fewer in
+RGB332. The gain comes from going back to tabs, pages and sheets that were
+there before. Where nothing returns, as in the flood, keeping costs under 1%.
+Recalled cells need no coding: over all RGB565 captures the host's time
+fell from 9.2 to 8.4 s and that of the client's model from 4.7 to 3.5 s.
+
 ## Joint cells in windows-v1 (2026-12-26)
 
 [WINDOW_TILE encoding 8](../server/docs/WINDOW_PROTOCOL.md#joint-cells)
 now codes the changed cells of an update together, with a model that
 predicts each pixel. It replaces the colour masks and pattern patches
-measured further down, whose encodings 8 and 9 are gone. Each packet
+measured further down, which are gone. Each packet
 still decodes on its own: it can learn from pixels that the viewer has,
 but no state survives it.
 
@@ -29,7 +65,25 @@ These are for a link of 1 MB/s:
 | Browser, AA on | 5,275,521 / 1,966,495 | 1,940,385 / 772,138 |
 | Photograph | 2,761,931 / 1,089,973 | 919,421 / 338,812 |
 
-Some kinds of step, as the mean for RGB565:
+The model's constants were tuned on the terminal, editor, browser and
+photograph captures. To see whether they fit just those, `capture.py`
+then recorded five other apps with other fonts, colours and content. They
+gained as much, again at 1 MB/s:
+
+| Capture | RGB565 before / after | RGB332 before / after |
+| --- | ---: | ---: |
+| LibreOffice Writer | 530,081 / 159,893 | 435,339 / 153,200 |
+| LibreOffice Writer, AA on | 1,889,607 / 353,787 | 1,111,447 / 240,809 |
+| LibreOffice Calc | 807,853 / 141,402 | 993,748 / 133,783 |
+| LibreOffice Calc, AA on | 3,363,766 / 168,691 | 1,292,917 / 131,912 |
+| Chromium | 968,983 / 373,884 | 614,147 / 235,928 |
+| Chromium, AA on | 3,037,255 / 469,134 | 1,141,471 / 269,406 |
+| xterm | 145,708 / 107,806 | 147,393 / 107,068 |
+| xterm, AA on | 1,509,137 / 176,028 | 295,687 / 141,975 |
+| PDF viewer | 2,667,299 / 795,066 | 1,638,059 / 370,946 |
+| PDF viewer, AA on | 2,793,569 / 792,788 | 1,640,677 / 370,768 |
+
+Some kinds of step in the first set, as the mean for RGB565:
 
 | Step | Samples | Before | After |
 | --- | ---: | ---: | ---: |
@@ -40,10 +94,9 @@ Some kinds of step, as the mean for RGB565:
 | Typing in the editor, AA on | 49 | 1,591 | 421 |
 | Editor page, AA on | 6 | 112,430 | 10,842 |
 
-It costs CPU time. On one core of a Ryzen 7 9850X3D, with a load of
-about 6 from other work, the 124 terminal frames took the host 483 ms
-in all instead of 176 and the client's model 191 ms instead of 42.
-Neither side was measured on a small processor.
+It costs CPU time. On one core of a Ryzen 7 9850X3D the 1,186 frames of
+both sets took the host 9.2 s instead of 3.2 and the client's model 4.7 s
+instead of 0.6. Neither side was measured on a small processor.
 
 The host weighs this cost against the link and sends single cells where
 those should arrive sooner. **On a fast link that takes more bytes than the

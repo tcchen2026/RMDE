@@ -14,6 +14,8 @@ from reference.window_client import WindowCanvas
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / 'clients/apple/Tests/RDCoreTests/Fixtures'
 CELLS = ROOT / 'proto/src/cells.hex'
+# As proto/src/history.rs writes it.
+SLOTS = bytes.fromhex('7db907bb10cd87324b')
 
 def noise(x, y):
     return ((x * 0x9E3779B1 ^ y * 0x85EBCA77) * 0xC2B2AE3D & 0xffffffff) >> 7
@@ -177,6 +179,36 @@ class Protocol(unittest.TestCase):
             canvas.apply_tile(S.TILE_HEAD.pack(1, 1, 0, 0, 131, 32, 8) + first)
         canvas.apply_tile(head + first)
         canvas.apply_tile(head + second)
+
+    def test_kept_cells_come_back_in_any_window_that_has_their_shape(self):
+        canvas = WindowCanvas(320, 200, Codec())
+        entries = [(1, 1, 0, 0, 70, 96, 0), (2, 1, 0, 0, 134, 96, 0), (3, 1, 0, 0, 70, 96, 1)]
+        canvas.apply_scene(S.encode_scene(1, entries))
+        colors = {(0, 0): 1, (64, 0): 2, (0, 32): 3, (0, 64): 3, (64, 64): 4}
+        for (x, y), color in colors.items():
+            canvas.apply_tile(S.TILE_HEAD.pack(1, 1, x, y, min(64, 70-x), 32, 4) + bytes([1, color]))
+        head = lambda ident, encoding: S.TILE_HEAD.pack(ident, 1, 0, 0, 134 if ident == 2 else 70, 96, encoding)
+        with self.assertRaisesRegex(ValueError, 'no such cell'):
+            canvas.apply_tile(head(1, 10) + SLOTS)
+        # Two equal cells share the slot 7.
+        canvas.apply_tile(head(1, 9) + SLOTS)
+        self.assertEqual(sorted(canvas.history), [0, 7, 8, 8191])
+        for bad in [SLOTS[:1], SLOTS + bytes([1]*6), b'']:
+            with self.assertRaisesRegex(ValueError, 'invalid list'):
+                canvas.apply_tile(head(1, 9) + bad)
+        canvas.windows[1]['seen'].remove((0, 32))
+        with self.assertRaisesRegex(ValueError, 'no pixels'):
+            canvas.apply_tile(head(1, 9) + SLOTS)
+        # Another width or alpha is another kind of cell.
+        for ident in (2, 3):
+            with self.assertRaisesRegex(ValueError, 'no such cell'):
+                canvas.apply_tile(head(ident, 10) + SLOTS)
+        # The cells outlive their window.
+        canvas.apply_scene(S.encode_scene(2, [(4, 1, 0, 0, 70, 96, 0)]))
+        canvas.apply_tile(head(4, 10) + SLOTS)
+        v = canvas.windows[4]
+        self.assertEqual(v['seen'], set(colors))
+        self.assertEqual(v['raw'], b''.join((bytes([a])*64 + bytes([b])*6)*32 for a, b in [(1, 2), (3, 0), (3, 4)]))
 
 if __name__ == '__main__':
     unittest.main()

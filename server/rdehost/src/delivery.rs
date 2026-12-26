@@ -15,6 +15,7 @@ use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 mod cells;
+mod history;
 mod scroll;
 mod video;
 
@@ -1078,6 +1079,7 @@ pub struct Record {
     revealed: BTreeSet<usize>,
     pub base: BTreeMap<usize, Vec<u8>>,
     worth: cells::Worth,
+    watch: history::Watch,
     heat: BTreeMap<usize, (u64, u8)>,
     cursor: usize,
     /// If the last packet used pointer priority, give queued work a turn.
@@ -1122,12 +1124,21 @@ impl Record {
         payload
     }
 
-    fn commit_cell(&mut self, cell: usize, pixels: Vec<u8>, stats: &mut Stats) {
+    fn commit_cell(&mut self, cell: usize, pixels: Vec<u8>, now: Instant, stats: &mut Stats) {
         self.base.insert(cell, pixels);
+        self.shown(cell, now);
         self.repair.remove(&cell);
         self.dirty.remove(&cell);
         if self.revealed.remove(&cell) {
             stats.revealed_tiles_sent += 1;
+        }
+    }
+
+    /// The viewer gets new pixels of a cell. It keeps none of a built-in
+    /// window, whose commands are small.
+    fn shown(&mut self, cell: usize, now: Instant) {
+        if !self.native {
+            self.watch.shown(cell, now);
         }
     }
 
@@ -1163,6 +1174,7 @@ impl Record {
             revealed: BTreeSet::new(),
             base: BTreeMap::new(),
             worth: cells::Worth::default(),
+            watch: history::Watch::default(),
             heat: BTreeMap::new(),
             cursor: 0,
             pointer_served: false,
@@ -1194,6 +1206,8 @@ pub struct Stats {
     pub revealed_tiles_sent: u64,
     pub unchanged_tiles: u64,
     pub encode_attempts: u64,
+    pub kept_cells: u64,
+    pub recalled_cells: u64,
     pub draws: u64,
     pub draw_bytes: u64,
     pub video_frames: u64,
@@ -1251,6 +1265,7 @@ pub struct WindowStream {
     pub(crate) cache_limit: usize,
     pub stats: Stats,
     pace: cells::Pace,
+    history: history::History,
     video: video::Video,
 }
 
@@ -1277,8 +1292,9 @@ impl WindowStream {
     pub fn video_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         self.video.fd()
     }
-    pub fn video_deadline(&self) -> Option<Instant> {
-        self.video.deadline()
+    /// When a pass is due though no window changes.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.records.values().filter_map(|r| r.watch.due).chain(self.video.deadline()).min()
     }
     pub fn poll_video(&mut self, now: Instant) {
         self.video.poll(now);
@@ -1288,14 +1304,15 @@ impl WindowStream {
         scene_windows(windows).all(|w| shapes.next().is_some_and(|s| s.matches(w))) && shapes.next().is_none()
     }
     pub fn has_work(&self, windows: &[Window], viewport: Rect) -> bool {
+        let now = Instant::now();
         self.sent_scene.is_none()
-            || self.video.ready(Instant::now())
+            || self.video.ready(now)
             || !self.same_shapes(windows)
             || viewport != self.viewport
             || self
                 .records
                 .values()
-                .any(|r| !r.dirty.is_disjoint(&r.visible))
+                .any(|r| !r.dirty.is_disjoint(&r.visible) || r.watch.due.is_some_and(|due| due <= now))
     }
     pub fn new(cache_limit: usize) -> Self {
         Self {
@@ -1315,6 +1332,7 @@ impl WindowStream {
             cache_limit,
             stats: Stats::default(),
             pace: cells::Pace::default(),
+            history: history::History::default(),
             video: video::Video::default(),
         }
     }
@@ -1340,6 +1358,7 @@ impl WindowStream {
             for x in r.x / 64..=(r.x + r.w - 1) / 64 {
                 let t = y as usize * cols + x as usize;
                 rec.dirty.insert(t);
+                rec.watch.damaged(t);
                 let (last, count) = rec.heat.get(&t).copied().unwrap_or((u64::MAX - 1, 0));
                 if tick != last {
                     rec.heat.insert(
@@ -1371,6 +1390,7 @@ impl WindowStream {
     /// The screen lane was dropped: `cells` go again as replacements.
     pub fn screen_reset(&mut self, cells: &[(u64, usize)]) {
         self.video.reset_screen(&mut self.records);
+        self.history.screen_reset();
         for r in self.records.values_mut() {
             r.last[SCREEN] = 0;
             r.scroll_until = None;
@@ -1431,6 +1451,7 @@ impl WindowStream {
     }
     pub fn refresh(&mut self) {
         self.video.stop();
+        self.history.clear();
         for r in self.records.values_mut() {
             r.motion = video::Watch::default();
             r.dirty.extend(
@@ -1515,6 +1536,7 @@ impl WindowStream {
                     record.probe_until = Some(now + Duration::from_secs(3));
                 }
             }
+            self.history.scene(|window| self.records.values().any(|r| (r.id, r.epoch) == window));
             self.sent_scene = Some(entries);
             self.revision = revision;
             self.stats.scene_messages += 1;
@@ -1552,12 +1574,17 @@ impl WindowStream {
         now: Instant,
     ) -> Result<()> {
         flow.input_limited = false;
+        self.history.settle(flow);
         if !self.sync_scene(windows, viewport, flow, now)? {
             return Ok(());
         }
         self.video.poll(now);
         self.video.prepare(windows, &mut self.records, flow, now)?;
         self.exact_media(windows, mouse, tick, flow, now)?;
+        for w in scene_windows(windows) {
+            let rec = self.records.get_mut(&w.key).unwrap();
+            self.history.keep(w, rec, w.format(self.pixel_format), flow, &mut self.stats, now)?;
+        }
         self.video.send(&mut self.records, flow, &mut self.stats, now)
     }
 
@@ -1679,6 +1706,7 @@ impl WindowStream {
                 rec.lane = wanted;
             }
             let lane = rec.lane;
+            self.history.overtake(rec, &ready);
             if ready.len() <= 4 {
                 rec.scroll_until = None;
             }
@@ -1701,6 +1729,9 @@ impl WindowStream {
                 rec.motion.damage_tick = None;
             } else if cpu_time() < deadline {
                 self.video.consider(rec, w, &mut ready, flow, format, now)?;
+            }
+            if !self.history.recall(w, rec, &mut ready, format, flow, &mut self.stats, tick, now)? {
+                continue 'windows;
             }
             let pointer = (w.focused && !rec.pointer_served && w.bounds().contains(Rect::new(mouse.0, mouse.1, 1, 1))).then(|| {
                 let cols = usize::from(w.signature.width).div_ceil(64);
@@ -1761,7 +1792,7 @@ impl WindowStream {
             "draws":s.draws,"draw_bytes":s.draw_bytes,"scene_messages":s.scene_messages,"window_tiles":s.window_tiles,"encoded_source_bytes":s.encoded_source_bytes,
             "hidden_candidates_skipped":s.hidden_candidates_skipped,"offscreen_candidates_skipped":0,"source_not_ready":s.source_not_ready,
             "visibility_rebuilds":s.visibility_rebuilds,"revealed_tiles_sent":s.revealed_tiles_sent,"unchanged_tiles":s.unchanged_tiles,
-            "encode_attempts":s.encode_attempts,"windows":self.records.len(),
+            "encode_attempts":s.encode_attempts,"kept_cells":s.kept_cells,"recalled_cells":s.recalled_cells,"windows":self.records.len(),
             "pending_tiles":self.records.values().map(|r| r.dirty.len()).sum::<usize>(),
             "hidden_dirty_tiles":self.records.values().map(|r| r.dirty.difference(&r.visible).count()).sum::<usize>(),
             "base_bytes":self.records.values().flat_map(|r| r.base.values()).map(Vec::len).sum::<usize>()})

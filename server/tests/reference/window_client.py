@@ -35,6 +35,7 @@ class WindowCanvas:
         S.color_bytes(pixel_format)
         self.pixel_format, self.codec, self.limit = pixel_format, codec, cache_limit
         self.windows, self.order, self.revision = {}, [], 0
+        self.history = {}
         self.resize(width, height)
 
     def resize(self, width, height):
@@ -93,6 +94,28 @@ class WindowCanvas:
         self.codec.window_expand(data, w, h, window['alpha'], window['bgra'], window['w'], window['h'], x, y, window['format'])
         self.dirty = True
 
+    def kept(self, v, pairs, keep):
+        """Copies cells to slots, or slots to cells, whose places it returns."""
+        step, stride, cols = v['step'], v['w']*v['step'], -(-v['w']//S.TW)
+        copies = []
+        for cell, slot in pairs:
+            x, y = cell%cols*S.TW, cell//cols*S.TH
+            w, h = min(S.TW, v['w']-x), min(S.TH, v['h']-y)
+            rows = [(slice((y+j)*stride+x*step, (y+j)*stride+(x+w)*step), slice(j*w*step, (j+1)*w*step)) for j in range(h)]
+            copies.append((slot, (x, y), (w, h, v['format'], v['alpha']), rows))
+        if keep:
+            if any(place not in v['seen'] for _, place, _, _ in copies):
+                raise ValueError('a cell to keep has no pixels')
+            for slot, _, kind, rows in copies:
+                self.history[slot] = kind, b''.join(v['raw'][there] for there, _ in rows)
+            return []
+        if any(self.history.get(slot, [None])[0] != kind for slot, _, kind, _ in copies):
+            raise ValueError('no such cell was kept')
+        for slot, _, _, rows in copies:
+            for there, here in rows:
+                v['raw'][there] = self.history[slot][1][here]
+        return [place for _, place, _, _ in copies]
+
     def apply_tile(self, raw):
         if len(raw) < S.TILE_HEAD.size:
             raise ValueError('short window tile')
@@ -100,11 +123,16 @@ class WindowCanvas:
         v = self.windows.get(ident)
         if not v or epoch != v['epoch']:
             raise ValueError('unknown window/epoch')
-        step = v['step']
-        if fmt == 8:
+        step, cols = v['step'], -(-v['w']//S.TW)
+        if fmt in (8, 9, 10):
             if x or w != v['w'] or y%S.TH or not h or y+h > v['h'] or h%S.TH and y+h != v['h']:
                 raise ValueError('window tile bounds')
-            for x, y in self.codec.cells(raw[S.TILE_HEAD.size:], v, y, h):
+            body = raw[S.TILE_HEAD.size:]
+            if fmt == 8:
+                places = self.codec.cells(body, v, y, h)
+            else:
+                places = self.kept(v, self.codec.slots(body, y//S.TH*cols, -(-(y+h)//S.TH)*cols), fmt == 9)
+            for x, y in places:
                 self.expand(v, x, y, min(S.TW, v['w']-x), min(S.TH, v['h']-y))
                 v['seen'].add((x, y))
             return

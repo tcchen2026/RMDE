@@ -16,6 +16,8 @@ class Codec:
         self.p.rd_window_expand.restype=C.c_int
         self.p.rd_cells.argtypes=[C.c_void_p,C.c_size_t]+[C.c_int]*6+[C.c_void_p]*3
         self.p.rd_cells.restype=C.c_int
+        self.p.rd_slots.argtypes=[C.c_void_p,C.c_size_t,C.c_int,C.c_int,C.c_void_p]
+        self.p.rd_slots.restype=C.c_int
     def window_expand(self,data,w,h,alpha,dst,dw,dh,x,y,pixel_format='RGB332'):
         step=color_bytes(pixel_format)
         if len(data)!=w*h*(step+alpha) or len(dst)!=dw*dh*4:raise ValueError('window expand length')
@@ -31,6 +33,11 @@ class Codec:
         if self.p.rd_cells(data,len(data),window['w'],window['h'],y,h,window['step']-alpha,alpha,raw,valid,changed)<0:
             raise ValueError('invalid joint cells')
         return [place for place,new in zip(places,changed) if new]
+    def slots(self,data,first,end):
+        """The cells and slots that a packet keeps or recalls."""
+        pairs=(C.c_int*2048)();n=self.p.rd_slots(data,len(data),first,end,pairs)
+        if n<0:raise ValueError('invalid list of slots')
+        return list(zip(pairs[:2*n:2],pairs[1:2*n:2]))
     def xor(self,a,b):
         if len(a)!=len(b):raise ValueError('xor length')
         out=C.create_string_buffer(len(a));self.p.rd_xor(a,b,out,len(a));return out.raw

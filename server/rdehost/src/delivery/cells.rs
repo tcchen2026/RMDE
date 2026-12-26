@@ -226,7 +226,7 @@ impl Pass<'_> {
             rec.follow_scroll(self.flow, self.now);
         }
         for (cell, pixels) in fresh {
-            rec.commit_cell(cell, pixels, self.stats);
+            rec.commit_cell(cell, pixels, self.now, self.stats);
         }
         self.record(rec, n, priority);
         Ok(done)
@@ -278,7 +278,7 @@ impl Pass<'_> {
             if background {
                 self.flow.background_tokens -= n as f64;
             }
-            rec.commit_cell(cell, pixels, self.stats);
+            rec.commit_cell(cell, pixels, self.now, self.stats);
             self.record(rec, n, self.pointer == Some(cell));
         }
         if self.pointer != Some(cell) || rec.cursor == cell {

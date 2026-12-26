@@ -117,6 +117,14 @@ used by the tests.
 | `make test` | Full host, client, kit and reference suites. Requires the test account below. |
 | `make gui-test`, `make e2e` | Live SSH acceptance on the test account. May start, take over and stop that account's desktop. |
 
+One of the stream tests sends windows, pages and lost lanes in random
+order and compares every pixel. It runs ten seeds. For more, run
+
+```sh
+SEEDS=400 cargo test --release --manifest-path server/rdehost/Cargo.toml \
+  --test windows history
+```
+
 For the optional real terminal test, make Bash, Vim, less, htop, tmux and
 Midnight Commander available, then run
 

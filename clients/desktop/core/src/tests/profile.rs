@@ -197,6 +197,13 @@ fn joint_cells_change_all_they_name_or_nothing() {
         assert!(joint(&mut model, 2, bounds, &first).is_err(), "{bounds:?}");
         assert_eq!(model, before, "{bounds:?}");
     }
+    // A row of cells that ends above the rectangle's end.
+    let mut encoder = Encoder::new(shape, &[3], &[], &paint);
+    encoder.add(3, &[0x7B; 64 * 8 * 3]);
+    let (below, rows) = encoder.finish().unwrap();
+    assert_eq!(rows, 1..2);
+    assert!(joint(&mut model, 2, (0, 32, 129, 32), &below).is_err());
+    assert_eq!(model, before);
     for body in [&first[..1], &[&first[..], &[1; 6]].concat()] {
         assert!(joint(&mut model, 2, whole, body).is_err());
         assert_eq!(model, before);
@@ -248,4 +255,47 @@ fn joint_cells_learn_only_from_cells_with_valid_pixels() {
         assert_eq!(row[..128], white[..128]);
         assert_eq!(row[128..256], cell[y * 128..][..128]);
     }
+}
+
+#[test]
+fn kept_cells_come_back_in_any_window_that_has_their_kind() {
+    use rdproto::history::{encode, KEEP, RECALL};
+    let mut model = apply_fresh(&welcome(Profile::Medium));
+    let seq = std::cell::Cell::new(0u32);
+    let packet = |id: u32, epoch: u32, (w, h): (u16, u16), tag: u8, body: &[u8]| {
+        let mut frame = data::tile(id, epoch, 0, 0, w, h, tag, body);
+        frame[8..12].copy_from_slice(&(seq.get() + 1).to_be_bytes());
+        frame
+    };
+    // A refused packet changes nothing, not even the sequence.
+    let send = |model: &mut Model, frame: &[u8]| {
+        let before = model.clone();
+        let result = feed(model, &mut wire::Parser::default(), frame);
+        if result.is_ok() { seq.set(seq.get() + 1) } else { assert_eq!(*model, before) }
+        result
+    };
+    let scene = |revision: u32, windows: &[_]| data::scene(seq.get() + 1, revision, windows);
+    send(&mut model, &scene(1, &[(1, 1, 0, 0, 70, 40, 0), (2, 1, 0, 0, 134, 40, 0), (3, 1, 0, 0, 70, 40, 1)])).unwrap();
+    let slots = encode(&[(0, 5), (3, 8191)]);
+    assert!(send(&mut model, &packet(1, 1, (70, 40), RECALL, &slots)).unwrap_err().contains("kept"), "nothing is there yet");
+    assert!(send(&mut model, &packet(1, 1, (70, 40), KEEP, &slots)).unwrap_err().contains("no pixels"), "nothing was shown yet");
+    for (x, y, w, h, color) in [(0, 0, 64, 32, 0x11), (64, 32, 6, 8, 0x22)] {
+        let mut frame = data::tile(1, 1, x, y, w, h, 4, &[1, color, color]);
+        frame[8..12].copy_from_slice(&(seq.get() + 1).to_be_bytes());
+        send(&mut model, &frame).unwrap();
+    }
+    let before = model.windows[&1].clone();
+    send(&mut model, &packet(1, 1, (70, 40), KEEP, &slots)).unwrap();
+    assert_eq!(model.windows[&1], before, "keeping shows nothing");
+    for body in [&slots[..1], &[&slots[..], &[1; 6]].concat(), &encode(&[(0, 5), (4, 6)])] {
+        assert!(send(&mut model, &packet(1, 1, (70, 40), RECALL, body)).is_err());
+    }
+    // The cell at the edge is wider there, and the third window has alpha.
+    assert!(send(&mut model, &packet(2, 1, (134, 40), RECALL, &encode(&[(1, 8191)]))).is_err());
+    assert!(send(&mut model, &packet(3, 1, (70, 40), RECALL, &slots)).is_err());
+    send(&mut model, &packet(2, 1, (134, 40), RECALL, &encode(&[(1, 5)]))).unwrap();
+    // They outlive their window.
+    send(&mut model, &scene(2, &[(4, 1, 0, 0, 70, 40, 0)])).unwrap();
+    send(&mut model, &packet(4, 1, (70, 40), RECALL, &slots)).unwrap();
+    assert_eq!(model.windows[&4].raw, before.raw);
 }

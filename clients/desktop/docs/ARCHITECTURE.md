@@ -255,6 +255,10 @@ Model and pixels follow the Python reference decoder
   works on copies. The model writes all cells of a valid packet or none.
   Other cells keep their bytes, damage state and XOR eligibility. A packet
   has at most 1024 cells, so a hostile one costs a bounded amount of work.
+  Encodings 9 and 10 [keep cells](../../../server/docs/WINDOW_PROTOCOL.md#kept-cells)
+  and bring them back. The model holds up to 8192 of them until the
+  connection ends: at most 16 MiB in RGB332, 32 MiB in RGB565 and half as
+  much again with alpha. The window cache limit doesn't count them.
 - Composition is bottom to top, in integers, over dirty 64×64 blocks only.
   [The look](#the-look) defines it. One `paint` serves the canvas and
   observer hashes. The Python reference composes the same pixels with its

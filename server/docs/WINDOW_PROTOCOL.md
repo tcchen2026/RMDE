@@ -492,8 +492,8 @@ Descriptor `!IIHHHHB` (17 bytes):
 `window_id, content_epoch, x, y, width, height, encoding`
 
 Coordinates are surface-local. x%64 == 0, y%32 == 0. Encodings 0 through
-7 cover one edge-clipped 64×32 cell. Encoding 8 covers any number of whole
-cells. Reject all other values. Source damage management remains 64×64.
+7 cover one edge-clipped 64×32 cell. Encodings 8 to 10 cover any number of
+whole cells. Reject all other values. Source damage management remains 64×64.
 One cell takes up to 4096 decoded bytes for RGB332 with alpha and 6144 for
 RGB565 with alpha.
 
@@ -527,6 +527,10 @@ window's. Each selected cell gets complete new pixels. The next section
 has the coding. One APPLIED covers the packet, and it names every cell
 whose old pixels it uses, so the loss of an unacknowledged packet costs
 just the cells in it and in those that followed it on its lane.
+
+**Kept cells (9 and 10)** go back to what a window showed before, such as
+another tab or page, without its pixels. They have
+[their own section](#kept-cells).
 
 First cell update must not use XOR. Canonical bytes are not the desktop and are never
 modified by composition. Decode into an independent BGRA window cache. RGB332 uses
@@ -744,6 +748,54 @@ around in it.
 
 With alpha, `bit(like)` = 1 then repeats the alpha of `W`, and otherwise it is
 `tree(alpha, 8)`.
+
+### Kept cells
+
+The viewer can keep cells and show them again later, in any window. It has
+8192 *slots* for them, all empty when it attaches. The host alone decides
+what they hold.
+
+- **Keep (9)** copies cells of the window to slots. The cells must have
+  valid pixels. Nothing changes on the screen.
+- **Recall (10)** copies slots to cells of the window, which then have
+  valid pixels. Each slot must hold a cell of the same width, height and
+  pixel format, and both must have alpha or neither.
+
+The rectangle covers whole rows of cells as for encoding 8. The body is a
+range-coded stream like that of joint cells. It lists cells in rising
+order, all of them in the rectangle, each with its slot:
+
+- `bit(more)` = 1 comes before each cell and 0 after the last one, unless
+  there are 1024. There is at least one.
+- The cell is a step from the one before, coded as in the lists of joint
+  cells.
+- `bit(again)` = 1 means the slot of the cell before. Otherwise the slot is
+  a step from the last one that was coded this way. Its contexts are its own.
+
+Both sorts of step start from -1. A packet applies as a whole or not at all.
+
+Slots outlive the windows whose cells they hold, but not the attachment. A
+viewer refuses an empty slot as an error, so the host must be sure of what
+each one has:
+
+- A slot counts as filled once the packet that fills it is acknowledged.
+- A SCENE can overtake the screen lane, and the viewer then drops what that
+  has for windows and epochs that are gone. Their unacknowledged packets
+  fill nothing.
+- Newer pixels of a cell can overtake the packet that keeps it, on the
+  other lane. The slot then counts as empty.
+- What a lost screen lane hadn't acknowledged fills nothing.
+- A frame can wait for its SCENE while later ones on its lane go ahead. No
+  slot is filled again until every recall is acknowledged.
+
+The host keeps cells that stayed for 500 ms, unless they have a single
+colour, once a window has 16 of them or half of its cells. The packet goes
+on the screen lane if there is one, when all that the window sent is
+acknowledged. It fills the slots in turn. The host remembers 128 bits for
+each, a hash of the cell with random keys, and no pixels. An update of
+more than eight cells first looks for scrolled content, then for kept
+cells, and codes the rest. Built-in windows and cells that keep changing
+take no part. A manual refresh forgets every slot.
 
 ### VP8_DATA (22) and VP8_END (23)
 

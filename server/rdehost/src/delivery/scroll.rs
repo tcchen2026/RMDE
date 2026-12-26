@@ -54,6 +54,7 @@ impl Plan {
         }
         for t in self.tiles {
             rec.base.insert(t.cell, t.pixels);
+            rec.shown(t.cell, now);
             if t.complete {
                 rec.dirty.remove(&t.cell);
                 rec.revealed.remove(&t.cell);

@@ -3,7 +3,7 @@ use crate::clipboard::Clipboard;
 use crate::protocol::{self as wire, number, object, u16_at, u32_at, Packet, Result};
 use crate::tile;
 use crate::cursor::Cursors;
-use rdproto::{cells, cursor};
+use rdproto::{cells, cursor, history};
 use rdproto::draw::{self, Draw};
 use rdproto::scene::{self, Glass};
 use compose::{intersect, paint, reach, union, Bounds, Chrome, Field as Wallpaper, Layer, Target};
@@ -87,7 +87,7 @@ pub(crate) struct Window {
 
 impl Window {
     /// A cell's canonical bytes, unless it still shows a placeholder.
-    fn cell(&self, cell: usize) -> Option<Vec<u8>> {
+    pub fn cell(&self, cell: usize) -> Option<Vec<u8>> {
         let cols = self.width.div_ceil(64);
         if !self.seen[cell] {
             return None;
@@ -185,6 +185,8 @@ pub(crate) struct Model {
     pub height: u32,
     pub media_frames: u64,
     pub windows: BTreeMap<u32, Window>,
+    /// What the host had it keep, by slot: a cell's kind and bytes.
+    history: BTreeMap<usize, ((usize, usize, tile::PixelFormat, bool), Vec<u8>)>,
     pub clipboard: Clipboard,
     pub sharing: Option<crate::clipboard::Sharing>,
     pub wheel: bool,
@@ -664,14 +666,26 @@ impl Model {
         }
         let step = window.format.bytes_per_pixel(window.alpha);
         let position = (window.x + x as i32, window.y + y as i32);
-        if data[16] == cells::TAG {
-            // Whole rows of cells, though only some of them change.
-            if x != 0 || w != window.width || h % 32 != 0 && y + h != window.height {
+        if matches!(data[16], cells::TAG | history::KEEP | history::RECALL) {
+            // Whole rows of cells, though it can be about any of them.
+            if x != 0 || w != window.width || y + h > window.height || h % 32 != 0 && y + h != window.height {
                 return Err("invalid tile bounds".into());
             }
-            let shape = cells::Shape { width: window.width, height: window.height, format: window.format, alpha: window.alpha };
-            let cells = cells::decode(&data[17..], shape, y / 32..(y + h).div_ceil(32), |cell| window.cell(cell))?;
             let cols = window.width.div_ceil(64);
+            let shape = cells::Shape { width: window.width, height: window.height, format: window.format, alpha: window.alpha };
+            let rows = y / 32..(y + h).div_ceil(32);
+            let cells = if data[16] == cells::TAG {
+                cells::decode(&data[17..], shape, rows, |cell| window.cell(cell))?
+            } else {
+                let pairs = history::decode(&data[17..], rows.start * cols..rows.end * cols)?;
+                if data[16] == history::KEEP {
+                    let kept: Option<Vec<_>> = pairs.iter().map(|&(cell, slot)| Some((slot, (shape.kind(cell), window.cell(cell)?)))).collect();
+                    self.history.extend(kept.ok_or("a cell to keep has no pixels")?);
+                    return Ok(());
+                }
+                let recall = |&(cell, slot)| self.history.get(&slot).filter(|kept| kept.0 == shape.kind(cell)).map(|kept| (cell, kept.1.clone()));
+                pairs.iter().map(recall).collect::<Option<Vec<_>>>().ok_or("no such cell was kept")?
+            };
             for (cell, raw) in &cells {
                 window.replace_cell(cell % cols * 64, cell / cols * 32, raw);
             }

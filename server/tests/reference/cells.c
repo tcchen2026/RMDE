@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Decodes the joint cells of WINDOW_TILE encoding 8, written from
+/* Decodes WINDOW_TILE encodings 8 to 10, written from
  * docs/WINDOW_PROTOCOL.md alone so that it checks the product's coder. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct { int p, n; } Bit;
+typedef struct { Bit back, length[16], low[16]; int last; } Steps;
 typedef struct { uint32_t age; int32_t by; } Move; /* an odd age leads to `old` */
 typedef struct { uint32_t value; int tag, trust; } Slot;
 typedef struct { Slot *slots; int bits; } Table;
@@ -22,7 +23,8 @@ typedef struct {
     Move *above, turn, edge[32];
     int *foretold, state[32], last, picture;
     unsigned history;
-    Bit back, length[16], low[16], more, is_picture[2], same[3][16], same_beside[3][64], kept[16], kept_beside[64],
+    Steps steps;
+    Bit more, is_picture[2], same[3][16], same_beside[3][64], kept[16], kept_beside[64],
         piece[6], piece_near[24], first[162][2], *first_near, later[4][6][8][4], start[2], far[16], far_low[16][5],
         near[5][4][2], ranked[8], rank[256], channel[5][3][64], shade[8][5][3][9][8], rest[8][5][3][9][32], like, opacity[256];
 } Decoder;
@@ -61,11 +63,15 @@ static int tree(Decoder *d, Bit *t, int bits) {
     for (int i = 0; i < bits; i++) node = 2 * node + bit(d, &t[node]);
     return node - (1 << bits);
 }
-static int next_cell(Decoder *d, int *last) {
-    int back = bit(d, &d->back), n = 0, size = 1;
-    while (n < 16 && bit(d, &d->length[n])) n++;
-    for (int i = n - 1; i >= 0; i--) size = size << 1 | bit(d, &d->low[i]);
-    return *last += back ? -size : size;
+static int next(Decoder *d, Steps *s) {
+    int back = bit(d, &s->back), n = 0, size = 1;
+    while (n < 16 && bit(d, &s->length[n])) n++;
+    for (int i = n - 1; i >= 0; i--) size = size << 1 | bit(d, &s->low[i]);
+    return s->last += back ? -size : size;
+}
+static void start(Decoder *d, const uint8_t *in, size_t size) {
+    d->in = in; d->size = size; d->range = 0xFFFFFFFF; d->steps.last = -1;
+    for (; d->at < 4; d->at++) d->code = d->code << 8 | (d->at < size ? in[d->at] : 0);
 }
 
 static Guess look(const Table *t, uint32_t hash) {
@@ -324,8 +330,7 @@ int rd_cells(const uint8_t *in, size_t size, int width, int height, int y, int h
     uint8_t *learned = calloc(total, 1), *written = calloc(total, 1);
     uint32_t *pixels = malloc(64 * 32 * sizeof *pixels);
     if (!d || !learned || !written || !pixels) goto end;
-    d->in = in + 2; d->size = size - 2; d->range = 0xFFFFFFFF;
-    for (; d->at < 4; d->at++) d->code = d->code << 8 | (d->at < d->size ? d->in[d->at] : 0);
+    start(d, in + 2, size - 2);
     d->width = width; d->height = h; d->rows = h; d->cols = cols; d->stride = width + 7; d->color = color; d->alpha = alpha; d->last = -2;
     d->old = calloc((size_t)d->stride * (h + 3), sizeof *d->old);
     d->now = calloc((size_t)d->stride * (h + 3), sizeof *d->now);
@@ -338,9 +343,8 @@ int rd_cells(const uint8_t *in, size_t size, int width, int height, int y, int h
     if (!d->old || !d->now || !d->above || !d->foretold || !d->first_near || !d->changes.slots) goto end;
     for (int k = 0; k < 3; k++) if (!d->table[k].slots) goto end;
 
-    int last = -1;
     for (int n = 0; n < 1024 && bit(d, &d->more); n++) {
-        int cell = next_cell(d, &last), here = cell - first;
+        int cell = next(d, &d->steps), here = cell - first;
         if (here < 0 || here >= total || learned[here] || !valid[cell]) goto end;
         learned[here] = 1;
         int x = cell % cols * 64, top = cell / cols * 32, w = least(64, width - x), rows_here = least(32, height - top);
@@ -350,9 +354,9 @@ int rd_cells(const uint8_t *in, size_t size, int width, int height, int y, int h
         }
         if (learn_cell(d, here, pixels)) goto end;
     }
-    last = -1;
+    d->steps.last = -1;
     for (int n = 0; n < count; n++) {
-        int here = next_cell(d, &last) - first;
+        int here = next(d, &d->steps) - first;
         if (here < 0 || here >= total || written[here]) goto end;
         written[here] = 1;
         if (write_cell(d, here, learned[here])) goto end;
@@ -378,4 +382,24 @@ end:
     }
     free(d); free(learned); free(written); free(pixels);
     return done;
+}
+
+/* Lists the cells from `first` to before `end` that encodings 9 and 10 name,
+ * each followed by its slot. Returns how many, or -1. */
+int rd_slots(const uint8_t *in, size_t size, int first, int end, int pairs[2048]) {
+    Decoder *d = calloc(1, sizeof *d);
+    if (!d) return -1;
+    start(d, in, size);
+    Steps slots = {.last = -1};
+    Bit again = {0};
+    int n = 0, slot = -1;
+    while (n < 1024 && bit(d, &d->more)) {
+        int cell = next(d, &d->steps);
+        if (!bit(d, &again)) slot = next(d, &slots);
+        if (cell < first || cell >= end || slot < 0 || slot >= 8192 || (n && cell <= pairs[2 * n - 2])) { n = 0; break; }
+        pairs[2 * n] = cell; pairs[2 * n++ + 1] = slot;
+    }
+    if (d->at < size) n = 0;
+    free(d);
+    return n ? n : -1;
 }
