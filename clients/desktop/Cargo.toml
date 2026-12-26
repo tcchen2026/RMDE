@@ -1,3 +1,7 @@
 [workspace]
 members = ["core", "app"]
 resolver = "2"
+
+# Coding pixels takes an optimized build even where nothing else does.
+[profile.dev.package.rdproto]
+opt-level = 3

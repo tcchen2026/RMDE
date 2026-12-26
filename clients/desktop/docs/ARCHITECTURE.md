@@ -249,16 +249,12 @@ Model and pixels follow the Python reference decoder
   Scroll copies update canonical storage before residual XOR tiles.
   Single-cell LZ4 expands to the exact packed index length or the full
   cell size. A palette has at most 16 entries and never survives its tile.
-  Encoding 8 shares up to 128 colours across a sparse 1024×512 region.
-  Up to four colours use separate masks above a common background.
-  Larger palettes use one foreground mask with an index per set bit.
-  The decoder bounds the independent LZ4 body at 128 KiB
-  and validates every band before installing the selected cells. Gaps
-  in the selection keep their bytes, damage state and XOR eligibility.
-  Encoding 9 shares these bounds and the palette. It places small
-  repeated rectangles from definitions local to one packet. A definition
-  can refer to an already initialized rectangle of the same window.
-  The decoder resolves every source before applying any destination.
+  Encoding 8 has many [joint cells](../../../server/docs/WINDOW_PROTOCOL.md#joint-cells).
+  `rdproto::cells` decodes them with the same model that coded them. It
+  names the cells it learns from, which must already be initialized, and
+  works on copies. The model writes all cells of a valid packet or none.
+  Other cells keep their bytes, damage state and XOR eligibility. A packet
+  has at most 1024 cells, so a hostile one costs a bounded amount of work.
 - Composition is bottom to top, in integers, over dirty 64×64 blocks only.
   [The look](#the-look) defines it. One `paint` serves the canvas and
   observer hashes. The Python reference composes the same pixels with its

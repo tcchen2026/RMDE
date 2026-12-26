@@ -153,7 +153,6 @@ impl Video {
         {
             r.repair.extend(v.cells.iter().copied());
             r.dirty.extend(v.cells);
-            r.try_patch = true;
             r.drop_batch();
             r.motion = Watch::default();
         }

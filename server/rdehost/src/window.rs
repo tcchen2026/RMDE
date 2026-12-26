@@ -203,6 +203,26 @@ impl Window {
             clear(x, 0) || clear(x, bottom) || clear(0, y) || clear(right, y)
         })
     }
+    /// Fills in the pixels from (x, y) on to the right as numbers, and 0
+    /// outside the window.
+    pub(crate) fn row(&self, x: i32, y: i32, format: PixelFormat, out: &mut [u32]) {
+        out.fill(0);
+        let row = Rect::new(x, y, out.len() as i32, 1);
+        let Some(r) = row.intersection(Rect::new(0, 0, self.signature.width.into(), self.signature.height.into())) else { return };
+        let step = 2 + usize::from(self.pixel_alpha);
+        let start = self.offset + r.y as usize * self.stride + r.x as usize * step;
+        let Some(pixels) = self.pixels.get(start..start + r.w as usize * step) else { return };
+        for (v, p) in out[(r.x - x) as usize..].iter_mut().zip(pixels.chunks_exact(step)) {
+            let color = u16::from_le_bytes([p[0], p[1]]);
+            *v = match format {
+                PixelFormat::Rgb332 => color::rgb332(color).into(),
+                PixelFormat::Rgb565 => color.into(),
+            };
+            if self.signature.alpha {
+                *v |= u32::from(if self.pixel_alpha { p[2] } else { 255 }) << 16;
+            }
+        }
+    }
     pub fn cell(&self, r: Rect, format: PixelFormat) -> Result<Vec<u8>> {
         let step = 2 + usize::from(self.pixel_alpha);
         let full = Rect::new(

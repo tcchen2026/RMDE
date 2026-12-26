@@ -8,13 +8,13 @@ pub fn version() -> String {
     format!("{} ({revision}) build {build} protocol {}", env!("CARGO_PKG_VERSION"), wire::PROTOCOL_VERSION)
 }
 
+pub mod cells;
 pub mod color;
 pub mod cursor;
 pub mod desktop;
 pub mod draw;
 pub mod files;
 pub mod keyboard;
-pub mod patch;
 pub mod scene;
 pub mod tile;
 pub mod video;

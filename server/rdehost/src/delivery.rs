@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-mod patch;
+mod cells;
 mod scroll;
 mod video;
 
@@ -317,6 +317,14 @@ impl Flow {
     pub fn has_room(&self) -> bool {
         self.flight() < self.flight_limit()
             || (self.screen && self.lanes[CONTROL].flight < CONTROL_FLIGHT)
+    }
+    /// The longest media frame that `lane` takes now.
+    fn room(&self, lane: usize) -> usize {
+        let mut flight = self.flight_limit().saturating_sub(self.flight());
+        if lane == CONTROL && self.screen {
+            flight = flight.max(CONTROL_FLIGHT.saturating_sub(self.lanes[CONTROL].flight));
+        }
+        (self.tokens.max(0.0) as usize).min(self.burst_bytes().saturating_sub(self.lanes[lane].queued)).min(flight)
     }
     /// Whether a pass may encode another cell for `lane`; `media` then
     /// decides whether it fits.
@@ -720,8 +728,7 @@ mod flow_tests {
         assert!(!flow.input_limited);
         flow.flush_with_clock(SCREEN, &mut Vec::new(), true, || later).unwrap();
         let queue = &flow.lanes[SCREEN].inflight;
-        assert_eq!(queue.len(), 8);
-        assert!(queue.iter().all(|f| f.app_limited));
+        assert!(!queue.is_empty() && queue.iter().all(|f| f.app_limited));
     }
 
     #[test]
@@ -1070,10 +1077,9 @@ pub struct Record {
     pub visible: BTreeSet<usize>,
     revealed: BTreeSet<usize>,
     pub base: BTreeMap<usize, Vec<u8>>,
+    worth: cells::Worth,
     heat: BTreeMap<usize, (u64, u8)>,
     cursor: usize,
-    // Resume at the next patch when new damage arrives faster than the link.
-    patch_cursor: usize,
     /// If the last packet used pointer priority, give queued work a turn.
     pointer_served: bool,
     /// The lane this window's frames use (lanes-v1). It moves only when
@@ -1090,9 +1096,6 @@ pub struct Record {
     partial: BTreeSet<usize>,
     // Look for motion once per damage batch, not on every pacing tick.
     check_scroll: bool,
-    try_patch: bool,
-    // Sender-only position hints for repeated patterns.
-    origins: Vec<u32>,
     // A small repaint can be the first part of the next scroll.
     scroll_until: Option<Instant>,
     /// A reused ID must be present again before either lane sends its pixels.
@@ -1159,17 +1162,15 @@ impl Record {
             visible: BTreeSet::new(),
             revealed: BTreeSet::new(),
             base: BTreeMap::new(),
+            worth: cells::Worth::default(),
             heat: BTreeMap::new(),
             cursor: 0,
-            patch_cursor: 0,
             pointer_served: false,
             lane: CONTROL,
             last: [0; 2],
             batch: None,
             partial: BTreeSet::new(),
             check_scroll: false,
-            try_patch: true,
-            origins: Vec::new(),
             scroll_until: None,
             wait_scene: 0,
             video_scene: 0,
@@ -1249,6 +1250,7 @@ pub struct WindowStream {
     rotate: usize,
     pub(crate) cache_limit: usize,
     pub stats: Stats,
+    pace: cells::Pace,
     video: video::Video,
 }
 
@@ -1312,6 +1314,7 @@ impl WindowStream {
             rotate: 0,
             cache_limit,
             stats: Stats::default(),
+            pace: cells::Pace::default(),
             video: video::Video::default(),
         }
     }
@@ -1329,7 +1332,6 @@ impl WindowStream {
         };
         let cols = usize::from(window.signature.width).div_ceil(64);
         rec.check_scroll = true;
-        rec.try_patch = true;
         rec.motion.damage_tick = self.video.enabled.then_some(tick);
         if rec.pointer_served && rec.dirty.is_disjoint(&rec.visible) {
             rec.pointer_served = false;
@@ -1377,7 +1379,6 @@ impl WindowStream {
             if let Some(r) = self.records.get_mut(&key) {
                 r.dirty.insert(t);
                 r.base.remove(&t);
-                r.try_patch = true;
                 r.drop_batch();
             }
         }
@@ -1437,7 +1438,6 @@ impl WindowStream {
                     * usize::from(r.signature.height).div_ceil(32),
             );
             r.base.clear();
-            r.try_patch = true;
             r.drop_batch();
         }
     }
@@ -1533,7 +1533,6 @@ impl WindowStream {
                     })
                     .collect();
                 r.revealed.extend(visible.difference(&r.visible));
-                r.try_patch = true;
                 r.revealed.retain(|t| visible.contains(t));
                 r.visible = visible;
             }
@@ -1707,22 +1706,6 @@ impl WindowStream {
                 let cols = usize::from(w.signature.width).div_ceil(64);
                 (mouse.1 - w.y) as usize / 32 * cols + (mouse.0 - w.x) as usize / 64
             });
-            let mut pass = patch::Pass {
-                window: w,
-                format,
-                flow,
-                stats: &mut self.stats,
-                tick,
-                now,
-                deadline,
-                pointer,
-            };
-            if rec.try_patch && (ready.len() >= 24 || copied && ready.len() >= 8) && pass.flow.open(lane) {
-                if !pass.send(rec, &ready)? {
-                    continue 'windows;
-                }
-                ready.retain(|t| rec.dirty.contains(t));
-            }
             let limit_hot = rec.limit_hot(w);
             let priority = |t: usize| {
                 let r = w.tile_rect(t).offset(w.x, w.y);
@@ -1744,18 +1727,23 @@ impl WindowStream {
                 )
             };
             ready.sort_by_key(|&t| priority(t));
-            let priorities: Vec<_> = ready.iter().map(|&t| priority(t).0).collect();
-            for (t, pr) in ready.into_iter().zip(priorities) {
-                if budget.is_some_and(|limit| pass.flow.lanes[SCREEN].flight >= limit) {
-                    continue 'windows;
-                }
-                if cpu_time() >= deadline {
-                    return Ok(());
-                }
-                if !pass.flow.open(lane) || !pass.send_cell(rec, t, pr == 2)? {
+            let steady = ready.partition_point(|&t| priority(t).0 < 2);
+            let mut pass = cells::Pass {
+                window: w,
+                format,
+                flow,
+                stats: &mut self.stats,
+                pace: &mut self.pace,
+                now,
+                deadline,
+                pointer,
+                budget,
+            };
+            for (cells, background) in [(&ready[..steady], false), (&ready[steady..], true)] {
+                if !pass.send(rec, cells, background)? {
                     // Without lanes-v1 every window shares one lane: stop,
                     // so smaller cells of later windows don't overtake.
-                    if !pass.flow.screen {
+                    if cpu_time() >= deadline || !pass.flow.screen {
                         return Ok(());
                     }
                     continue 'windows;

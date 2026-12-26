@@ -4,6 +4,7 @@ use rdehost::{
     window::{Rect, Window},
 };
 use rdproto::{
+    cells,
     scene::{self, Entry},
     tile, wire as protocol,
 };
@@ -43,6 +44,25 @@ mod tests {
 fn rgb565(q: u8) -> [u8; 2] {
     let [r, g, b] = color::expand332(q);
     color::rgb(r, g, b).to_le_bytes()
+}
+
+/// Whether a packet has many cells in it.
+fn joint(p: &protocol::Packet) -> bool {
+    p.kind == protocol::WINDOW_TILE && p.payload[16] == cells::TAG
+}
+
+/// The cells a packet writes, given those the viewer has.
+fn cells_of(p: &protocol::Packet, w: &Window, format: PixelFormat, base: &std::collections::BTreeMap<usize, Vec<u8>>) -> Vec<usize> {
+    assert_eq!(p.kind, protocol::WINDOW_TILE);
+    let field = |i| usize::from(protocol::u16_at(&p.payload, i));
+    let (x, y, height) = (field(8), field(10), field(14));
+    if !joint(p) {
+        return vec![y / 32 * usize::from(w.signature.width).div_ceil(64) + x / 64];
+    }
+    assert_eq!((x, field(12)), (0, w.signature.width.into()));
+    let shape = cells::Shape { width: w.signature.width.into(), height: w.signature.height.into(), format, alpha: w.signature.alpha };
+    let cells = cells::decode(&p.payload[17..], shape, y / 32..(y + height).div_ceil(32), |t| base.get(&t).cloned()).unwrap();
+    cells.into_iter().map(|(t, _)| t).collect()
 }
 
 fn low_pixels(window: &Window) -> Vec<u8> {
@@ -211,7 +231,7 @@ impl Harness {
 }
 
 #[test]
-fn first_patch_reaches_the_pointer_even_when_it_is_in_the_last_group() {
+fn the_first_packet_begins_at_the_pointer() {
     let mut h = Harness::new();
     h.add(1, -32, 25, 1408, 704, [0, 0, 224, 255], false);
     h.windows[0].focused = true;
@@ -223,22 +243,21 @@ fn first_patch_reaches_the_pointer_even_when_it_is_in_the_last_group() {
     let mut parser = protocol::Parser::default();
     assert_eq!(parser.feed(&mut input).unwrap().unwrap().kind, protocol::SCENE);
     let first = parser.feed(&mut input).unwrap().unwrap();
-    assert_eq!(first.kind, protocol::WINDOW_TILE);
-    assert_eq!(first.payload[16], rdproto::patch::TAG);
-    let field = |i| i32::from(protocol::u16_at(&first.payload, i));
-    let rect = Rect::new(field(8), field(10), field(12), field(14)).offset(-32, 25);
+    assert!(joint(&first));
+    let sent = cells_of(&first, &h.windows[0], PixelFormat::Rgb332, &Default::default());
+    assert!(sent.len() > 16);
+    let rect = h.windows[0].tile_rect(sent[0]).offset(-32, 25);
     assert!(rect.contains(Rect::new(1280, 660, 1, 1)), "{rect:?}");
 }
 
 #[test]
-fn a_photo_under_the_pointer_does_not_wait_for_unrelated_text_patches() {
+fn a_photo_under_the_pointer_goes_before_the_rest() {
     let mut h = Harness::new();
     h.add(1, 0, 0, 1280, 768, [0, 0, 0, 255], false);
     h.viewport = h.windows[0].bounds();
     h.stream.pixel_format = PixelFormat::Rgb565;
     let w = &mut h.windows[0];
     w.focused = true;
-    // Too many colours for a shared palette.
     for (i, pixel) in Arc::make_mut(&mut w.pixels).chunks_exact_mut(2).enumerate() {
         if i % 1280 >= 1216 && i / 1280 >= 736 {
             pixel.copy_from_slice(&(i as u16).to_le_bytes());
@@ -251,43 +270,43 @@ fn a_photo_under_the_pointer_does_not_wait_for_unrelated_text_patches() {
     let mut parser = protocol::Parser::default();
     let scene = parser.feed(&mut input).unwrap().unwrap();
     let first = parser.feed(&mut input).unwrap().unwrap();
-    assert_eq!(first.kind, protocol::WINDOW_TILE);
-    assert_eq!((protocol::u16_at(&first.payload, 8), protocol::u16_at(&first.payload, 10)), (1216, 736));
+    let sent = cells_of(&first, &h.windows[0], PixelFormat::Rgb565, &Default::default());
+    assert_eq!(h.windows[0].tile_rect(sent[0]), Rect::new(1216, 736, 64, 32));
     assert_eq!(h.stream.stats.window_tile_bytes as usize, bytes.len() - 16 - scene.payload.len());
 }
 
 #[test]
-fn repeated_damage_under_the_pointer_does_not_starve_later_patches() {
+fn repeated_damage_under_the_pointer_does_not_starve_other_cells() {
     let mut h = Harness::new();
-    h.add(1, 0, 0, 3072, 32, [0, 0, 0, 255], false);
+    h.add(1, 0, 0, 640, 32, [0, 0, 0, 255], false);
     h.stream.pixel_format = PixelFormat::Rgb565;
     h.windows[0].focused = true;
     h.viewport = h.windows[0].bounds();
     let mut seen = BTreeSet::new();
-    let mut allowance = 8192;
-    for pass in 0..8 {
-        if pass > 0 {
-            h.change(1, [0, 0, pass * 32, 255]);
+    let mut seed = 5u32;
+    for pass in 0..24 {
+        // Noise, of which one pass sends a cell or two.
+        let w = &mut h.windows[0];
+        for byte in Arc::make_mut(&mut w.pixels) {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (seed >> 24) as u8;
         }
-        h.flow.tokens = allowance as f64;
-        h.stream.media(&h.windows, h.viewport, (20, 20), h.tick, &mut h.flow, Instant::now()).unwrap();
+        h.stream.pixels_changed(w, w.bounds(), pass * 10);
+        let base = h.stream.records.get(&1).map(|r| r.base.clone()).unwrap_or_default();
+        h.flow.tokens = 8192.0;
+        h.stream.media(&h.windows, h.viewport, (20, 20), pass * 10, &mut h.flow, Instant::now()).unwrap();
         let mut bytes = Vec::new();
         h.flow.flush(CONTROL, &mut bytes, false).unwrap();
         let mut input = bytes.as_slice();
         let mut parser = protocol::Parser::default();
-        if pass == 0 {
-            assert_eq!(parser.feed(&mut input).unwrap().unwrap().kind, protocol::SCENE);
-            // Three equal-sized patches. Subsequent passes can admit just one.
-            allowance = (input.len() / 3).max(64);
-        } else {
-            let p = parser.feed(&mut input).unwrap().unwrap();
-            assert_eq!(p.kind, protocol::WINDOW_TILE);
-            assert!(input.is_empty());
-            seen.insert(protocol::u16_at(&p.payload, 8) / rdproto::patch::WIDTH as u16);
+        while let Some(p) = parser.feed(&mut input).unwrap() {
+            if p.kind == protocol::WINDOW_TILE {
+                seen.extend(cells_of(&p, &h.windows[0], PixelFormat::Rgb565, &base));
+            }
         }
         h.flow.applied(CONTROL, h.flow.lanes[CONTROL].sequence, Instant::now()).unwrap();
     }
-    assert_eq!(seen, BTreeSet::from([0, 1, 2]));
+    assert_eq!(seen, (0..10).collect());
 }
 
 #[test]
@@ -844,7 +863,7 @@ fn admission_failure_preserves_the_last_sent_base() {
     h.flow.lanes[CONTROL].flight = 0;
     h.trace.clear();
     h.advance(4);
-    assert_eq!(h.trace.len(), h.windows[0].tile_count());
+    assert_eq!(h.trace.len(), 1);
     assert_eq!(h.pixel(0, 0), [255, 0, 0, 255]);
 }
 
@@ -931,10 +950,10 @@ fn lanes_send_a_focused_echo_on_control_bulk_on_screen_and_resend_after_a_reset(
     };
     let first = pass(&mut flow, &mut stream, &windows);
     // The SCENE and the focused window's four cells go on control.
-    assert_eq!(flow.lanes[CONTROL].sequence, 5);
+    assert_eq!(flow.lanes[CONTROL].sequence, 2);
     assert_eq!(flow.lanes[SCREEN].sequence, 1);
     assert_eq!(stream.records[&2].base.len(), 32);
-    assert_eq!(first[SCREEN][16 + 16], rdproto::patch::TAG);
+    assert_eq!(first[SCREEN][16 + 16], cells::TAG);
     for lane in [CONTROL, SCREEN] {
         let seq = flow.lanes[lane].sequence;
         flow.applied(lane, seq, now).unwrap();
@@ -951,10 +970,10 @@ fn lanes_send_a_focused_echo_on_control_bulk_on_screen_and_resend_after_a_reset(
     assert_eq!(flow.lanes[SCREEN].sequence, 1);
     let mut parser = protocol::Parser::default();
     let mut input = again[SCREEN].as_slice();
-    while let Some(p) = parser.feed(&mut input).unwrap() {
-        assert_eq!(p.kind, protocol::WINDOW_TILE);
-        assert_eq!(p.payload[16] & 2, 0, "a replacement, not XOR");
-    }
+    // Nothing of it leans on what the viewer may lack.
+    let sent: Vec<_> = std::iter::from_fn(|| parser.feed(&mut input).unwrap())
+        .flat_map(|p| cells_of(&p, &windows[0], PixelFormat::Rgb332, &Default::default())).collect();
+    assert_eq!(sent.len(), 32);
 }
 
 #[test]
@@ -995,15 +1014,15 @@ fn lanes_move_a_window_only_after_its_previous_lane_is_acknowledged() {
         }
         tiles
     };
-    assert_eq!(pass(&mut flow, true, [0, 0, 224, 255]), [4, 0]);
+    assert_eq!(pass(&mut flow, true, [0, 0, 224, 255]), [1, 0]);
     assert_eq!(pass(&mut flow, false, [0, 224, 0, 255]), [0, 0]);
     flow.applied(CONTROL, flow.lanes[CONTROL].sequence, now)
         .unwrap();
-    assert_eq!(pass(&mut flow, false, [224, 0, 0, 255]), [0, 4]);
+    assert_eq!(pass(&mut flow, false, [224, 0, 0, 255]), [0, 1]);
     assert_eq!(pass(&mut flow, true, [224, 224, 0, 255]), [0, 0]);
     flow.applied(SCREEN, flow.lanes[SCREEN].sequence, now)
         .unwrap();
-    assert_eq!(pass(&mut flow, true, [0, 224, 224, 255]), [4, 0]);
+    assert_eq!(pass(&mut flow, true, [0, 224, 224, 255]), [1, 0]);
 }
 
 #[test]
@@ -1034,7 +1053,7 @@ fn lanes_busy_window_drains_control_then_sends_its_latest_pixels_on_screen() {
     fill(&mut window, [0, 0, 224, 255]);
     pass(&mut stream, &mut flow, &window, 0);
     let last_control = flow.lanes[CONTROL].sequence;
-    assert_eq!(last_control, 17);
+    assert_eq!(last_control, 2);
     flow.screen = true;
     for tick in 1..=20 {
         fill(&mut window, [0, (tick * 8) as u8, 0, 255]);
@@ -1047,7 +1066,7 @@ fn lanes_busy_window_drains_control_then_sends_its_latest_pixels_on_screen() {
     flow.applied(CONTROL, last_control, now).unwrap();
     pass(&mut stream, &mut flow, &window, 21);
     assert_eq!(flow.lanes[CONTROL].sequence, last_control);
-    assert_eq!(flow.lanes[SCREEN].sequence, 16);
+    assert_eq!(flow.lanes[SCREEN].sequence, 1);
     let record = &stream.records[&1];
     assert_eq!(record.lane, SCREEN);
     assert!(record.dirty.is_empty());
@@ -1093,7 +1112,7 @@ fn lanes_three_changed_cells_among_unchanged_damage_choose_control() {
     assert_eq!(stream.records[&1].dirty, BTreeSet::from([0, 6, 24]));
     flow.applied(SCREEN, 1, now).unwrap();
     pass(&mut stream, &mut flow, &window);
-    assert_eq!(flow.lanes[CONTROL].sequence, 4);
+    assert_eq!(flow.lanes[CONTROL].sequence, 2);
     assert_eq!(flow.lanes[SCREEN].sequence, 1);
     assert_eq!(stream.records[&1].lane, CONTROL);
     assert_eq!(stream.stats.unchanged_tiles, 22);
@@ -1173,8 +1192,8 @@ fn lanes_partial_frame_reset_repairs_pixels_with_replacements() {
     assert_eq!(canvas.windows[&1].raw, low_pixels(&window));
 }
 
-// From the T2 review: a dropped lane's late XOR frames must not apply over
-// the replacements, which here go on control.
+// From the T2 review: a dropped lane's late frames must not apply over the
+// replacements, which here go on control.
 #[test]
 fn lanes_reset_sends_lane_closed_before_any_replacement() {
     use rdehost::delivery::SCREEN;
@@ -1183,9 +1202,8 @@ fn lanes_reset_sends_lane_closed_before_any_replacement() {
     let mut flow = Flow::new(10_000_000, 4 << 20, now);
     flow.screen = true;
     let mut stream = WindowStream::new(protocol::CACHE_BYTES);
-    // Six cells in a row, noisy so XOR deltas stay small.
+    // Six cells of noise in a row.
     let mut w = Window::new(1, 384, 32, false);
-    w.focused = true;
     let mut seed = 12345u32;
     w.pixels = Arc::new(
         (0..384 * 32)
@@ -1246,7 +1264,7 @@ fn lanes_reset_sends_lane_closed_before_any_replacement() {
     };
     let (mut early_closed, mut late_closed) = (false, false);
     let first = pass(&mut flow, &mut stream, &windows);
-    assert_eq!(first[SCREEN].len(), 6);
+    assert!(!first[SCREEN].is_empty());
     for (m, closed) in [
         (&mut early, &mut early_closed),
         (&mut late, &mut late_closed),
@@ -1258,48 +1276,49 @@ fn lanes_reset_sends_lane_closed_before_any_replacement() {
         let s = flow.lanes[lane].sequence;
         flow.applied(lane, s, now).unwrap();
     }
-    // A small change in every cell: six XOR deltas on the screen lane.
-    let mut px = (*windows[0].pixels).clone();
-    for c in 0..6 {
-        px[(c * 64 + 5) * 2] ^= 0xff;
-        px[(c * 64 + 5) * 2 + 1] ^= 0xff;
+    // A small change in four cells, then in the last two, which learn from
+    // their neighbours.
+    let mut second = Vec::new();
+    for cells in [0..4, 4..6] {
+        for c in cells {
+            for byte in &mut Arc::make_mut(&mut windows[0].pixels)[(c * 64 + 5) * 2..][..2] {
+                *byte ^= 0xff;
+            }
+        }
+        stream.pixels_changed(&windows[0], Rect::new(0, 0, 384, 32), 1);
+        let [_, screen] = pass(&mut flow, &mut stream, &windows);
+        second.push(screen);
     }
-    windows[0].pixels = Arc::new(px);
-    stream.pixels_changed(&windows[0], Rect::new(0, 0, 384, 32), 1);
-    let second = pass(&mut flow, &mut stream, &windows);
-    assert_eq!(second[SCREEN].len(), 6);
-    assert!(
-        second[SCREEN].iter().all(|p| p.payload[16] & 2 != 0),
-        "XOR deltas"
-    );
-    // Four arrive; two are stuck in the stalled lane, which is dropped.
+    assert_eq!(second.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+    let (arrived, stuck) = (&second[0], &second[1]);
+    // The first arrive; the others are stuck in the stalled lane, which is dropped.
     for (m, closed) in [
         (&mut early, &mut early_closed),
         (&mut late, &mut late_closed),
     ] {
-        feed(m, SCREEN, &second[SCREEN][..4], closed);
+        feed(m, SCREEN, arrived, closed);
     }
-    flow.applied(SCREEN, second[SCREEN][3].seq, now).unwrap();
+    flow.applied(SCREEN, arrived[0].seq, now).unwrap();
     let cells = flow.reset_screen(1, false);
     assert_eq!(cells.len(), 2);
     stream.screen_reset(&cells);
     let third = pass(&mut flow, &mut stream, &windows);
     // Control: LANE first, then the two replacements.
-    let kinds: Vec<_> = third[CONTROL].iter().map(|p| p.kind).collect();
-    assert_eq!(
-        kinds,
-        [protocol::LANE, protocol::WINDOW_TILE, protocol::WINDOW_TILE]
-    );
+    assert_eq!(third[CONTROL][0].kind, protocol::LANE);
     assert_eq!(
         protocol::object(&third[CONTROL][0].payload).unwrap()["closed"],
         1
     );
-    assert!(third[CONTROL][1..].iter().all(|p| p.payload[16] & 2 == 0));
+    // It leans only on the cells that arrived.
+    let kept = &stream.records[&1].base;
+    let known = kept.iter().filter(|(t, _)| **t < 4).map(|(&t, raw)| (t, raw.clone())).collect();
+    let again: Vec<_> = third[CONTROL][1..].iter().flat_map(|p| cells_of(p, &windows[0], PixelFormat::Rgb332, &known)).collect();
+    assert_eq!(again, [4, 5]);
     // The lane's leftovers arrive before LANE, or after it and are ignored.
-    feed(&mut early, SCREEN, &second[SCREEN][4..], &mut early_closed);
+    feed(&mut early, SCREEN, stuck, &mut early_closed);
     feed(&mut early, CONTROL, &third[CONTROL], &mut early_closed);
     feed(&mut late, CONTROL, &third[CONTROL], &mut late_closed);
-    feed(&mut late, SCREEN, &second[SCREEN][4..], &mut late_closed);
+    feed(&mut late, SCREEN, stuck, &mut late_closed);
     for m in [&early, &late] {
         assert_eq!(m.windows[&1].raw, low_pixels(&windows[0]));
     }
@@ -1710,7 +1729,7 @@ fn check_raster(h: &Harness) {
 }
 
 #[test]
-fn raster_scroll_uses_a_palette_for_the_exposed_strip() {
+fn raster_scroll_leaves_only_the_exposed_strip_to_code() {
     let mut h = Harness::new();
     h.stream.draw = true;
     h.canvas.draw = true;
@@ -1733,11 +1752,9 @@ fn raster_scroll_uses_a_palette_for_the_exposed_strip() {
     h.stream.pixels_changed(w, w.bounds(), h.tick);
     h.advance(6);
     assert_eq!(h.trace[0].kind, rdproto::draw::KIND);
-    assert_eq!(h.trace.len(), 6, "one COPY batch and five edge cells");
-    for packet in &h.trace[1..] {
-        assert_eq!(packet.kind, protocol::WINDOW_TILE);
-        assert_ne!(packet.payload[16] & 4, 0);
-    }
+    assert_eq!(h.trace.len(), 2, "one COPY batch and the cells at the edge");
+    // Seventeen rows of coin flips.
+    assert!(joint(&h.trace[1]) && h.trace[1].payload.len() < 320 * 17 / 8 * 5 / 4, "{} bytes", h.trace[1].payload.len());
     check_raster(&h);
 }
 
@@ -1928,7 +1945,7 @@ fn raster_scroll_keeps_one_cursor_repaint_off_congested_or_stalled_lanes() {
 }
 
 #[test]
-fn sparse_patches_skip_unread_and_occluded_cells_and_leave_exact_delta_bases() {
+fn joint_packets_skip_unread_and_occluded_cells_and_leave_exact_delta_bases() {
     for (format, alpha) in [(PixelFormat::Rgb332, false), (PixelFormat::Rgb565, true)] {
         let mut h = Harness::new();
         h.stream.pixel_format = format;
@@ -1943,7 +1960,7 @@ fn sparse_patches_skip_unread_and_occluded_cells_and_leave_exact_delta_bases() {
             if i % 13 == 0 { p.fill(255); }
         }
         h.advance(12);
-        assert!(h.trace.iter().any(|p| p.kind == protocol::WINDOW_TILE && matches!(p.payload[16], rdproto::patch::TAG | rdproto::patch::pattern::TAG)));
+        assert!(h.trace.iter().any(joint));
         for t in [0, 1, 5] {
             assert!(h.stream.records[&1].dirty.contains(&t));
             assert!(!h.stream.records[&1].base.contains_key(&t));
@@ -1959,13 +1976,14 @@ fn sparse_patches_skip_unread_and_occluded_cells_and_leave_exact_delta_bases() {
         h.stream.pixels_changed(w, Rect::new(128, 65, 1, 1), h.tick);
         h.trace.clear();
         h.advance(4);
-        assert!(h.trace.iter().any(|p| p.kind == protocol::WINDOW_TILE && p.payload[16] & 2 != 0));
+        let bytes: usize = h.trace.iter().map(|p| p.payload.len()).sum();
+        assert!(h.trace.len() == 1 && bytes < 120, "one pixel took {bytes} bytes");
         check_raster(&h);
     }
 }
 
 #[test]
-fn patch_admission_and_screen_loss_preserve_all_dependencies() {
+fn admission_and_screen_loss_preserve_all_dependencies() {
     use rdehost::delivery::SCREEN;
     let mut h = Harness::new();
     h.add(1, 0, 0, 320, 192, [0, 0, 0, 255], false);
@@ -1990,7 +2008,7 @@ fn patch_admission_and_screen_loss_preserve_all_dependencies() {
     h.flow.flush(SCREEN, &mut sent, false).unwrap();
     let mut input = sent.as_slice();
     let p = protocol::Parser::default().feed(&mut input).unwrap().unwrap();
-    assert!(matches!(p.payload[16], rdproto::patch::TAG | rdproto::patch::pattern::TAG));
+    assert!(joint(&p));
     h.canvas.apply_lane(1, p).unwrap();
     let pending = h.flow.reset_screen(1, false);
     assert!(!pending.is_empty());
@@ -2055,7 +2073,7 @@ fn typing_holds_background_repaints_without_deferring_an_echo_or_advancing_bases
 }
 
 #[test]
-fn shaded_text_repaints_use_bounded_patches_and_replay_without_font_commands() {
+fn shaded_text_repaints_use_bounded_packets_and_replay_without_font_commands() {
     let mut h = Harness::new();
     h.stream.pixel_format = PixelFormat::Rgb565;
     h.canvas.profile = protocol::Profile::Medium;
@@ -2071,18 +2089,16 @@ fn shaded_text_repaints_use_bounded_patches_and_replay_without_font_commands() {
     }
     h.advance(40);
     check_raster(&h);
-    let patches: Vec<_> = h.trace.iter().filter(|p| {
-        p.kind == protocol::WINDOW_TILE && matches!(p.payload[16], rdproto::patch::TAG | rdproto::patch::pattern::TAG)
-    }).collect();
-    assert!(!patches.is_empty());
-    for packet in patches {
+    let packets: Vec<_> = h.trace.iter().filter(|p| joint(p)).collect();
+    assert!(!packets.is_empty());
+    for packet in packets {
         assert!(packet.payload.len() + 16 <= 8192);
     }
     assert!(!h.trace.iter().any(|p| p.kind == rdproto::draw::KIND));
 }
 
 #[test]
-fn repeated_shaded_patterns_reuse_only_verified_sources_and_survive_a_lane_reset() {
+fn shaded_patterns_learn_from_the_old_page_and_survive_a_lane_reset() {
     use rdehost::delivery::SCREEN;
     let mut h = Harness::new();
     h.stream.pixel_format = PixelFormat::Rgb565;
@@ -2092,9 +2108,8 @@ fn repeated_shaded_patterns_reuse_only_verified_sources_and_survive_a_lane_reset
         let w = &mut h.windows[0];
         for (y, row) in Arc::make_mut(&mut w.pixels).chunks_exact_mut(w.stride).enumerate() {
             for (x, pixel) in row.chunks_exact_mut(2).enumerate() {
-                let dx = (x + shift) % 10;
-                let dy = y % 15;
-                let shade = if dx < 6 && dy < 11 { 1 + dx + dy * 6 } else { 0 };
+                let (dx, dy) = ((x + shift) % 10, y % 15);
+                let shade = if dx < 6 && dy < 11 { 1 + dx * 97 + dy * 6151 } else { 0 };
                 pixel.copy_from_slice(&(shade as u16).to_le_bytes());
             }
         }
@@ -2103,34 +2118,25 @@ fn repeated_shaded_patterns_reuse_only_verified_sources_and_survive_a_lane_reset
     repaint(&mut h, 0);
     h.advance(32);
     check_raster(&h);
+    let first: usize = h.trace.iter().filter(|p| p.kind == protocol::WINDOW_TILE).map(|p| p.payload.len()).sum();
     h.canvas.lane_token = Some("test".into());
     h.flow.screen = true;
     repaint(&mut h, 2);
     h.flow.tokens = 8192.0;
-    h.stream.media(&h.windows, h.viewport, (0,0), h.tick, &mut h.flow, Instant::now()).unwrap();
+    h.stream.media(&h.windows, h.viewport, (0, 0), h.tick, &mut h.flow, Instant::now()).unwrap();
     let mut sent = Vec::new();
     h.flow.flush(SCREEN, &mut sent, false).unwrap();
+    assert!(sent.len() * 2 < first, "the page moved over took {} bytes, the first {first}", sent.len());
     let mut input = sent.as_slice();
     let mut parser = protocol::Parser::default();
-    let mut borrowed = false;
     while let Some(packet) = parser.feed(&mut input).unwrap() {
-        let data = &packet.payload;
-        if packet.kind == protocol::WINDOW_TILE && data[16] == rdproto::patch::pattern::TAG {
-            let (w,h) = (protocol::u16_at(data,12) as usize, protocol::u16_at(data,14) as usize);
-            let _ = rdproto::patch::decode_patterns(&data[17..],w,h,2,&mut |_,_,_,_| {
-                borrowed = true;
-                None
-            });
-        }
         h.canvas.apply_lane(1, packet).unwrap();
     }
-    assert!(borrowed, "the second page should reuse old window pixels");
     let pending = h.flow.reset_screen(1, false);
     h.stream.screen_reset(&pending);
     repaint(&mut h, 5);
     h.advance(32);
     check_raster(&h);
-    // Locations recorded for the previous page now contain unrelated pixels.
     fill(&mut h.windows[0], [0, 0, 224, 255]);
     h.stream.pixels_changed(&h.windows[0], h.windows[0].bounds(), h.tick);
     h.advance(32);
@@ -2173,7 +2179,7 @@ fn a_busy_background_window_can_send_an_incompressible_cell() {
 }
 
 #[test]
-fn hot_cells_still_share_a_patch_without_bypassing_the_background_allowance() {
+fn hot_cells_still_share_a_packet_without_bypassing_the_background_allowance() {
     let mut h = Harness::new();
     h.add(1, 0, 0, 320, 192, [0, 0, 0, 255], false);
     h.advance(12);
@@ -2196,7 +2202,7 @@ fn hot_cells_still_share_a_patch_without_bypassing_the_background_allowance() {
     let mut data = sent.as_slice();
     let packet = protocol::Parser::default().feed(&mut data).unwrap().unwrap();
     assert!(data.is_empty());
-    assert_eq!(packet.payload[16], rdproto::patch::TAG);
+    assert!(joint(&packet));
     h.canvas.apply(packet).unwrap();
     check_raster(&h);
 }

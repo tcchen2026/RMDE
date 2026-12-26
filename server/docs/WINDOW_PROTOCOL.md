@@ -270,7 +270,7 @@ names it doesn't know. Defined so far:
     except bulk pixels: HELLO, COMMAND, REPLY, PING, PONG, APPLIED,
     CLIPBOARD, DESKTOP, IME, CURSOR and SCENE, plus **interactive updates**:
     small updates of the focused window (normally a pass with at most
-    four changed cells). After a scroll COPY or sparse patch on the
+    four changed cells). After a scroll COPY or a larger update on the
     screen lane, the next small repaint can follow on that lane while
     it is idle or still carrying unacknowledged pixels for this window.
     Up to 1 KiB from another window can also remain in flight if the
@@ -492,10 +492,10 @@ Descriptor `!IIHHHHB` (17 bytes):
 `window_id, content_epoch, x, y, width, height, encoding`
 
 Coordinates are surface-local. x%64 == 0, y%32 == 0. Encodings 0 through
-7 cover one edge-clipped 64×32 cell. Encodings 8 and 9 cover a sparse set of
-whole cells. Reject all other values. Every desktop viewer implements all
-ten encodings. Source damage management remains 64×64. One cell takes up
-to 4096 decoded bytes for RGB332 with alpha and 6144 for RGB565 with alpha.
+7 cover one edge-clipped 64×32 cell. Encoding 8 covers any number of whole
+cells. Reject all other values. Source damage management remains 64×64.
+One cell takes up to 4096 decoded bytes for RGB332 with alpha and 6144 for
+RGB565 with alpha.
 
 **Single cells (0 through 7).** Bit 0 selects an independent LZ4 block. Bit 1 selects XOR against
 this cell's previously committed canonical bytes. Bit 2 selects a palette
@@ -520,73 +520,13 @@ be exactly `ceil(width * height * bits / 8)`. Count 1 fills the cell and
 requires no index bytes and bit 0 clear. The decoder validates and expands
 the whole tile before applying XOR or writing to the window.
 
-**Sparse replacement (8).** Width is 1 through 1024 and height is 1
-through 512. The rectangle fits the window. Its right and bottom edges
-must lie on cell boundaries or the corresponding window edges. A big-endian
-u32 gives the exact uncompressed length, 1 through 131072. One independent
-LZ4 block follows. The decoded bytes contain these fields in order.
-
-1. A u8 colour count from 1 through 128 and that many complete canonical
-   pixels, including alpha when present. The first is the background.
-2. A nonempty cell bitmap, one bit per cell in row-major order, starting
-   at the low bit of the first byte. Its size is
-   `ceil(ceil(width/64) * ceil(height/32) / 8)` bytes. Unused bits
-   must be zero. An unset cell keeps all previous bytes and validity.
-3. For counts up to four, one mask per remaining colour in palette order.
-   For counts above four, one shared foreground mask. Each begins with a
-   big-endian u16 band count. Bands follow from top to bottom with
-   disjoint row ranges within each mask. Each band has a `!HHHB`
-   header giving patch-local x, y, width and height. It fits inside the
-   patch, has positive width and is 1 to 16 rows high. Each column from
-   left to right contributes `ceil(height/8)` bytes, low byte first.
-   Bit 0 marks the top pixel. Unused high bits must be zero.
-4. For counts above four, each band's column masks are immediately
-   followed by one u8 palette index per set bit, before the next band.
-   Visit columns left to right and set bits top to bottom. Each index
-   must be at least 1 and strictly below the colour count. This lets
-   shaded text keep the exact coverage values produced by its toolkit.
-
-Start with background, then paint set mask bits in order. Later colours
-take precedence. Only selected cells receive pixels. Check the entire
-block, including band lengths, padding and absence of trailing data,
-before changing any cache. Each selected cell becomes a valid XOR base.
-One APPLIED covers the packet. Loss of an unacknowledged screen packet
-invalidates all its selected cells at the host.
-
-**Pattern patch (9).** Use the same rectangle, length cap, independent
-LZ4 block, palette and cell bitmap as encoding 8. Replace the colour masks
-with a packet-local list of definitions followed by placement bands.
-All multibyte integers below are big-endian.
-
-- A u16 gives the number of definitions, 1 through 256. Their numbers
-  start at zero. Each definition starts with a size byte and a kind byte.
-  The high nibble of the size is width minus one and the low nibble is
-  height minus one. Both dimensions range from 1 through 16.
-- Kind 0 carries one u8 palette index per pixel, row-major, including
-  background pixels. Every index must be below the palette count.
-- Kind 1 carries two u16 values, x and y in window coordinates. Read
-  the whole rectangle of that size from the same window's canonical
-  pixels **before any part of this packet is written**. The source must
-  fit the window, every touched cell must have a valid base and every
-  source pixel must appear in the palette. Reject any other kind.
-- One or more bands follow until the end of the block. A `!HBH`
-  header gives the patch-local top, height (1 through 16) and number of
-  placements (1 through patch width). Bands fit the patch and have
-  disjoint, increasing row ranges.
-- Each placement is `!HB`. The top 12 bits of the u16 give the horizontal
-  gap from the previous placement's right edge or from the patch's left
-  edge for the first one. The low four bits give the offset down from the
-  band top. The u8 selects a definition. Placements must fit the band
-  and patch. All other pixels start at palette index zero. Only selected
-  cells are committed after validation.
-
-The host uses up to 1024 four-byte position hints per window. It verifies
-each candidate against the current delivery bases byte for byte. Overwrite,
-refresh and lane loss can make a hint useless. A missing or mismatched
-source produces literal data. The viewer discards definitions after each
-packet. No font, persistent pattern table or extra synchronization is
-required on the viewer. Screen loss invalidates all unacknowledged
-destinations, as for encoding 8.
+**Joint cells (8)** are what the host sends unless its link is so fast, or its
+processor so slow, that coding them would take longer than it saves. The
+rectangle covers whole rows of cells: x is 0 and the width is the
+window's. Each selected cell gets complete new pixels. The next section
+has the coding. One APPLIED covers the packet, and it names every cell
+whose old pixels it uses, so the loss of an unacknowledged packet costs
+just the cells in it and in those that followed it on its lane.
 
 First cell update must not use XOR. Canonical bytes are not the desktop and are never
 modified by composition. Decode into an independent BGRA window cache. RGB332 uses
@@ -594,6 +534,216 @@ integer component scaling; RGB565 uses bit replication. Premultiplied RGB is cla
 quantization overshoot. Declared opaque source regions force A=255 before encoding.
 Unknown cells have an opaque gray placeholder for display, but NO valid XOR base.
 This allows visible old/placeholder imagery; it does not claim pixel accuracy.
+
+### Joint cells
+
+A small model that both sides run guesses each pixel from the pixels
+around it, from what followed the same surroundings before and from shapes
+seen earlier. The packet says where the guesses are wrong. The model
+starts afresh in every packet, but the packet can first name cells whose
+present pixels it learns from. `proto/src/cells.rs` and the test decoder
+`server/tests/reference/cells.c` implement it.
+
+The body is `!H` followed by one range-coded stream. Bits 0 to 9 of the
+word are the number of cells to write less one, bits 10 to 12 are a table
+size `B` less 11, up to 16, and the rest are zero. All arithmetic is on
+unsigned 32-bit numbers that wrap, unless it is signed; `>>` on signed
+numbers rounds down.
+
+**Bits.** The decoder starts with `code` as the first four bytes, the
+highest first, and `range` as 0xFFFFFFFF. Bytes after the end of the
+stream are zero. The stream must not have bytes left when the last cell is
+done.
+
+```
+decode(odds):                     # the odds for 1, in 65536
+    bound = (range >> 16) * odds
+    if code < bound:  bit = 1;  range = bound
+    else:             bit = 0;  code -= bound;  range -= bound
+    while range < 1 << 24:  code = code << 8 | next byte;  range <<= 8
+```
+
+An adaptive bit has a value `p` from -32768 to 32767 and a count `n` up to
+63, both zero at first. Its odds are `p + 32768`, held between 32 and
+65503. After each use, with a goal of 32767 for a 1 and -32768 for a 0,
+
+```
+p += (goal - p) * (131072 / (2 * n + 3)) >> 16;  n += 1
+```
+
+- `bit(a)` decodes with the odds of `a`, which then learns.
+- `both(a, b)` weighs a wide context `a` and a narrow one `b`. With
+  `w = 14 * n / (n + 8)` for the count of `b`, the odds are
+  `(odds(a) * (16 - w) + odds(b) * w) >> 4`, and both learn.
+- `tree(T, k)` starts from node 1 and repeats `node = 2 * node + bit(T[node])`
+  `k` times. The result is `node - (1 << k)`.
+
+Every context below has adaptive bits of its own.
+
+**Cells** are numbered row by row across the window. A list gives each as a
+step from the one before, starting from -1. `bit(back)` says whether the
+step is backwards. Then `bit(length[n])` for `n` from 0 counts the ones up
+to 16 at most, and that many bits `bit(low[i])`, from the highest `i` to 0,
+follow a leading 1 to make the size of the step.
+
+First comes the list of up to 1024 cells to learn from, with `bit(more)` = 1
+before each and 0 at the end, unless there are 1024. They must have valid
+pixels. Then follow the cells to write, each as its step and its pixels.
+Both lists use the same contexts but for `more`, stay within the rectangle and
+name no cell twice.
+
+**Pictures.** A pixel is one number: its canonical colour, plus the alpha
+shifted left by 16 bits. The decoder keeps two pictures of the
+rectangle, `old` and `now`. Each is an array of rows with 4 zeros before and
+3 after the window's pixels, below three rows of zeros. A pixel's *index*
+in this array identifies it, and `stride` is the width plus 7. All of it
+is zero at first. Learning a cell writes its pixels to both pictures.
+Writing a cell changes `now`.
+
+For the pixel at index `i`, `W` is `now[i-1]`, `WW` is `now[i-2]`, `N` is
+`now[i-stride]`, and so on. It lies on *flat ground* if `W`, `WW`, `N`, `NW` and
+`NE` are equal. Otherwise it has three hashes. With
+`part(a, b, c, k) = (a ^ rotl(b, 11) ^ rotl(c, 22)) * k`, and pixels
+written as `[dx, dy]` from this one,
+
+```
+low  = part(W, WW, 0, 0x9E3779B1) + part(N, NW, NE, 0x85EBCA77)
+mid  = low + part([-3,0], [2,-1], [0,-2], 0xC2B2AE3D) + part([1,-2], [-1,-2], 0, 0x27D4EB2F)
+high = mid + part([-4,0], [3,-1], [-2,-1], 0x165667B1) + part([2,-2], [-3,-1], [0,-3], 0xD6E8FEB9)
+hash = (h ^ h >> 15) * 0x2C1B3C6D        for each h of these
+```
+
+**Memory.**
+
+- A *table* of 2^k slots maps a hash to a pixel and a trust from 1 to 7. The
+  slot is `hash >> (32 - k)`, and it also keeps bits 3 to 7 of the hash,
+  its tag. A slot with another tag gives nothing. Storing the pixel it
+  has raises the trust by one up to 7. Storing another halves a trust of 3 or
+  more and keeps the pixel. In all other cases the new pixel takes the slot with
+  trust 1. T0, T1 and T2 have 2^B, 2^(B-1) and 2^(B-3) slots for the hashes
+  `high`, `mid` and `low`. The table of *changes* has 2^10 slots, for the
+  hash `old pixel * 0x9E3779B1`.
+- *Starts* are the pixels on flat ground that differ from `W`, in the order in
+  which they came, each with its picture.
+- *Ranks* are the latest 256 colours that surprised, zeros at first. Using a
+  colour moves it to the front, or puts it there and drops the last one.
+- A *move* leads from a pixel to another one, in one of the pictures: a
+  difference of indexes. The *newer* of two moves has the higher number:
+  twice the count of starts when it was made, plus 1 if it leads to `old`.
+  `above[x]` is the move that column `x` of the window used last. An index
+  outside the array has the pixel 0.
+
+*Remembering* a pixel `v` adds a start, if it is one. Off flat ground, it stores `v`
+in all three tables, unless T0 has `v` with trust 7 already.
+
+**Learning** goes through a cell row by row, except rows equal to the one
+above them in the same cell, in pieces of 16 pixels. It skips a piece if
+its pixels, the two before it and those above from one before to one after
+it are all equal. It remembers each other pixel as part of `old`, and if
+it differs from `W`, `N`, `NW` and `NE`, it uses the colour in the ranks.
+
+**Writing** a cell starts with `bit(picture[whether the cell before was one])`.
+Then, for each row,
+
+- `K` is 0 if the packet didn't learn the cell, 2 if the row in `old` equals
+  the row above in `now`, and otherwise 1. `H` has two bits for each of the last two rows
+  of this cell, the latest lowest: 2 for *same*, 1 for *kept*. `S` is
+  `4 * H`, plus those bits for this row of the cell before if that is
+  directly to the left, or else plus 3.
+- `both(same[K][H], same_beside[K][S])` = 1 repeats the row above.
+- If not, and `K` is 1, `both(kept[H], kept_beside[S])` = 1 keeps the row in `old`.
+- If neither, a picture's row has its pixels one by one as *shades*. Any other
+  row comes in pieces of 16 pixels. They share a move, the *turn*. It starts as the
+  move that the last column of the cell before had after this row, if that cell
+  is directly to the left, and as none if not.
+
+**A piece.** For each column, take the newer of the turn and `above[x]`.
+The guess is the pixel it leads to, or `N` without a move. `M` is 0 if no
+column has a move, 2 if all have, and otherwise 1. `G` is 1 if all guesses equal
+the pixel before the piece. `L` is 1 if the last piece in these columns turned out as
+guessed, plus 2 if the last one in the 16 columns to their left did. At the
+window's left edge those are the same columns. If
+`both(piece[2M+G], piece_near[4(2M+G)+L])` is 1, the guesses are the
+pixels, and the turn becomes `above[x]` where it is newer. Otherwise
+each pixel is decoded, remembered as part of `now`, and stored in the changes under its
+old pixel if the cell was learned.
+
+**A pixel** has up to six guesses with a trust, in this order.
+
+0. The pixel that a move leads to, trust 0. The move is the newer of the
+   turn and `above[x]`. Without either it is the *other* move, and without
+   that `above[x-1]`.
+1. The pixel that the other move leads to, trust 0, if that is newer. The other
+   move is the newest of `above[x+1]` to `above[x+6]`.
+2. On flat ground, `W` with trust 7. Elsewhere what T0 has.
+3. If the cell was learned, what the changes have for its old pixel, or else that
+   old pixel with trust 0.
+4. Off flat ground, what T1 has.
+5. Off flat ground, what T2 has.
+
+The first guess there is, number `k` with the value `g`, is tested by
+`both(first[...], first_near[...])`. For another guess, let *agree* be 0 if there is
+none, 2 if its value is `g` and otherwise 1.
+
+- `a` is agree for guess 1 if `k` is 0, and otherwise 0.
+- `t` is the first guess among 2, 4 and 5 that comes after `k`. `b` is
+  agree for it. `T` is its trust, or 0 without it, if `k` is below 2, and
+  otherwise the trust of guess `k`.
+- `c` is agree for guess 3, and 0 if `k` is 3.
+- `e` is 1 if `g` is `W`, plus 4 on flat ground, or plus 2 elsewhere if `g` is `N`.
+- `r` is 0 for `T` = 0, 1 for 1 to 3 and otherwise 2.
+- `m` is a history of these tests in this packet, with the latest in bit 0
+  and 1 for a wrong guess.
+
+The wide context is `((3k + a) * 3 + b) * 3 + r` with bit 0 of `m`, the
+narrow one `((((3k + a) * 3 + c) * 3 + b) * 8 + T) * 6 + e` with bits 0 and
+1 of `m`. After a wrong guess, each later one with a value that hasn't been
+tried is tested by `bit(later[min(tried, 3)][number][trust][bits 1 and 2 of m])`.
+Here and below `m` includes this pixel's own test.
+
+If no guess is right, or there is none, then
+
+1. on flat ground, if `W` has been tried and there are starts,
+   `bit(start[whether guess 0 had a move])` = 1 makes a new move to the start
+   that is `distance` starts before the latest one, or to the first start if
+   there are fewer;
+2. otherwise each of the old pixel, `W`, `N`, `NE` and `NW` that hasn't been tried
+   is tested by `bit(near[which][bits 1 and 2 of m][flat ground])`;
+3. otherwise `bit(ranked[bits 1 to 3 of m])` = 1 means the colour
+   `ranks[tree(rank, 8)]`;
+4. otherwise the pixel is a *surprise*. In both of these last cases the
+   colour is then used in the ranks.
+
+A pixel leaves the move behind that led to it, from guess 0 or 1 or a new
+one, in `above[x]`, or none. That is also the new turn, if there was
+a turn before or the move is newer than the one of guess 0.
+
+`distance` is `tree(length, 4)` = `n`, then `n` bits below a leading 1, less
+1. They use `bit(low[n][0])`, `bit(low[n][2 + the bit before])` and for the
+rest `bit(low[n][4])`.
+
+**Surprises and shades** give green, red and blue in turn, as differences
+from a likely value. For one channel, `smooth` is `W + N - NW` held between
+`W` and `N`. The likely value is held within the channel. The result wraps
+around in it.
+
+- For a surprise the likely value is `smooth`, plus half the difference of green for
+  red and blue, rounded down. `tree(channel[C][D], bits)` counts
+  0, -1, 1, -2, 2 and so on. `D` classes `|W - NW| + |N - NW|` of
+  green: 0, up to 2, up to 5, up to 11, or more.
+- For a shade it is the mean of `smooth` and `(2W + 2N + NE - NW + 2) >> 2`,
+  rounded up, plus half the difference of green as before. The context
+  `shade[D][E][C][P]` has `D` for the sum of `|W - NW|`, `|N - NW|`, `|N - NE|`, `|W - WW|` and `|N - NN|` of
+  green: 0, 1, up to 3, 6, 11, 20, 40, or more; `E` for the
+  difference of the channel before: 0 for none or green, 1 for 1, 2 for -1, 3 for more, 4 for less;
+  and `P` = 3p(W) + p(N), where `p` is 1 for a value below the likely one and 2 above it.
+  Its `bit(0)` = 1 means no difference. Otherwise `bit(1)` = 1 means a negative one, ones from
+  `bit(2)` on up to `bit(7)` count its size up from 1, and after six of them
+  `tree(rest, 5)` adds more. The size is at most half the channel, or one less
+  if positive.
+
+With alpha, `bit(like)` = 1 then repeats the alpha of `W`, and otherwise it is
+`tree(alpha, 8)`.
 
 ### VP8_DATA (22) and VP8_END (23)
 
@@ -693,14 +843,25 @@ On a separate screen lane, the focused window uses ordinary credit and
 pacing even during keyboard scrolling. The host checks an 8 ms thread CPU
 deadline between cells, including scroll detection.
 
-The focused window gives the cell under the pointer and its patch
-priority within their budget. Each priority packet leaves the next turn
-to the ordinary scan when work remains. The scan resumes across patches
-so repeated changes at the top of a window cannot monopolize the link.
-Sparse patches group only visible, source-ready cells.
-A patch fitting the minimum burst can wait for credit,
-with changes coalesced until admission. Larger patches can use individual
-cells when admission fails. The host uses a 16 ms media interval under
+The focused window gives the cell under the pointer and those in its
+packet priority within their budget. Each priority packet leaves the next
+turn to the ordinary scan when work remains. The scan resumes behind the
+last packet so repeated changes at the top of a window cannot monopolize
+the link.
+
+A packet of [joint cells](#joint-cells) holds up to 256 visible,
+source-ready cells and 24 KiB. With more than eight cells to send, it
+waits for credit for 4 KiB, or half a burst if that is less, and changes
+coalesce until then. It learns from the cells that it changes and from
+their nearest neighbours: at most 512, and no more than take 2 ms.
+
+In updates of more than eight cells the host measures, for each window,
+what coding a cell costs its processor and how many bytes that saves over
+a single cell. Where the link would carry those bytes sooner, it sends
+single cells instead and measures again after two seconds. The cells of a
+packet no shorter than their pixels go as single cells too.
+
+The host uses a 16 ms media interval under
 light load and 40 ms with adaptive pacing when tokens fall below 4096
 bytes or in-flight bytes reach the burst size. New damage to a focused
 window can shorten a pending 40 ms interval to 16 ms unless the window

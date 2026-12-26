@@ -24,7 +24,7 @@ an incompatible wire change requires a bump.
 RMDE maintains [`windows-v1`](../server/docs/WINDOW_PROTOCOL.md) as its
 only render mode. Keep the Rust client and host on the same mode and
 negotiate optional features through HELLO and WELCOME. Preserve native
-TEXT commands, per-window delta bases and independent LZ4 blocks.
+TEXT commands, per-window delta bases and packets that decode on their own.
 Optional [VP8 motion regions](../server/docs/WINDOW_PROTOCOL.md#vp8_data-22-and-vp8_end-23)
 keep their own reference history and finish with lossless replacements.
 The [`windows-v2` design](../server/docs/WINDOW_PROTOCOL_V2.md) and its

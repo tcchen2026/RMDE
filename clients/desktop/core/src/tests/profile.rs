@@ -169,71 +169,83 @@ fn rgb565_alpha_tiles_draw_and_xor_share_the_canonical_base() {
     assert_eq!(model.windows[&1].raw, expected);
 }
 
-#[test]
-fn sparse_patch_is_transactional_and_missing_cells_stay_unseen() {
-    use rdproto::patch;
-    let mut model = Model::default();
-    apply(&mut model, &welcome(Profile::Medium)).unwrap();
-    feed(&mut model, &mut wire::Parser::default(), &data::scene(1, 1, &[(1, 1, 0, 0, 129, 32, 1)])).unwrap();
-    let mut block = patch::Patch::new(129, 32, 3);
-    assert!(block.add(0, 0, &[123; 6144]));
-    assert!(block.add(128, 0, &[57; 96]));
-    let encoded = block.encode().unwrap();
-    let send = |m: &mut Model, seq: u32, x, w, tag, bytes: &[u8]| {
-        let mut frame = data::tile(1, 1, x, 0, w, 32, tag, bytes);
-        frame[8..12].copy_from_slice(&seq.to_be_bytes());
-        feed(m, &mut wire::Parser::default(), &frame)
-    };
-    let before = model.clone();
-    for width in [0, 61, 127, 130, 65535] {
-        assert!(send(&mut model, 2, 0, width, patch::TAG, &encoded).is_err());
-        assert_eq!(model, before);
-    }
-    assert!(send(&mut model, 2, 0, 129, patch::TAG, &encoded[..encoded.len()-1]).is_err());
-    assert_eq!(model, before);
-    send(&mut model, 2, 0, 129, patch::TAG, &encoded).unwrap();
-    let before = model.clone();
-    assert!(send(&mut model, 3, 64, 64, 2, &[0; 6144]).is_err());
-    assert_eq!(model, before);
-    send(&mut model, 3, 128, 1, 2, &[1; 96]).unwrap();
-    for row in model.windows[&1].raw.chunks_exact(129 * 3) {
-        assert_eq!(row[..64*3], [123; 64*3]);
-        assert_eq!(row[128*3..], [56; 3]);
-    }
+/// Applies joint cells of a window that is 129 by 40 pixels, whose rows of
+/// cells are `y` to `y + h`.
+fn joint(model: &mut Model, seq: u32, (x, y, w, h): (u16, u16, u16, u16), body: &[u8]) -> wire::Result<()> {
+    let mut frame = data::tile(1, 1, x, y, w, h, rdproto::cells::TAG, body);
+    frame[8..12].copy_from_slice(&seq.to_be_bytes());
+    feed(model, &mut wire::Parser::default(), &frame).map(|_| ())
 }
 
 #[test]
-fn borrowed_patterns_read_only_valid_cells_from_the_pre_patch_window() {
-    use rdproto::patch;
-    let mut model = Model::default();
-    apply(&mut model, &welcome(Profile::Medium)).unwrap();
-    feed(&mut model, &mut wire::Parser::default(), &data::scene(1, 1, &[(1, 1, 0, 0, 128, 32, 0)])).unwrap();
-    let mut first = data::tile(1, 1, 0, 0, 64, 32, 4, &[1, 31, 0]);
-    first[8..12].copy_from_slice(&2u32.to_be_bytes());
-    feed(&mut model, &mut wire::Parser::default(), &first).unwrap();
-    let mut patch = patch::Patch::new(128, 32, 2);
-    assert!(patch.add(0, 0, &[0; 4096]));
-    let mut pixels = vec![0; 4096];
-    for y in 0..10 {
-        for x in 0..8 {
-            pixels[2 * (y * 64 + x)] = 31;
-        }
-    }
-    assert!(patch.add(64, 0, &pixels));
-    let send = |m: &mut Model, x| {
-        let bytes = patch.patterns(|_, _, _, _, _| Some((x, 0))).unwrap();
-        let mut frame = data::tile(1, 1, 0, 0, 128, 32, patch::pattern::TAG, &bytes);
-        frame[8..12].copy_from_slice(&3u32.to_be_bytes());
-        feed(m, &mut wire::Parser::default(), &frame)
-    };
+fn joint_cells_change_all_they_name_or_nothing() {
+    use rdproto::{cells::{Encoder, Shape}, tile::PixelFormat};
+    let mut model = apply_fresh(&welcome(Profile::Medium));
+    feed(&mut model, &mut wire::Parser::default(), &data::scene(1, 1, &[(1, 1, 5, 6, 129, 40, 1)])).unwrap();
+    let shape = Shape { width: 129, height: 40, format: PixelFormat::Rgb565, alpha: true };
+    let whole = (0, 0, 129, 40);
+    // The first and the last cell of the upper row.
+    let flat = |v: u32| move |_: i32, _: i32, out: &mut [u32]| out.fill(v);
+    let paint = flat(0x7B_7B7B);
+    let mut encoder = Encoder::new(shape, &[0, 2], &[], &paint);
+    encoder.add(0, &[0x7B; 6144]);
+    encoder.add(2, &[0x7B; 96]);
+    let (first, rows) = encoder.finish().unwrap();
+    assert_eq!(rows, 0..1);
     let before = model.clone();
-    for x in [60, 64, 127, u16::MAX] {
-        assert!(send(&mut model, x).is_err());
+    for bounds in [(0, 0, 128, 32), (64, 0, 65, 32), (0, 1, 129, 32), (0, 0, 129, 31), (0, 0, 129, 0), (0, 0, 129, 41), (0, 40, 129, 0), (0, 32, 129, 32)] {
+        assert!(joint(&mut model, 2, bounds, &first).is_err(), "{bounds:?}");
+        assert_eq!(model, before, "{bounds:?}");
+    }
+    for body in [&first[..1], &[&first[..], &[1; 6]].concat()] {
+        assert!(joint(&mut model, 2, whole, body).is_err());
         assert_eq!(model, before);
     }
-    send(&mut model, 0).unwrap();
-    for (y, row) in model.windows[&1].raw.chunks_exact(256).enumerate() {
-        assert_eq!(row[..128], [0; 128]);
-        assert_eq!(&row[128..], &pixels[128*y..128*(y+1)]);
+    joint(&mut model, 2, whole, &first).unwrap();
+    let mut expected = before.windows[&1].raw.clone();
+    for y in 0..32 {
+        for x in (0..64).chain([128]) {
+            expected[(y * 129 + x) * 3..][..3].fill(0x7B);
+        }
+    }
+    assert_eq!(model.windows[&1].raw, expected);
+    let before = model.clone();
+    let mut delta = data::tile(1, 1, 64, 0, 64, 32, 2, &[0; 6144]);
+    delta[8..12].copy_from_slice(&3u32.to_be_bytes());
+    assert!(feed(&mut model, &mut wire::Parser::default(), &delta).is_err(), "the cell between them is still unseen");
+    assert_eq!(model, before);
+}
+
+#[test]
+fn joint_cells_learn_only_from_cells_with_valid_pixels() {
+    use rdproto::{cells::{Encoder, Shape}, tile::PixelFormat};
+    let mut model = apply_fresh(&welcome(Profile::Medium));
+    feed(&mut model, &mut wire::Parser::default(), &data::scene(1, 1, &[(1, 1, 0, 0, 129, 40, 0)])).unwrap();
+    let shape = Shape { width: 129, height: 40, format: PixelFormat::Rgb565, alpha: false };
+    let paint = |x: i32, y: i32, out: &mut [u32]| for (x, v) in (x..).zip(out) { *v = ((x ^ y) & 7) as u32 };
+    let cell: Vec<u8> = (0..32).flat_map(|y| (0..64).flat_map(move |x| [((x ^ y) & 7) as u8, 0])).collect();
+    // What the viewer has of a cell decides what the packet means.
+    let from = |old: usize, raw: &[u8]| {
+        let mut encoder = Encoder::new(shape, &[1], &[(old, raw)], &paint);
+        encoder.add(1, &cell);
+        encoder.finish().unwrap().0
+    };
+    let white = [0xFF; 4096];
+    let before = model.clone();
+    for old in [0, 1] {
+        assert!(joint(&mut model, 2, (0, 0, 129, 32), &from(old, &white)).unwrap_err().contains("learn from"));
+        assert_eq!(model, before);
+    }
+    let mut frame = data::tile(1, 1, 0, 0, 64, 32, 0, &white);
+    frame[8..12].copy_from_slice(&2u32.to_be_bytes());
+    feed(&mut model, &mut wire::Parser::default(), &frame).unwrap();
+    let before = model.clone();
+    assert!(joint(&mut model, 3, (0, 0, 129, 32), &from(1, &white)).is_err());
+    assert_eq!(model, before);
+    joint(&mut model, 3, (0, 0, 129, 32), &from(0, &white)).unwrap();
+    // The cell it learned from stays, and its neighbour is new.
+    for (y, row) in model.windows[&1].raw.chunks_exact(258).take(32).enumerate() {
+        assert_eq!(row[..128], white[..128]);
+        assert_eq!(row[128..256], cell[y * 128..][..128]);
     }
 }

@@ -26,8 +26,6 @@ from e2e_ssh import Harness, Viewer, ROOT, HOST_BINARY, CLIENT_BINARY, CLIENT_PR
 from experience_fixture import usage
 from netsim import PROFILES, SessionProxy
 from capture import streams, VP8_DATA, VP8_END
-from reference.codec import Codec
-from reference.window_client import patch_header, patch_rects
 
 FIXTURE = Path(__file__).with_name('experience_fixture.py').resolve()
 TITLES = {'A': 'R4 A', 'B': 'R4 B', 'notes': 'Notes - Text editor',
@@ -81,20 +79,16 @@ def rgb_hash(pixels):
 
 def delivered_area(directory, begin, end, rect):
     """v1 has no frame IDs; count delivered pixels as full-window equivalents."""
-    targets = {}
-    step = 1
-    codec = None
+    targets = set()
     area = tiles = wire_bytes = video_frames = 0
     captured = streams(directory)
     for _, kind, sequence, payload in captured.get(0, []):
-        if kind == 2:
-            step = 2 if json.loads(payload).get('pixel_format') == 'RGB565' else 1
         if kind == 12 and (end is None or sequence <= end.get('0', 0)):
             count = struct.unpack_from('!I', payload, 4)[0]
             for index in range(count):
                 ident, epoch, x, y, width, height, flags = struct.unpack_from('!IIiiHHB', payload, 8+index*21)
                 if [x, y, width, height] == rect:
-                    targets[ident, epoch] = step + (flags & 1)
+                    targets.add((ident, epoch))
     for lane, packets in captured.items():
         for _, kind, sequence, payload in packets:
             if sequence <= begin.get(str(lane), 0) or (end is not None and sequence > end.get(str(lane), 0)):
@@ -107,12 +101,12 @@ def delivered_area(directory, begin, end, rect):
                         width, height = struct.unpack_from('!HH', payload, 20)
                         area += width * height
                         video_frames += 1
-            if kind == 13 and (key := struct.unpack_from('!II', payload)) in targets:
+            if kind == 13 and struct.unpack_from('!II', payload) in targets:
                 width, height = struct.unpack_from('!HH', payload, 12)
-                if payload[16] in (8, 9):
-                    codec = codec or Codec()
-                    _, bitmap, _ = patch_header(payload[17:], width, height, targets[key], codec)
-                    area += sum(w*h for _, _, w, h in patch_rects(width, height, bitmap))
+                if payload[16] == 8:
+                    # The first word counts the cells. Those at the edges can be smaller.
+                    cells = (struct.unpack_from('!H', payload, 17)[0] & 1023) + 1
+                    area += min(width * height, cells * 64 * 32)
                 else:
                     area += width * height
                 tiles += 1

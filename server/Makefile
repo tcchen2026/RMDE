@@ -47,7 +47,7 @@ build/wayland-client: rdehost/tests/wayland_client.c build/xdg-shell.c build/xdg
 	$(CC) $(CFLAGS) -Werror $< build/xdg-shell.c $(WAYLAND_SOURCES) build/cursor-shape-protocol.c build/tablet-protocol.c -Ibuild $(shell pkg-config --cflags --libs wayland-client) -o $@
 build/gtk-churn build/capture-client build/wayland-client: rdehost/tests/test_accounts.h rdehost/tests/test_accounts.inc
 reference-build: build/librd-pixels.so
-build/librd-pixels.so: tests/reference/pixels.c | build
-	$(CC) $(CFLAGS) -std=c11 -fPIC -shared $< -o $@
+build/librd-pixels.so: tests/reference/pixels.c tests/reference/cells.c | build
+	$(CC) $(CFLAGS) -std=c11 -fPIC -shared $^ -o $@
 clean:
 	rm -rf build

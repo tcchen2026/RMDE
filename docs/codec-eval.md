@@ -1,5 +1,75 @@
 # Codec evaluation
 
+## Joint cells in windows-v1 (2026-12-26)
+
+[WINDOW_TILE encoding 8](../server/docs/WINDOW_PROTOCOL.md#joint-cells)
+now codes the changed cells of an update together, with a model that
+predicts each pixel. It replaces the colour masks and pattern patches
+measured further down, whose encodings 8 and 9 are gone. Each packet
+still decodes on its own: it can learn from pixels that the viewer has,
+but no state survives it.
+
+The replay takes 588 frames from nine captures of whole windows of about
+1920×1080: a terminal, an editor and a browser, each with antialiasing on
+and off, a file manager, a photograph and a terminal flooded with
+output. It runs them through the host's window stream and the client's
+model without a network and compares every pixel after every frame. All
+of them matched. Bytes include the RDH1 and tile headers and leave out SSH.
+These are for a link of 1 MB/s:
+
+| Capture | RGB565 before / after | RGB332 before / after |
+| --- | ---: | ---: |
+| Terminal | 257,040 / 180,105 | 262,907 / 179,895 |
+| Terminal, AA on | 933,520 / 216,726 | 524,408 / 184,351 |
+| Terminal flood | 685,689 / 668,723 | 680,617 / 668,079 |
+| Editor | 718,062 / 206,180 | 347,486 / 147,389 |
+| Editor, AA on | 2,060,324 / 331,009 | 693,282 / 193,143 |
+| File manager | 67,675 / 31,856 | 56,029 / 26,229 |
+| Browser | 4,296,790 / 1,814,448 | 1,564,822 / 728,888 |
+| Browser, AA on | 5,275,521 / 1,966,495 | 1,940,385 / 772,138 |
+| Photograph | 2,761,931 / 1,089,973 | 919,421 / 338,812 |
+
+Some kinds of step, as the mean for RGB565:
+
+| Step | Samples | Before | After |
+| --- | ---: | ---: | ---: |
+| Typing in the terminal | 73 | 249 | 89 |
+| Typing in the terminal, AA on | 73 | 694 | 122 |
+| Terminal scrolled by a line, AA on | 27 | 1,620 | 615 |
+| Terminal page, AA on | 10 | 63,042 | 8,920 |
+| Typing in the editor, AA on | 49 | 1,591 | 421 |
+| Editor page, AA on | 6 | 112,430 | 10,842 |
+
+It costs CPU time. On one core of a Ryzen 7 9850X3D, with a load of
+about 6 from other work, the 124 terminal frames took the host 483 ms
+in all instead of 176 and the client's model 191 ms instead of 42.
+Neither side was measured on a small processor.
+
+The host weighs this cost against the link and sends single cells where
+those should arrive sooner. **On a fast link that takes more bytes than the
+previous codec.** At 3 MB/s it affects only the flood, with 2,071,071
+bytes. At 10 MB/s it affects most of the captures, here in RGB565:
+
+| Capture | Before | After |
+| --- | ---: | ---: |
+| Terminal | 257,040 | 1,059,179 |
+| Terminal, AA on | 933,520 | 4,235,435 |
+| Terminal flood | 685,689 | 2,602,558 |
+| Editor | 718,062 | 933,587 |
+| Editor, AA on | 2,060,324 | 335,228 |
+| File manager | 67,675 | 203,454 |
+| Browser | 4,297,118 | 4,959,052 |
+| Browser, AA on | 5,301,260 | 4,124,292 |
+| Photograph | 2,760,130 | 1,910,028 |
+
+The host then needed 244 ms for the terminal. The replay has no network,
+so it can't tell whether the single cells really arrive sooner.
+
+The test decoder in C was written from the specification alone. It read
+the packets of all captures, in both formats, with and without alpha and
+for windows down to one pixel wide. Both decoders also agreed on some
+15,000 damaged packets.
+
 ## Software VP8 in windows-v1 (2026-12-17)
 
 The [video extension](../server/docs/WINDOW_PROTOCOL.md#vp8_data-22-and-vp8_end-23)
@@ -187,9 +257,8 @@ The host keeps 1024 location hints per participating window (4 KiB).
 The hash only suggests coordinates. The host checks the complete
 rectangle against the current delivery bases, including alpha. A stale
 location, collision, missing base or lost screen lane cannot authorize
-an incorrect copy. Definitions expire at the end of the packet. See
-[WINDOW_TILE encoding 9](../server/docs/WINDOW_PROTOCOL.md#window_tile-13)
-for the placement bounds and decoder checks.
+an incorrect copy. Definitions expire at the end of the packet. Joint
+cells have since replaced this encoding.
 
 ### Why use shapes
 

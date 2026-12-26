@@ -11,7 +11,27 @@ from reference import wire as W, scene_wire as S
 from reference.codec import Codec
 from reference.window_client import WindowCanvas
 
-FIXTURES = Path(__file__).resolve().parents[3] / 'clients/apple/Tests/RDCoreTests/Fixtures'
+ROOT = Path(__file__).resolve().parents[3]
+FIXTURES = ROOT / 'clients/apple/Tests/RDCoreTests/Fixtures'
+CELLS = ROOT / 'proto/src/cells.hex'
+
+def noise(x, y):
+    return ((x * 0x9E3779B1 ^ y * 0x85EBCA77) * 0xC2B2AE3D & 0xffffffff) >> 7
+
+def pixel(page, x, y, alpha):
+    """A pixel of the pages that proto/src/cells.rs draws in its tests, as canonical bytes."""
+    if x >= 70:
+        color = x // 5 << 11 | (x+y+page) // 3 % 64 << 5 | noise(x, y) % 3
+    else:
+        letter = noise(x // 8 + page * 977, y // 14) % 20
+        col, row = x % 8, y % 14
+        color = 0xffff
+        if letter >= 4 and col < 6 and row < 10:
+            color = [0xffff]*4 + [0x8c51, 0x4a49, 0x18e3, 0x18e3]
+            color = color[noise(col + letter * 8, row + letter) % 8]
+    if alpha:
+        return color & 0xff, x * 2 & 0xff if y < 9 else 200
+    return color.to_bytes(2, 'little')
 
 class Protocol(unittest.TestCase):
     def test_fragmentation_and_coalescing(self):
@@ -59,7 +79,7 @@ class Protocol(unittest.TestCase):
         raw = {key: bytes(value['raw']) for key, value in canvas.windows.items()}
         canvas.compose()
         self.assertEqual(seq, 16)
-        golden = Path(__file__).resolve().parents[3] / 'clients/desktop/core/tests/support/golden.bgra'
+        golden = ROOT / 'clients/desktop/core/tests/support/golden.bgra'
         self.assertEqual(canvas.desktop, golden.read_bytes())
         for key, value in canvas.windows.items():
             self.assertEqual(value['raw'], raw[key])
@@ -120,64 +140,43 @@ class Protocol(unittest.TestCase):
                 canvas.apply_tile(bad)
             self.assertEqual(canvas.windows[1]['raw'], expected)
 
-    def test_sparse_patch_updates_only_selected_cells_before_an_xor(self):
-        codec = Codec()
-        canvas = WindowCanvas(320, 200, codec)
-        canvas.apply_scene(S.encode_scene(1, [(1, 1, 0, 0, 129, 32, 0)]))
-        head = S.TILE_HEAD.pack(1, 1, 0, 0, 129, 32, 8)
-        body = bytes([2, 1, 2, 5, 0, 1, 0, 128, 0, 3, 0, 1, 9, 1, 1])
-        def packet(raw):
-            out = C.create_string_buffer(128)
-            n = codec.lz.LZ4_compress_default(raw, out, len(raw), len(out))
-            return head + len(raw).to_bytes(4, 'big') + out.raw[:n]
-        for bad in [body[:-1], body+b'!', body[:-1]+b'\x02']:
-            with self.assertRaises(ValueError):
-                canvas.apply_tile(packet(bad))
-            self.assertEqual(canvas.windows[1]['seen'], set())
-        canvas.apply_tile(packet(body))
-        v = canvas.windows[1]
-        self.assertEqual(v['seen'], {(0, 0), (128, 0)})
-        self.assertEqual(v['raw'][:129], bytes([1])*64 + bytes(64) + b'\x01')
-        canvas.apply_tile(S.TILE_HEAD.pack(1, 1, 128, 0, 1, 32, 2) + bytes([3])*32)
-        self.assertEqual(v['raw'][128::129], bytes(1 if y in (3, 11) else 2 for y in range(32)))
+    def test_joint_cells_of_the_host_mean_the_same_to_another_decoder(self):
+        packets = [bytes.fromhex(line) for line in CELLS.read_text().split()]
+        width, height = 131, 45
+        places = {(x, y) for x in (0, 64, 128) for y in (0, 32)}
+        for pixel_format, alpha in [('RGB565', 0), ('RGB332', 1)]:
+            canvas = WindowCanvas(320, 200, Codec(), pixel_format=pixel_format)
+            canvas.apply_scene(S.encode_scene(1, [(1, 1, 0, 0, width, height, alpha)]))
+            v = canvas.windows[1]
+            head = S.TILE_HEAD.pack(1, 1, 0, 0, width, height, 8)
+            for number in range(2):
+                expected = bytes(b for y in range(height) for x in range(width) for b in pixel(number, x, y, alpha))
+                while v['raw'] != expected:
+                    packet, before, seen = packets.pop(0), bytes(v['raw']), set(v['seen'])
+                    for bad in [packet[:1], bytes([packet[0] | 0x20]) + packet[1:], packet + bytes([1]*6)]:
+                        with self.assertRaisesRegex(ValueError, 'invalid joint cells'):
+                            canvas.apply_tile(head + bad)
+                        self.assertEqual((v['raw'], v['seen']), (before, seen))
+                    canvas.apply_tile(head + packet)
+                self.assertEqual(v['seen'], places)
+        self.assertEqual(packets, [])
 
-    def test_shaded_patch_uses_column_order_and_checks_indices_before_writing(self):
-        codec = Codec()
-        canvas = WindowCanvas(320, 200, codec)
-        canvas.apply_scene(S.encode_scene(1, [(1, 1, 0, 0, 3, 2, 0)]))
-        head = S.TILE_HEAD.pack(1, 1, 0, 0, 3, 2, 8)
-        body = bytes([5, 9, 10, 11, 12, 13, 1, 0, 1, 0, 0, 0, 0, 0, 3, 2, 3, 0, 3, 1, 2, 3, 4])
-        def packet(raw):
-            return head + len(raw).to_bytes(4, 'big') + bytes([240, len(raw)-15]) + raw
-        for bad in [body[:-1], body[:-1]+b'\x00', body[:-1]+b'\x05', body+b'!']:
-            with self.assertRaises(ValueError):
-                canvas.apply_tile(packet(bad))
-            self.assertFalse(canvas.windows[1]['seen'])
-        canvas.apply_tile(packet(body))
-        self.assertEqual(canvas.windows[1]['raw'], bytes([10, 9, 12, 11, 9, 13]))
-
-    def test_pattern_references_are_read_before_their_sources_are_replaced(self):
-        canvas = WindowCanvas(320, 200, Codec())
-        canvas.apply_scene(S.encode_scene(1, [(1, 1, 0, 0, 128, 32, 0)]))
-        canvas.apply_tile(S.TILE_HEAD.pack(1, 1, 0, 0, 64, 32, 4) + bytes([1, 7]))
-        head = S.TILE_HEAD.pack(1, 1, 0, 0, 128, 32, 9)
-        # Clear both cells, then place a borrowed 2x1 and a literal 1x1.
-        body = bytes([2, 0, 7, 3, 0, 2, 16, 1, 0, 0, 0, 0, 0, 0, 1,
-                      0, 0, 1, 0, 2, 4, 0, 0, 0, 16, 1])
-        def packet(raw):
-            return head + len(raw).to_bytes(4, 'big') + bytes([240, len(raw)-15]) + raw
-        v = canvas.windows[1]
-        before = bytes(v['raw'])
-        for at, value in [(9, 63), (9, 127), (14, 2), (17, 0), (25, 2)]:
-            invalid = bytearray(body)
-            invalid[at] = value
-            with self.assertRaises(ValueError):
-                canvas.apply_tile(packet(invalid))
-            self.assertEqual(v['raw'], before)
-            self.assertEqual(v['seen'], {(0, 0)})
-        canvas.apply_tile(packet(body))
-        self.assertEqual(v['raw'][:68], bytes(64) + bytes([7, 7, 0, 7]))
-        self.assertEqual(v['seen'], {(0, 0), (64, 0)})
+    def test_joint_cells_cover_whole_rows_and_learn_only_from_valid_cells(self):
+        canvas = WindowCanvas(320, 200, Codec(), pixel_format='RGB565')
+        canvas.apply_scene(S.encode_scene(1, [(1, 1, 0, 0, 131, 45, 0)]))
+        first, second = [bytes.fromhex(line) for line in CELLS.read_text().split()[:2]]
+        for x, y, w, h in [(0, 0, 128, 45), (64, 0, 67, 45), (0, 8, 131, 37), (0, 0, 131, 40), (0, 0, 131, 0), (0, 32, 131, 32)]:
+            with self.assertRaisesRegex(ValueError, 'window tile bounds'):
+                canvas.apply_tile(S.TILE_HEAD.pack(1, 1, x, y, w, h, 8) + first)
+        head = S.TILE_HEAD.pack(1, 1, 0, 0, 131, 45, 8)
+        with self.assertRaisesRegex(ValueError, 'invalid joint cells'):
+            canvas.apply_tile(head + second)
+        self.assertFalse(canvas.windows[1]['seen'])
+        # The first packet's cells reach into both rows.
+        with self.assertRaisesRegex(ValueError, 'invalid joint cells'):
+            canvas.apply_tile(S.TILE_HEAD.pack(1, 1, 0, 0, 131, 32, 8) + first)
+        canvas.apply_tile(head + first)
+        canvas.apply_tile(head + second)
 
 if __name__ == '__main__':
     unittest.main()

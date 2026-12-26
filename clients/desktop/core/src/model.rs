@@ -3,7 +3,7 @@ use crate::clipboard::Clipboard;
 use crate::protocol::{self as wire, number, object, u16_at, u32_at, Packet, Result};
 use crate::tile;
 use crate::cursor::Cursors;
-use rdproto::{cursor, patch};
+use rdproto::{cells, cursor};
 use rdproto::draw::{self, Draw};
 use rdproto::scene::{self, Glass};
 use compose::{intersect, paint, reach, union, Bounds, Chrome, Field as Wallpaper, Layer, Target};
@@ -86,27 +86,17 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    /// Resolve a pattern against the pre-update window. Placeholder pixels
-    /// and partly initialized cells are never valid sources.
-    fn pattern_source(&self, x: usize, y: usize, w: usize, h: usize) -> Option<Vec<u8>> {
-        if x + w > self.width || y + h > self.height {
+    /// A cell's canonical bytes, unless it still shows a placeholder.
+    fn cell(&self, cell: usize) -> Option<Vec<u8>> {
+        let cols = self.width.div_ceil(64);
+        if !self.seen[cell] {
             return None;
         }
-        let cols = self.width.div_ceil(64);
-        for cy in y / 32..(y + h).div_ceil(32) {
-            for cx in x / 64..(x + w).div_ceil(64) {
-                if !self.seen[cy * cols + cx] {
-                    return None;
-                }
-            }
-        }
+        let (x, y) = (cell % cols * 64, cell / cols * 32);
         let step = self.format.bytes_per_pixel(self.alpha);
-        let mut pixels = Vec::with_capacity(w * h * step);
-        for row in y..y + h {
-            let start = (row * self.width + x) * step;
-            pixels.extend_from_slice(&self.raw[start..start + w * step]);
-        }
-        Some(pixels)
+        let rows = (y..self.height.min(y + 32)).map(|row| (row * self.width + x) * step);
+        let line = (self.width - x).min(64) * step;
+        Some(rows.flat_map(|start| &self.raw[start..start + line]).copied().collect())
     }
 
     fn replace_cell(&mut self, x: usize, y: usize, raw: &[u8]) {
@@ -674,26 +664,20 @@ impl Model {
         }
         let step = window.format.bytes_per_pixel(window.alpha);
         let position = (window.x + x as i32, window.y + y as i32);
-        if matches!(data[16], patch::TAG | patch::pattern::TAG) {
-            if x + w > window.width || y + h > window.height
-                || (w % 64 != 0 && x + w != window.width)
-                || (h % 32 != 0 && y + h != window.height)
-            {
-                return Err("invalid patch bounds".into());
+        if data[16] == cells::TAG {
+            // Whole rows of cells, though only some of them change.
+            if x != 0 || w != window.width || h % 32 != 0 && y + h != window.height {
+                return Err("invalid tile bounds".into());
             }
-            let cells = if data[16] == patch::pattern::TAG {
-                patch::decode_patterns(&data[17..], w, h, step, &mut |x, y, w, h| {
-                    window.pattern_source(x, y, w, h)
-                })?
-            } else {
-                patch::decode(&data[17..], w, h, step)?
-            };
-            for cell in &cells {
-                window.replace_cell(x + cell.x, y + cell.y, &cell.raw);
+            let shape = cells::Shape { width: window.width, height: window.height, format: window.format, alpha: window.alpha };
+            let cells = cells::decode(&data[17..], shape, y / 32..(y + h).div_ceil(32), |cell| window.cell(cell))?;
+            let cols = window.width.div_ceil(64);
+            for (cell, raw) in &cells {
+                window.replace_cell(cell % cols * 64, cell / cols * 32, raw);
             }
-            for cell in cells {
-                self.damage_at((position.0 + cell.x as i32, position.1 + cell.y as i32),
-                    64.min(w - cell.x), 32.min(h - cell.y));
+            for (cell, _) in cells {
+                let (cx, cy) = (cell % cols * 64, cell / cols * 32);
+                self.damage_at((position.0 + cx as i32, position.1 + (cy - y) as i32), 64.min(w - cx), 32.min(y + h - cy));
             }
             return Ok(());
         }

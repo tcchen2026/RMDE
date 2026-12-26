@@ -40,3 +40,7 @@ smithay = { path = "../vendor/smithay" }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Coding pixels takes an optimized build even where nothing else does.
+[profile.dev.package.rdproto]
+opt-level = 3
