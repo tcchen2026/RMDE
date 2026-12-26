@@ -107,6 +107,9 @@ def main():
             control.request('close'); control.close(); control = None
             client.wait(timeout=5)
             time.sleep(2)
+            # The taskbar's clock wakes the host once a minute.
+            if time.time() % 60 > 53:
+                time.sleep(9)
             before = scheduler(host.pid)
             time.sleep(5)
             after = scheduler(host.pid)
