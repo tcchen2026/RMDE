@@ -1,5 +1,57 @@
 # Codec evaluation
 
+## Typing and scrolling over slow links (2026-12-26)
+
+The [slow-link test](../clients/desktop/tests/experience.py) ran again with
+the codec of the sections below: over local SSH through the simulator with
+300 ms RTT, 30 ms of jitter each way and 0.5% loss at 1 MB/s or 1% at
+128 KB/s, with seeds 1 and 2 and RGB565 on both links. The desktop has
+1920×1080. Lines and pages come from `less` in a maximized Xfce terminal.
+Times go from the key to the frame in the client's storage. Each entry is the
+median and p95 of both seeds, 40 samples or 20 pages.
+
+| | 1 MB/s, ms | 128 KB/s, ms | Bytes at 1 MB/s |
+| --- | ---: | ---: | ---: |
+| Typing in a terminal | 318 / 357 | 320 / 356 | 127 / 167 |
+| Typing in an editor | 311 / 345 | 307 / 357 | 125 / 130 |
+| Typing beside continuous output | 319 / 367 | 316 / 425 | 618 / 899 |
+| A line | 327 / 361 | 333 / 381 | 378 / 530 |
+| A page | 401 / 679 | 388 / 707 | 3,546 / 6,262 |
+| A line, AA on | 333 / 619 | 335 / 369 | 400 / 617 |
+| A page, AA on | 385 / 656 | 402 / 721 | 3,376 / 6,142 |
+
+The bytes of typing beside output include that output. In the
+[runs of 2026-12-15](#application-and-link-checks) a line took 1,886 bytes and
+a page 7,479 at p95, and 2,632 and 12,672 with AA on.
+
+At the median a line comes within 35 ms of the RTT and a page within about
+100 ms. The long times at p95 come from lost segments, each of which stalls TCP
+for 300 or 600 ms here. Seed 1 lost none on the way down at 1 MB/s, and there
+a page took 429 ms at most. Other work kept the machine at a load of 10 to 25
+meanwhile.
+
+### Video beside typing
+
+One 1280×720 window of noise repaints at 60 Hz, as in
+[W6 of 2026-12-17](#typing-alongside-continuous-motion), with VP8 on and RGB565.
+A terminal lies over a corner of it. The host now knows that this one is
+opaque, so the noise shows as an L. The video took the largest rectangle in
+that, and the cells beside it went as exact tiles and used up the link. Now it
+may cover hidden cells too. It also comes back when it has paused, which failed
+on a slow link, because the app could only draw one frame for each complete
+repair.
+
+| Link | Version | Windows/s | Tile packets | Key p95 of the slower window, ms |
+| --- | --- | ---: | ---: | ---: |
+| 100 ms, 1 MB/s | Release of 2026-12-17 | 5.94 | 0 | 123 |
+| | Before this fix | 2.69 | 8,402 | 132 |
+| | Now | 5.99 | 0 | 127 |
+| 300 ms, 128 KB/s | Release of 2026-12-17, three runs | 5.33, 6.17, 6.09 | 0, 0, 87 | 588, 407, 442 |
+| | Before this fix | 0.26 | 1,058 | 379 |
+| | Now, four runs | 8.01, 5.62, 6.02, 5.74 | 0, 0, 0, 0 | 348, 459, 364, 455 |
+
+The first three runs of both versions went by turns on the same busy machine.
+
 ## Less memory for Terminal and for windows without alpha (2026-12-26)
 
 This isn't about the codec, but Terminal took by far the most memory. Its

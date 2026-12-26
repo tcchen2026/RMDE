@@ -26,6 +26,7 @@ from e2e_ssh import Harness, Viewer, ROOT, HOST_BINARY, CLIENT_BINARY, CLIENT_PR
 from experience_fixture import usage
 from netsim import PROFILES, SessionProxy
 from capture import streams, VP8_DATA, VP8_END
+from reference.codec import Codec
 
 FIXTURE = Path(__file__).with_name('experience_fixture.py').resolve()
 TITLES = {'A': 'R4 A', 'B': 'R4 B', 'notes': 'Notes - Text editor',
@@ -77,6 +78,18 @@ def rgb_hash(pixels):
     return f'{value:016x}'
 
 
+def packed_cells(body, encoding, y, width, height):
+    """How many cells of these rows a WINDOW_TILE shows. Those at the edges can be smaller."""
+    columns, rows = (width+63) // 64, (height+31) // 32
+    if encoding == 8:
+        return body[1] + 1
+    if encoding == 9:
+        return 0  # the viewer keeps them for later
+    if encoding == 10:
+        return len(Codec().slots(body, y//32 * columns, (y//32 + rows) * columns))
+    return columns * rows
+
+
 def delivered_area(directory, begin, end, rect):
     """v1 has no frame IDs; count delivered pixels as full-window equivalents."""
     targets = set()
@@ -102,13 +115,8 @@ def delivered_area(directory, begin, end, rect):
                         area += width * height
                         video_frames += 1
             if kind == 13 and struct.unpack_from('!II', payload) in targets:
-                width, height = struct.unpack_from('!HH', payload, 12)
-                if payload[16] == 8:
-                    # The first word counts the cells. Those at the edges can be smaller.
-                    cells = (struct.unpack_from('!H', payload, 17)[0] & 1023) + 1
-                    area += min(width * height, cells * 64 * 32)
-                else:
-                    area += width * height
+                y, width, height, encoding = struct.unpack_from('!HHHB', payload, 10)
+                area += min(width * height, 64 * 32 * packed_cells(payload[17:], encoding, y, width, height))
                 tiles += 1
                 wire_bytes += 16 + len(payload)
     assert targets, 'storm was absent from the wire scene'
@@ -379,7 +387,7 @@ class Baseline:
         if target['decoration'] == 'server-side':
             frame = next(w for w in windows if w['app_id'] == 'shell:frame'
                          and w['rect'][0] <= x and w['rect'][0]+w['rect'][2] >= x+width
-                         and w['rect'][1] < y < w['rect'][1]+w['rect'][3])
+                         and w['rect'][1] < y <= w['rect'][1]+w['rect'][3])
             py = frame['rect'][1] + frame['rect'][3]//2
         for px in range(x+16, x+width-100, 12):
             if not any(not w['minimized'] and w['rect'][0]-16 <= px < w['rect'][0]+w['rect'][2]+16

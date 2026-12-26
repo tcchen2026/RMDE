@@ -39,6 +39,8 @@ struct Live {
     lane: usize,
     worker: Worker,
     changed: bool,
+    /// Of the cells that show in the last picture, if others were hidden.
+    look: Option<u64>,
     ending: bool,
     sent: bool,
     frame: u32,
@@ -197,7 +199,8 @@ impl Video {
         let cells = motion::coverage(area, usize::from(w.signature.width).div_ceil(64));
         // A different rectangle must not reveal a stale underlying cell.
         // A new keyframe can safely supersede the entire remaining preview.
-        if rec.repair.iter().any(|t| cells.binary_search(t).is_err()) {
+        // Hidden cells are stale like any others until they show.
+        if rec.repair.iter().any(|t| rec.visible.contains(t) && cells.binary_search(t).is_err()) {
             return Ok(());
         }
         let Some(generation) = self.generation.checked_add(1) else {
@@ -228,6 +231,7 @@ impl Video {
             lane: rec.lane,
             worker,
             changed: true,
+            look: None,
             ending: false,
             sent: false,
             frame: 1,
@@ -286,7 +290,7 @@ impl Video {
         if v.lane == SCREEN && !flow.screen
             || w.capture_blocked
             || rec.native
-            || v.cells.iter().any(|t| !rec.visible.contains(t))
+            || rec.seen(&v.cells) * 2 < v.cells.len()
             || !w.opaque(v.area.offset(w.x, w.y))
                 && v.cells
                     .iter()
@@ -297,6 +301,13 @@ impl Video {
         for t in &v.cells {
             v.changed |= rec.dirty.remove(t);
         }
+        // Motion that only goes on under another window keeps no video going.
+        let look = if v.changed && rec.seen(&v.cells) < v.cells.len() {
+            Some(motion::look(w, v.cells.iter().filter(|t| rec.visible.contains(t)))?)
+        } else {
+            None
+        };
+        v.changed &= look.is_none() || look != v.look;
         rec.drop_batch();
         // A stalled transport can hold a keyframe longer than the idle timer.
         // Complete it before considering a timeout or another source image.
@@ -359,6 +370,7 @@ impl Video {
         {
             v.next = now + Duration::from_millis(16);
         } else {
+            v.look = look;
             v.submit(w, flow, now)?;
         }
         Ok(())

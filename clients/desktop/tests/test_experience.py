@@ -96,10 +96,10 @@ class Measurements(unittest.TestCase):
         baseline.h.status.return_value = {'scene': {'windows': [
             {'title': 'R4 A', 'app_id': 'xfce4-terminal', 'rect': [100, 100, 300, 200],
              'decoration': 'server-side', 'minimized': False},
-            {'title': '', 'app_id': 'shell:frame', 'rect': [98, 74, 304, 28], 'minimized': False},
+            {'title': '', 'app_id': 'shell:frame', 'rect': [100, 68, 300, 32], 'minimized': False},
         ]}}
         x, y = baseline.title_point('A')
-        self.assertTrue(100 < x < 400 and 74 < y < 100, (x, y))
+        self.assertTrue(100 < x < 400 and 68 < y < 100, (x, y))
 
     def test_resource_monitor_keeps_its_cadence_when_status_takes_time(self):
         clock = [10.0]
@@ -370,20 +370,22 @@ class Measurements(unittest.TestCase):
         self.assertEqual(summary([dict(ms=n) for n in range(1, 21)], 'ms')['p95'], 19)
         self.assertIsNone(summary([dict(ms=None, error='closed')], 'ms'))
 
-    def test_patch_area_excludes_holes_and_the_previous_epoch(self):
-        rect = [0, 0, 129, 32]
+    def test_packed_cells_count_as_what_they_show_of_the_present_epoch(self):
+        rect = [0, 0, 384, 64]
         scene = struct.pack('!IIIIiiHHB', 1, 1, 2, 4, *rect, 0)
-        # One RGB565 colour, selecting the left cell and the one-pixel right edge.
-        body = bytes([1, 88, 77, 5])
-        data = len(body).to_bytes(4, 'big') + b'\x40' + body
-        def tile(epoch):
-            return struct.pack('!IIHHHHB', 2, epoch, *rect, 8) + data
+        def tile(epoch, encoding, body):
+            return struct.pack('!IIHHHHB', 2, epoch, *rect, encoding) + body
+        # Joint cells give their count less 1 in the second byte, whatever is in the first.
+        joint = bytes([0xb9, 6]) + bytes(20)
+        # Cells 0, 1, 2, 4 and 5, which the viewer keeps and then gets back.
+        kept = bytes.fromhex('7db907bb10cd87324b')
         packets = {0: [(0, 2, 0, b'{"pixel_format":"RGB565"}'), (0, 12, 1, scene)],
-                   1: [(0, 13, 1, tile(3)), (1, 13, 2, tile(4))]}
+                   1: [(0, 13, 1, tile(3, 8, joint)), (1, 13, 2, tile(4, 8, joint)),
+                       (2, 13, 3, tile(4, 9, kept)), (3, 13, 4, tile(4, 10, kept))]}
         with patch('experience.streams', return_value=packets):
             result = delivered_area(None, {}, None, rect)
-        self.assertEqual(result['tiles'], 1)
-        self.assertEqual(result['pixels'], 65 * 32)
+        self.assertEqual(result['tiles'], 3)
+        self.assertEqual(result['pixels'], (7 + 5) * 64 * 32)
 
     def test_delivery_time_keeps_the_full_pixel_check_and_snapshot_duration(self):
         baseline = Baseline.__new__(Baseline)

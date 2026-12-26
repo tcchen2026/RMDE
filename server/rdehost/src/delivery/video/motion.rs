@@ -96,7 +96,8 @@ pub(super) fn candidate(
     let cols = usize::from(w.signature.width).div_ceil(64);
     let mut moving = vec![false; w.tile_count()];
     let mut count = 0;
-    for &t in ready {
+    let hidden: Vec<_> = rec.dirty.difference(&rec.visible).copied().collect();
+    for &t in ready.iter().chain(&hidden) {
         let cell = w.tile_rect(t);
         if !w.opaque(cell.offset(w.x, w.y)) {
             continue;
@@ -118,28 +119,34 @@ pub(super) fn candidate(
         };
         if changes >= 2 && (slow.is_some() || rec.hot(t, tick)) {
             moving[t] = true;
-            count += 1;
+            count += usize::from(rec.visible.contains(&t));
         }
     }
     if count < MIN_CELLS || slow.is_some() && count * 2 < w.tile_count() {
         return Ok(None);
     }
-    let Some((a, b)) = largest(&moving, cols) else {
+    // Another window may lie over a part. Pictures of what it hides cost far
+    // less than exact cells beside a smaller video, unless that is most of it.
+    let open: Vec<_> = moving.iter().enumerate().map(|(t, &moves)| moves && rec.visible.contains(&t)).collect();
+    let areas = [(&moving, true), (&open, false)].into_iter().filter_map(|(moving, whole)| {
+        let (a, b) = largest(moving, cols)?;
+        let (a, b) = expand(moving, cols, a, b, |t| {
+            (whole || rec.visible.contains(&t))
+                && (rec.hot(t, tick) || slow.is_some() && rec.motion.samples[t].pass == pass)
+                && !w.source_dirty.contains(&(t / cols / 2 * cols + t % cols))
+                && w.opaque(w.tile_rect(t).offset(w.x, w.y))
+        });
+        let rect = w.tile_rect(a).union(w.tile_rect(b));
+        let cells = coverage(rect, cols);
+        let seen = rec.seen(&cells);
+        (rect.w >= 96 && rect.h >= 64 && video::valid_size((rect.w as u16, rect.h as u16)) && seen * 2 >= cells.len())
+            .then_some((rect, cells, seen))
+    });
+    let Some((rect, cells, _)) = areas.max_by_key(|area| area.2) else {
         return Ok(None);
     };
-    let (a, b) = expand(&moving, cols, a, b, |t| {
-        rec.visible.contains(&t)
-            && (rec.hot(t, tick) || slow.is_some() && rec.motion.samples[t].pass == pass)
-            && !w.source_dirty.contains(&(t / cols / 2 * cols + t % cols))
-            && w.opaque(w.tile_rect(t).offset(w.x, w.y))
-    });
-    let rect = w.tile_rect(a).union(w.tile_rect(b));
-    if rect.w < 96 || rect.h < 64 || !video::valid_size((rect.w as u16, rect.h as u16)) {
-        return Ok(None);
-    }
     // Check actual replacement/XOR cost. Flat fills and small palette changes
     // stay on the ordinary path even when they animate continuously.
-    let cells = coverage(rect, cols);
     if slow.is_some() && cells.len() * 2 < w.tile_count() {
         return Ok(None);
     }
@@ -218,6 +225,11 @@ fn fingerprint(w: &Window, r: Rect) -> Result<u64> {
         }
     }
     Ok(hash)
+}
+
+/// A sample of what some cells show.
+pub(super) fn look<'a>(w: &Window, mut cells: impl Iterator<Item = &'a usize>) -> Result<u64> {
+    cells.try_fold(0u64, |hash, &t| Ok(hash.wrapping_mul(0x100000001b3) ^ fingerprint(w, w.tile_rect(t))?))
 }
 
 /// The encoder owns this crop. Never pin a compositor buffer across a job.

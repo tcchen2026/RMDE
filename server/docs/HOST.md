@@ -666,10 +666,19 @@ In `delivery/video/motion.rs`, sample ready, visible, opaque cells after
 native drawing and scroll detection. Require repeated changes across
 several samples and check the actual tile cost. Select a rectangle of
 moving cells, with priority given to the focused window. Built-in drawing,
-static sidebars and isolated edits stay on the exact path. A window that
-was already a repaint storm before attachment can request samples at its
-ordinary 10 Hz ceiling for up to three seconds while exact delivery is
-still catching up. This lets motion detection start even on a narrow link.
+static sidebars and isolated edits stay on the exact path.
+
+Where another window lies over a part, the rectangle may take in moving cells
+that it hides, as long as half of the rectangle shows. Otherwise the cells
+beside a smaller video would go as exact tiles without end and take the link
+from it. The stream ends when less than half shows, or when only hidden cells
+still move.
+
+A repaint storm without video may draw one frame for each that is delivered
+whole, which hides its motion on a narrow link. So it can request samples at its
+ordinary 10 Hz ceiling while exact delivery is still catching up: for three
+seconds when the window is new to the viewer, and later for two seconds
+out of eight. A video that paused comes back that way.
 
 For slow motion, require two comparable intervals between 200 ms and
 four seconds in the focused window, with no recent typing. During each

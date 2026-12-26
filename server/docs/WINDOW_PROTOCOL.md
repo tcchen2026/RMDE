@@ -910,7 +910,8 @@ byte from one compressed frame.
 | 28 | Total frame bytes, fragment offset | Two u32 |
 
 The destination covers whole 64×32 cells clipped at window edges. Only
-opaque source pixels qualify. Both sizes have positive dimensions up to
+opaque source pixels qualify. Some of the cells may lie under other
+windows. Both sizes have positive dimensions up to
 4096 and at most 4096×2160 pixels. Coded dimensions equal the destination
 dimensions divided by 1, 2 or 4, rounding up. Placement and both sizes
 remain constant within one generation. Each picture represents the full
@@ -956,8 +957,9 @@ replacement arrives. Hidden repairs wait for visibility.
 `WindowStream` keeps delivery-dirty bits separate from `surface['dirty']` (source
 acquisition). Source COMMIT/X drawing marks delivery state; a source acquisition also
 marks it. A cell is eligible only when no corresponding source block remains unread.
-Full occlusion and offscreen tests use server geometry and definite opacity; no alpha
-scan or image classifier. Visibility is rebuilt only when geometry/order/opacity changes.
+Full occlusion and offscreen tests use server geometry and definite opacity: what an
+app declares, or that all it has drawn at this size is opaque. There is no image
+classifier. Visibility is rebuilt only when geometry/order/opacity changes.
 
 One upper rectangle must fully cover the relevant viewport-clipped rectangle to cull
 it. Round corners and glass don't count as covering what shows through them. Multiple partial occluders are not unioned: safe over-transmission is allowed.

@@ -1115,6 +1115,7 @@ pub struct Record {
     wait_scene: u32,
     // Video starts only after the client knows this window and epoch.
     video_scene: u32,
+    /// Until when it can show motion, though its cells aren't delivered.
     probe_until: Option<Instant>,
     motion: video::Watch,
     /// Cells still covered by a frozen preview after VP8_END or lane loss.
@@ -1168,6 +1169,11 @@ impl Record {
 
     fn hot(&self, t: usize, tick: u64) -> bool {
         self.heat.get(&t).is_some_and(|&(last, count)| count >= 3 && tick.saturating_sub(last) <= 1)
+    }
+
+    /// How many of these cells show on the desktop.
+    fn seen(&self, cells: &[usize]) -> usize {
+        cells.iter().filter(|t| self.visible.contains(t)).count()
     }
 
     // Keep background activity and shared-lane repaints in check. Repeated
@@ -1291,9 +1297,10 @@ impl WindowStream {
     pub fn enable_video(&mut self) {
         self.video.enabled = true;
     }
-    // A window that was already repainting before attachment can be
-    // throttled to one frame per full lossless refresh. Give it a bounded
-    // sample window at the ordinary storm cadence to establish actual motion.
+    // Without video, a busy window may only draw once the viewer has all of
+    // its last frame. On a slow link that hides its motion. Give it bounded
+    // sample windows at the ordinary storm cadence to establish that: when it
+    // is new, and from time to time while it has cells to send.
     pub fn probe_motion(&self, r: &Record, now: Instant) -> bool {
         self.video.enabled && !r.native && r.visible.len() >= 6
             && r.probe_until.is_some_and(|until| now < until)
@@ -1629,6 +1636,9 @@ impl WindowStream {
         'windows: for (w, mut ready) in items {
             let format = w.format(self.pixel_format);
             let rec = self.records.get_mut(&w.key).unwrap();
+            if self.video.enabled && rec.probe_until.is_none_or(|until| now >= until + Duration::from_secs(6)) {
+                rec.probe_until = Some(now + Duration::from_secs(2));
+            }
             let nt = w.tile_count();
             // New and newly uncovered cells must repair promptly.
             let budget = background.filter(|_| {

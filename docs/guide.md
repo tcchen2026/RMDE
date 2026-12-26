@@ -504,11 +504,11 @@ before. It brings back a tab, page or menu that was on the screen a while
 ago without sending it again.
 Use a host and desktop client from the same revision.
 
-In a 1920×1080 Xfce terminal running `less`, the medium profile received
-1.9 KB per line and 7.5 KB per page at p95 in one simulated 1 MB/s
-SSH run with 300 ms RTT. Page latency met the goal in that run.
-Single-line latency and typing beside continuous output still exceeded
-their targets. See the
+In a 1920×1080 Xfce terminal running `less`, a line takes 0.4 KB and a page
+3.5 KB in 16-bit colour, with or without antialiasing. Over a simulated link
+with 300 ms RTT, jitter and loss, half of the lines were there after 335 ms and
+half of the pages after 400 ms, both at 1 MB/s and at 128 KB/s. At p95 a line
+took up to 0.6 s and a page 0.7 s, because a lost segment stalls TCP. See the
 [measurements and limits](codec-eval.md). The separate windows-v2
 codec remains a lab prototype.
 
@@ -530,7 +530,7 @@ and outstanding validation.
 | Shell | Taskbar, Start menu, pinned apps, window snapping, Alt+Tab, Windows+arrows, Windows+D and +E, Alt+F4. |
 | Built-in apps | Notepad, Files and Terminal share the UI kit and use drawing commands. Ordinary apps can also use RMDE Mono with CJK coverage. |
 | Transport | Adaptive pacing and independent control and screen connections keep input responses separate from bulk updates. |
-| Typing under load | Earlier tests at 300 ms RTT measured p95 of 456 ms at 1 MB/s and 761 ms at 128 KB/s, against a 450 ms target. Each used two seeds. Quiet typing was within 20 ms of its target. |
+| Typing under load | Beside a terminal that prints without a pause, at 300 ms RTT, a key took 319 ms at the median and 367 ms at p95 at 1 MB/s, and 425 ms at p95 at 128 KB/s. The target is 350 ms. Quiet typing was within 10 ms of it. |
 
 ## License
 

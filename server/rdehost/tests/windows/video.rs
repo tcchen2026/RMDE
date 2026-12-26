@@ -456,6 +456,40 @@ fn costly_slow_animation_streams_continuously_and_repairs_on_pause() {
 }
 
 #[test]
+fn a_video_that_paused_comes_back_on_a_slow_link() {
+    let mut h = Replay::new(true, true);
+    h.flow = Flow::new(64_000, 8192, h.time);
+    h.flow.screen = true;
+    // The user types in another window.
+    h.windows[0].focused = false;
+    let mut seed = 0;
+    // The compositor lets a busy app draw ten times a second at most, and
+    // without video only once the viewer has all of the last frame.
+    let mut play = |h: &mut Replay, seconds: u64| for _ in 0..seconds * 10 {
+        let rec = &h.stream.records[&1];
+        let delivered = rec.dirty.is_disjoint(&rec.visible) && WindowStream::written(rec, &h.flow);
+        if delivered || h.stream.video_interval(1).is_some() || h.stream.probe_motion(rec, h.time) {
+            seed += 1;
+            h.repaint(seed);
+        }
+        h.step(100);
+    };
+    h.step(1);
+    play(&mut h, 5);
+    for (pause, name) in [(5, "while its last picture is repaired"), (600, "long after")] {
+        assert!(h.stream.video_interval(1).is_some(), "it plays");
+        for _ in 0..pause {
+            h.step(100);
+        }
+        assert_eq!(h.stream.video_interval(1), None);
+        play(&mut h, 12);
+        assert!(h.stream.video_interval(1).is_some(), "it plays again {name}");
+    }
+    h.windows[0].focused = true;
+    h.repair();
+}
+
+#[test]
 fn slow_static_or_affordable_content_stays_exact() {
     for (rate, changing, gap) in [
         (1_250_000, true, 2400),
@@ -577,6 +611,55 @@ fn video_moves_with_the_window_and_stays_under_other_windows() {
         .unwrap();
     h.windows[0].x = 0;
     h.windows[0].y = 0;
+    h.repair();
+}
+
+#[test]
+fn a_video_goes_on_under_a_window_that_hides_a_part_of_it() {
+    let mut h = Replay::new(true, true);
+    let place = |region: video::Region| (region.x, region.y, region.width, region.height);
+    let play = |h: &mut Replay, seeds: std::ops::Range<u32>| for seed in seeds {
+        h.repaint(seed);
+        h.step(80);
+    };
+    // It leaves an L of the moving part.
+    h.windows.push(Window::new(2, 192, 128, false));
+    h.play();
+    assert_eq!(place(h.region.unwrap()), (64, 0, 320, 192));
+    // The other window comes once the first pictures are there.
+    play(&mut h, 25..30);
+    let bytes = h.stream.stats.window_tile_bytes;
+    play(&mut h, 30..40);
+    for x in [100, 200, 30] {
+        h.windows[1].x = x;
+        play(&mut h, 40..44);
+    }
+    // Only the still column comes, when it shows for the first time.
+    assert!(h.stream.stats.window_tile_bytes < bytes + 100, "exact cells beside the video would take the link");
+    assert_eq!(h.ends, 0);
+    // Below this one only two rows show, and a video of the rest is a waste.
+    h.windows[1] = Window::new(3, 384, 128, false);
+    play(&mut h, 50..66);
+    assert_eq!(h.ends, 1);
+    assert_eq!(place(h.region.unwrap()), (64, 128, 320, 64));
+    // Then all of it shows again.
+    h.windows.pop();
+    play(&mut h, 70..86);
+    assert_eq!(place(h.region.unwrap()), (64, 0, 320, 192));
+    // Now only what another window hides goes on, and the rest gets sharp.
+    let mut top = Window::new(4, 128, 192, false);
+    top.x = 64;
+    h.windows.push(top);
+    let ends = h.ends;
+    for seed in 90..130 {
+        h.windows[0].paint().chunks_exact_mut(384 * 2).for_each(|line| line[64 * 2..192 * 2].fill(seed));
+        h.damage();
+        h.step(80);
+    }
+    assert_eq!((h.ends, h.stream.video_interval(1)), (ends + 1, None));
+    let rec = &h.stream.records[&1];
+    assert!(rec.dirty.is_disjoint(&rec.visible));
+    h.windows.pop();
     h.repair();
 }
 
