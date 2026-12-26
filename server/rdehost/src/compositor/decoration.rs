@@ -389,12 +389,12 @@ mod tests {
         };
         assert!(fits(&mut c));
         // Glass: the title bar is clear, and the window under it isn't.
-        let original = c.window(frame).unwrap().pixels.clone();
+        let original = c.window(frame).unwrap().raster().pixels.clone();
         assert_eq!(c.window(frame).unwrap().glass, Glass::None);
         c.viewer_glass(true);
         assert_eq!((c.window(key).unwrap().glass, c.window(frame).unwrap().glass), (Glass::Light, Glass::Light));
         let top = c.window(frame).unwrap();
-        assert!(top.signature.alpha && top.pixels != original);
+        assert!(top.signature.alpha && top.raster().pixels != original);
         assert!(!top.covers(top.bounds(), true));
         let body = c.window(key).unwrap();
         let r = body.bounds();
@@ -402,7 +402,7 @@ mod tests {
         c.viewer_glass(false);
         assert!(c.window(key).unwrap().covers(Rect::new(r.x + 64, r.y, 64, 32), true));
         let top = c.window(frame).unwrap();
-        assert!(!top.signature.alpha && top.pixels == original);
+        assert!(!top.signature.alpha && top.raster().pixels == original);
         let at = |c: &Compositor, k| c.windows.iter().position(|w| w.key == k).unwrap();
         assert_eq!(at(&c, frame) + 1, at(&c, key), "the frame sits just under its window");
         c.refresh_shell(None, Instant::now());

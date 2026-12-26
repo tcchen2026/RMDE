@@ -11,7 +11,7 @@ use crate::{
     range::{Coder, Reader, Writer},
     wire::Result,
 };
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 mod context;
 mod find;
@@ -69,12 +69,12 @@ pub struct Encoder<'a> {
     wanted: Box<Pixels>,
 }
 
-/// A packet, the rows of cells it is about, the cells with their new bytes,
-/// and what the next one in its slot can go on from.
+/// A packet, the rows of cells it is about, those that it writes, and what
+/// the next one in its slot can go on from.
 pub struct Packet {
     pub body: Vec<u8>,
     pub rows: Range<usize>,
-    pub cells: Vec<(usize, Vec<u8>)>,
+    pub cells: Vec<usize>,
     pub state: State,
 }
 
@@ -103,20 +103,20 @@ impl<'a> Encoder<'a> {
         Self { finder: Finder::new(&model, picture), model, out, header, rows, wanted: Box::new([[0; CELL_W]; CELL_H]) }
     }
 
-    /// Adds a cell's new bytes and returns the most that the packet can be
-    /// long now.
-    pub fn add(&mut self, cell: usize, bytes: Vec<u8>) -> usize {
+    /// Adds a cell with its new canonical bytes, whose rows start `stride`
+    /// apart, and returns the most that the packet can be long now.
+    pub fn add(&mut self, cell: usize, bytes: impl Into<Cow<'a, [u8]>>, stride: usize) -> usize {
         assert!(self.header.count < MAX_CELLS && self.model.sheet.takes(cell));
         self.model.state.odds.steps.next(&mut self.out, cell);
-        let shape = self.model.sheet.shape;
+        let (shape, bytes) = (self.model.sheet.shape, bytes.into());
         let (.., w, h) = shape.place(cell);
-        for (row, bytes) in self.wanted.iter_mut().zip(bytes.chunks_exact(w * shape.step())).take(h) {
-            shape.read(bytes, row);
+        for (row, bytes) in self.wanted.iter_mut().zip(bytes.chunks(stride)).take(h) {
+            shape.read(&bytes[..w * shape.step()], row);
         }
         self.finder.enter(&self.model.sheet, cell);
         self.model.cell(&mut self.out, cell, &self.wanted, &mut |model, x, y| self.finder.find(model, x, y));
         self.finder.follow(&self.model.starts);
-        self.model.sheet.leave(cell, Some(bytes));
+        self.model.sheet.leave(cell, bytes, stride);
         self.header.count += 1;
         2 + self.out.size()
     }
@@ -131,7 +131,8 @@ impl<'a> Encoder<'a> {
         let mut body = self.header.pack().to_vec();
         body.extend(self.out.finish());
         let Model { sheet, state, .. } = self.model;
-        Packet { body, rows: self.rows, cells: sheet.done(), state: State { fresh: false, ..state } }
+        let cells = sheet.done().map(|(cell, _)| cell).collect();
+        Packet { body, rows: self.rows, cells, state: State { fresh: false, ..state } }
     }
 }
 
@@ -172,7 +173,8 @@ pub fn decode<'a>(data: &[u8], shape: Shape, rows: Range<usize>, slots: &mut [Op
             return Err("invalid cell".into());
         }
         model.cell(&mut c, cell, &[[0; CELL_W]; CELL_H], &mut |_, _, _| None);
-        model.sheet.leave(cell, None);
+        let bytes = model.sheet.shows();
+        model.sheet.leave(cell, bytes.into(), shape.kind(cell).0 * shape.step());
     }
     if !c.done() {
         return Err("bytes after the last cell".into());
@@ -180,7 +182,7 @@ pub fn decode<'a>(data: &[u8], shape: Shape, rows: Range<usize>, slots: &mut [Op
     if let Some(slot) = slots.get_mut(header.slot) {
         *slot = Some(State { fresh: false, ..model.state });
     }
-    Ok(model.sheet.done())
+    Ok(model.sheet.done().map(|(cell, bytes)| (cell, bytes.into_owned())).collect())
 }
 
 #[cfg(test)]
@@ -246,7 +248,9 @@ mod tests {
                 let study = state.fresh;
                 let mut encoder = Encoder::new(shape, &left[..left.len().min(MAX_CELLS)], &old, 2, state, study, &picture);
                 for &cell in left.iter().take(MAX_CELLS) {
-                    if encoder.add(cell, self.cell(cell)) >= limit {
+                    let (x, y, ..) = shape.place(cell);
+                    let start = (y * shape.width + x) * step;
+                    if encoder.add(cell, &self.raw[start..], shape.width * step) >= limit {
                         break;
                     }
                 }
@@ -254,8 +258,8 @@ mod tests {
                 let cells = decode(&packet.body, shape, packet.rows, &mut self.slots, |t| Some(view(shape, t, self.viewer[t].as_deref()?))).unwrap();
                 assert!(self.slots[2].as_ref() == Some(&packet.state), "the two learned different things");
                 self.state = Some(packet.state);
-                assert_eq!(cells, packet.cells);
-                assert_eq!(cells.iter().map(|c| c.0).collect::<Vec<_>>(), left[..cells.len()]);
+                assert_eq!(cells.iter().map(|c| c.0).collect::<Vec<_>>(), packet.cells);
+                assert_eq!(packet.cells, left[..cells.len()]);
                 left.drain(..cells.len());
                 for (cell, raw) in cells {
                     assert_eq!(raw, self.cell(cell), "cell {cell}");

@@ -183,6 +183,7 @@ fn gtk_input_repeat_and_edge_popup_use_real_wayland() {
         .iter()
         .find(|w| w.key == key)
         .unwrap()
+        .raster()
         .pixels
         .clone();
     let mut keyboard = rdproto::keyboard::Keyboard::default();
@@ -197,6 +198,7 @@ fn gtk_input_repeat_and_edge_popup_use_real_wayland() {
         .iter()
         .find(|w| w.key == key)
         .unwrap()
+        .raster()
         .pixels;
     let changed = &before != after;
     let log = fs::read_to_string(runtime.join("app.log")).unwrap();

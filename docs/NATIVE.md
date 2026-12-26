@@ -93,12 +93,12 @@ pixels.
 every cell of the window is in sync, or with a command that fills the
 window, which needs nothing from before it. The canvas starts every layout
 that way, so windows open, resize and reattach as commands, without a
-single tile. A batch is dropped for tiles when anything is drawn without a
-command, or when it passes 64 KiB, as a hidden window that keeps drawing
-would. Over 4 KiB, its cells are encoded as tiles too and the smaller wins.
-A batch goes as one DRAW, or as several parts when a slow link would never
-admit it whole; the client shows the parts together. After the last, the
-cells they wrote take the window's pixels as their XOR bases.
+single tile. A batch is dropped for tiles when it passes 64 KiB, as that of a
+hidden window that keeps drawing would. Over 4 KiB, its cells are encoded as
+tiles too and the smaller wins. A batch goes as one DRAW, or as several parts
+when a slow link would never admit it whole; the client shows the parts
+together. After the last, the cells they wrote take the window's pixels as
+their XOR bases.
 
 ## The UI kit (`rdui`)
 
@@ -111,7 +111,8 @@ cells they wrote take the window's pixels as their XOR bases.
   of 38, status bars of 26).
 - **Model.** Each app keeps its own state, handles events (key, pointer,
   wheel, resize, focus, timer) and redraws what changed. The kit draws
-  through a canvas that writes the pixels and records the commands.
+  through a canvas that records the commands, and the host draws those in the
+  window's pixels.
   Scrolling content scrolls with COPY and draws only the new lines.
 - **Widgets:** button, text field, text area, list with columns, sorting and
   multiple selection, scroll bar, tool bar, status bar, title bar, menu, and
@@ -195,7 +196,7 @@ Settings live in `~/.config/rdehost/<app>.conf`.
 They start from the bar (H4), from `autostart` as `["builtin:terminal"]`,
 or with `rdehost launch builtin:<name> [path]`. Each window is its own
 instance, and all of them run in the host process (the user, 2026-10-27),
-so another window costs only its canvas. Each app opens another: the
+so another window costs only its pixels. Each app opens another: the
 notepad with New or Ctrl+N (empty), the file manager with Ctrl+N (the
 same folder) or Open in new window (a folder), the terminal with
 Ctrl+Shift+N (the shell's current folder).

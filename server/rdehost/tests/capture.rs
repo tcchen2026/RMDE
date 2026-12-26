@@ -4,7 +4,8 @@ use rdproto::{color, tile::PixelFormat};
 use calloop::{generic::Generic, EventLoop, Interest, Mode, PostAction};
 use rdehost::{
     compositor::{ClientState, Compositor},
-    window::{Rect, Window},
+    shown::Base,
+    window::{Rect, Signature, Window},
 };
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 use std::{
@@ -70,6 +71,30 @@ fn pixels(window: &Window, rect: Rect) -> Vec<u8> {
     high
 }
 
+/// A viewer that had all that the window showed at some time.
+struct Viewer {
+    base: Base,
+    shape: Signature,
+    pixels: Vec<u8>,
+}
+
+impl Viewer {
+    fn new(w: &Window) -> Self {
+        let base = Base::new(w, PixelFormat::Rgb565);
+        base.show(0);
+        Self { base, shape: w.signature.clone(), pixels: w.cell(w.tile_rect(0), PixelFormat::Rgb565).unwrap() }
+    }
+
+    /// Whatever became of the window, the host still knows what this one has,
+    /// unless its shape is another. The window then sends what it shows.
+    fn check(&mut self, w: &Window, name: &str) {
+        let known = self.base.read().pixels(w, 0).map(|pixels| pixels.joined().into_owned());
+        assert_eq!(known.is_some(), w.signature == self.shape, "{name}: only another shape is all new");
+        assert!(known.is_none_or(|known| known == self.pixels), "{name}: the viewer has other pixels");
+        *self = Self::new(w);
+    }
+}
+
 fn alpha_pixels() -> Vec<u8> {
     let [lo, hi] = color::rgb(64, 32, 64).to_le_bytes();
     let mut pixels = [lo, hi, 128].repeat(24);
@@ -133,13 +158,14 @@ fn capture_releases_shm_preserves_partial_damage_and_flattens_subsurfaces() {
     let w = window(&native);
     assert_eq!((w.signature.width, w.signature.height), (4, 2));
     assert!(!w.signature.alpha);
-    assert_eq!(w.pixels.len(), 48);
+    let mut viewer = Viewer::new(w);
+    assert_eq!(w.raster().pixels.len(), 48);
     assert_eq!(
-        Arc::strong_count(&w.pixels),
+        Arc::strong_count(&w.raster().pixels),
         2,
         "single-surface storage must be shared"
     );
-    let address = w.pixels.as_ptr() as usize;
+    let address = w.raster().pixels.as_ptr() as usize;
     let mut expected: Vec<u8> = (1..3)
         .flat_map(|y| (1..5).flat_map(move |x| color::rgb(x * 32, y * 32, 64).to_le_bytes()))
         .collect();
@@ -154,8 +180,10 @@ fn capture_releases_shm_preserves_partial_damage_and_flattens_subsurfaces() {
         expected,
         "released SHM must never be read again"
     );
+    assert!(viewer.base.size() > 0 && !viewer.base.current(w, 0));
+    viewer.check(w, "partial");
     assert_eq!(
-        w.pixels.as_ptr() as usize,
+        w.raster().pixels.as_ptr() as usize,
         address,
         "partial damage must reuse the capture allocation"
     );
@@ -165,7 +193,9 @@ fn capture_releases_shm_preserves_partial_damage_and_flattens_subsurfaces() {
         next(&mut app);
         stage(&mut event_loop, &mut native, &runtime, name);
         assert_eq!(pixels(window(&native), cropped), expected);
-        assert_eq!(window(&native).pixels.as_ptr() as usize, address);
+        assert_eq!(window(&native).raster().pixels.as_ptr() as usize, address);
+        assert_eq!(viewer.base.size(), 0, "no pixel is there twice");
+        viewer.check(window(&native), name);
     }
     native.compositor.set_pixel_budget(1024 * 1024);
     next(&mut app);
@@ -176,22 +206,27 @@ fn capture_releases_shm_preserves_partial_damage_and_flattens_subsurfaces() {
         expected,
         "skipped damage must force a full capture"
     );
+    viewer.check(window(&native), "budget-recovered");
     next(&mut app);
     stage(&mut event_loop, &mut native, &runtime, "alpha");
     let full = Rect::new(0, 0, 6, 4);
     let w = window(&native);
     assert!(w.signature.alpha);
-    assert_eq!(w.pixels.len(), 72);
+    assert_eq!(w.raster().pixels.len(), 72);
     assert_eq!(pixels(w, full), alpha_pixels());
+    assert_eq!(*w.raster().pixels, alpha_pixels(), "what is opaque has the alpha for it");
+    viewer.check(w, "alpha");
 
     native.compositor.set_pixel_budget(80); // Source pixels fit; the flattened copy does not.
     next(&mut app);
     stage(&mut event_loop, &mut native, &runtime, "subsurface");
     assert_eq!(pixels(window(&native), full), alpha_pixels());
+    viewer.check(window(&native), "subsurface");
     for name in ["tree-skipped", "tree-bufferless"] {
         next(&mut app);
         stage(&mut event_loop, &mut native, &runtime, name);
         assert_eq!(pixels(window(&native), full), alpha_pixels());
+        viewer.check(window(&native), name);
     }
     native.compositor.set_pixel_budget(1024 * 1024);
     for (name, x, y) in [("flatten-recovered", 2, 1), ("move", 4, 0)] {
@@ -205,10 +240,20 @@ fn capture_releases_shm_preserves_partial_damage_and_flattens_subsurfaces() {
             }
         }
         assert_eq!(pixels(window(&native), full), expected, "{name}");
+        viewer.check(window(&native), name);
     }
     next(&mut app);
     stage(&mut event_loop, &mut native, &runtime, "remove");
     assert_eq!(pixels(window(&native), full), alpha_pixels());
+    viewer.check(window(&native), "remove");
+    next(&mut app);
+    stage(&mut event_loop, &mut native, &runtime, "solid");
+    let w = window(&native);
+    let opaque: Vec<u8> = (0..4).flat_map(|y| (0..6).flat_map(move |x| color::rgb(x * 32, y * 32, 64).to_le_bytes())).collect();
+    assert!(!w.signature.alpha);
+    assert_eq!(*w.raster().pixels, opaque, "alpha that nobody sees takes no room");
+    assert_eq!(pixels(w, full), opaque);
+    viewer.check(w, "solid");
     let key = window(&native).key;
     next(&mut app);
     stage(&mut event_loop, &mut native, &runtime, "unmap");
@@ -221,7 +266,7 @@ fn capture_releases_shm_preserves_partial_damage_and_flattens_subsurfaces() {
         .unwrap();
     assert!(!w.mapped);
     assert!(!w.focused);
-    assert!(w.pixels.is_empty());
+    assert!(w.raster().pixels.is_empty());
     next(&mut app);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

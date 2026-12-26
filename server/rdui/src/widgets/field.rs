@@ -375,7 +375,7 @@ mod tests {
         assert_eq!(f.ime_rect().unwrap().x, GAP + 5 * cell().0);
         let mut c = Canvas::new(200, 28);
         f.paint(&mut c);
-        assert!(!c.take().0.is_empty());
+        assert!(!c.take().is_empty());
     }
 
     #[test]

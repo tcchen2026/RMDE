@@ -3,10 +3,9 @@
 //!
 //! Every widget lays out on the RMDE Mono cell grid and paints with a few
 //! primitives: fill, copy, text, rounded rectangle and icon. The canvas
-//! applies them to the window's canonical pixels and records them as draw-v1
-//! commands. Anything else (`Canvas::pixels`) is only marked dirty and goes
-//! as tiles. Windows of the kit are RGB565 in every profile, so commands and
-//! tiles agree and smoothed text has shades to blend with.
+//! records them as draw-v1 commands, and the host draws those in the window's
+//! canonical pixels. Windows of the kit are RGB565 in every profile, so
+//! commands and tiles agree and smoothed text has shades to blend with.
 #![forbid(unsafe_code)]
 
 pub mod widgets;
@@ -136,47 +135,52 @@ pub fn fit(text: &str, cells: i32) -> (&str, i32) {
     (text, used)
 }
 
-/// A built-in window's canonical pixels (RGB565, with premultiplied A8 when
-/// something shows through), and what changed since the host last took them.
+/// What an app draws in its window: the commands since the host last took
+/// them.
 pub struct Canvas {
     width: i32,
     height: i32,
-    raw: Vec<u8>,
+    /// The canonical pixels (RGB565, with premultiplied A8 when something
+    /// shows through), for tests and previews. A recorder has none, because
+    /// its window does.
+    raw: Option<Vec<u8>>,
     ops: Vec<Op>,
-    /// Changed by `pixels`, or by commands that couldn't be recorded.
-    dirty: Option<Rect>,
     clip: Rect,
     alpha: bool,
     glass: Glass,
 }
 
 impl Canvas {
+    /// Only the commands, for a window that has the pixels.
+    pub fn recorder(width: i32, height: i32, alpha: bool) -> Self {
+        Self::start(width, height, alpha, Glass::None, false)
+    }
+
     /// An opaque window, white until drawn on.
     pub fn new(width: i32, height: i32) -> Self {
-        Self::start(width, height, false, Glass::None)
+        Self::start(width, height, false, Glass::None, true)
     }
 
     /// A canvas with alpha, transparent until drawn on.
     pub fn with_alpha(width: i32, height: i32) -> Self {
-        Self::start(width, height, true, Glass::None)
+        Self::start(width, height, true, Glass::None, true)
     }
 
     /// A window whose frame the viewer frosts: `surface` leaves it clear.
     pub fn with_glass(width: i32, height: i32, glass: Glass) -> Self {
-        Self::start(width, height, glass != Glass::None, glass)
+        Self::start(width, height, glass != Glass::None, glass, true)
     }
 
     /// The first command covers the whole window, so the commands since a
     /// canvas began are enough to draw it from nothing.
-    fn start(width: i32, height: i32, alpha: bool, glass: Glass) -> Self {
+    fn start(width: i32, height: i32, alpha: bool, glass: Glass, pixels: bool) -> Self {
         let (w, h) = (width.max(1), height.max(1));
         let bounds = Rect::new(0, 0, w, h);
         let mut canvas = Self {
             width: w,
             height: h,
-            raw: vec![0; (w * h) as usize * if alpha { 3 } else { 2 }],
+            raw: pixels.then(|| vec![0; (w * h) as usize * if alpha { 3 } else { 2 }]),
             ops: Vec::new(),
-            dirty: None,
             clip: bounds,
             alpha,
             glass,
@@ -192,7 +196,8 @@ impl Canvas {
     /// Starts over in this size, for an app that paints everything next.
     pub fn restart(&mut self, width: i32, height: i32, glass: Glass) {
         let alpha = self.alpha && self.glass == Glass::None;
-        *self = if alpha { Self::with_alpha(width, height) } else { Self::with_glass(width, height, glass) };
+        let glass = if alpha { Glass::None } else { glass };
+        *self = Self::start(width, height, alpha || glass != Glass::None, glass, self.raw.is_some());
     }
 
     pub fn alpha(&self) -> bool {
@@ -208,13 +213,13 @@ impl Canvas {
     }
 
     pub fn raw(&self) -> &[u8] {
-        &self.raw
+        self.raw.as_deref().expect("a canvas with pixels")
     }
 
     /// The pixels as a binary PPM image, for previews and test reports.
     pub fn to_ppm(&self) -> Vec<u8> {
         let mut out = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
-        for p in self.raw.chunks_exact(if self.alpha { 3 } else { 2 }) {
+        for p in self.raw().chunks_exact(if self.alpha { 3 } else { 2 }) {
             out.extend(rdproto::color::expand(u16::from_le_bytes([p[0], p[1]])));
         }
         out
@@ -234,16 +239,10 @@ impl Canvas {
     }
 
     fn record(&mut self, op: Op) {
-        let mut surface = rddraw::Surface {
-            width: self.width as usize,
-            height: self.height as usize,
-            alpha: self.alpha,
-            format: rdproto::tile::PixelFormat::Rgb565,
-            raw: &mut self.raw,
-        };
-        if surface.apply(&op).is_some() {
-            self.ops.push(op);
+        if let Some(raw) = &mut self.raw {
+            draw(raw, (self.width, self.height), self.alpha, &op);
         }
+        self.ops.push(op);
     }
 
     pub fn fill(&mut self, r: Rect, color: Color) {
@@ -345,7 +344,8 @@ impl Canvas {
     pub fn copy(&mut self, r: Rect, dx: i32, dy: i32) {
         let moved = Rect::new(r.x + dx, r.y + dy, r.w, r.h);
         if r.intersect(self.clip) != Some(r) || moved.intersect(self.clip) != Some(moved) {
-            return self.mark(r.union(moved));
+            debug_assert!(false, "a copy past the clip");
+            return;
         }
         self.record(Op::Copy {
             x: r.x as u16,
@@ -357,37 +357,18 @@ impl Canvas {
         });
     }
 
-    /// Writes opaque RGB565 pixels (pictures); they go as tiles.
-    pub fn pixels(&mut self, r: Rect, data: &[Color]) {
-        let Some(v) = r.intersect(self.clip) else {
-            return;
-        };
-        let step = if self.alpha { 3 } else { 2 };
-        for y in v.y..v.y + v.h {
-            for x in v.x..v.x + v.w {
-                let source = ((y - r.y) * r.w + (x - r.x)) as usize;
-                let at = (y * self.width + x) as usize * step;
-                self.raw[at..at + 2].copy_from_slice(&data[source].to_le_bytes());
-                if self.alpha {
-                    self.raw[at + 2] = 255;
-                }
-            }
-        }
-        self.mark(v);
+    /// The commands recorded since the last call. The host sends them if the
+    /// client takes draw-v1 and they are cheaper; otherwise it sends their
+    /// cells as tiles.
+    pub fn take(&mut self) -> Vec<Op> {
+        std::mem::take(&mut self.ops)
     }
+}
 
-    fn mark(&mut self, r: Rect) {
-        if let Some(r) = r.intersect(self.bounds()) {
-            self.dirty = Some(self.dirty.map_or(r, |d| d.union(r)));
-        }
-    }
-
-    /// The commands recorded since the last call, and the rectangle changed
-    /// in other ways. The host sends the commands if the client takes
-    /// draw-v1 and they are cheaper; otherwise it sends their cells as tiles.
-    pub fn take(&mut self) -> (Vec<Op>, Option<Rect>) {
-        (std::mem::take(&mut self.ops), self.dirty.take())
-    }
+/// Draws a command in a built-in window's pixels. False if it shows nothing.
+pub fn draw(raw: &mut [u8], (width, height): (i32, i32), alpha: bool, op: &Op) -> bool {
+    let (width, height) = (width as usize, height as usize);
+    rddraw::Surface { width, height, alpha, format: rdproto::tile::PixelFormat::Rgb565, raw }.apply(op).is_some()
 }
 
 /// Where a block of rows went between two paints: its first row before and
@@ -609,18 +590,13 @@ mod tests {
             c.icon(100, 24, 24, Icon::Folder, theme::TEXT);
             c.copy(Rect::new(0, 0, 200, 20), 0, 30);
             c.text(8, 34, theme::TEXT, "            ");
-            let (ops, dirty) = c.take();
-            assert_eq!(dirty, None);
+            let ops = c.take();
             assert_eq!(ops.len(), 8, "blank text is skipped: {ops:?}");
             let mut replay = vec![7; c.raw().len()];
-            let mut s = rddraw::Surface { width: 200, height: 60, alpha: c.alpha(),
-                format: rdproto::tile::PixelFormat::Rgb565, raw: &mut replay };
-            for op in &ops {
-                s.apply(op);
-            }
+            assert!(ops.iter().all(|op| draw(&mut replay, c.size(), c.alpha(), op)));
             assert!(replay == c.raw());
             c.restart(20, 10, glass);
-            assert_eq!((c.size(), c.glass(), c.take().0.len()), ((20, 10), glass, 1));
+            assert_eq!((c.size(), c.glass(), c.take().len()), ((20, 10), glass, 1));
         }
     }
 
@@ -647,25 +623,20 @@ mod tests {
     }
 
     #[test]
-    fn clipping_keeps_whole_cells_and_pixels_go_as_tiles() {
+    fn clipping_keeps_whole_cells() {
         let mut c = Canvas::new(100, 40);
         let _ = c.take();
         c.clip(Rect::new(8, 0, 40, 40));
         c.text(0, 0, theme::TEXT, "abcdefghij");
         c.round(Rect::new(0, 20, 30, 10), 4, theme::ACCENT);
         c.icon(40, 0, 16, Icon::Close, theme::TEXT);
-        let (ops, _) = c.take();
-        assert_eq!(ops, [
+        assert_eq!(c.take(), [
             Op::Text { x: 8, y: 0, color: theme::TEXT, style: 0, text: "bcdef".into() },
             Op::Fill { x: 8, y: 20, w: 22, h: 10, color: theme::ACCENT, alpha: 255 },
         ]);
         c.unclip();
         c.text(0, 0, theme::TEXT, "  a b  ");
-        c.pixels(Rect::new(90, 30, 20, 20), &[1; 400]);
-        assert_eq!(c.take(), (
-            vec![Op::Text { x: 16, y: 0, color: theme::TEXT, style: 0, text: "a b".into() }],
-            Some(Rect::new(90, 30, 10, 10)),
-        ));
+        assert_eq!(c.take(), [Op::Text { x: 16, y: 0, color: theme::TEXT, style: 0, text: "a b".into() }]);
         assert_eq!(fit("ab中文", 3), ("ab", 2));
     }
 }

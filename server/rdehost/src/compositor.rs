@@ -2,7 +2,7 @@
 use crate::{
     builtin::Builtin,
     surface,
-    window::{covered, Rect, Window},
+    window::{covered, Raster, Rect, Window},
 };
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
@@ -1964,7 +1964,7 @@ impl Compositor {
         }
     }
 
-    /// Copies what the app changed into its window and records the damage.
+    /// Draws what the app changed in its window and records the damage.
     fn builtin_sync(&mut self, key: u64) {
         let Some(b) = self.builtins.get_mut(&key) else {
             return;
@@ -1980,20 +1980,11 @@ impl Compositor {
         let Some(rect) = changed.and_then(|r| r.intersection(Rect::new(0, 0, w, h))) else {
             return;
         };
-        let step = 2 + usize::from(alpha);
-        let stride = w as usize * step;
-        if (i32::from(window.signature.width), i32::from(window.signature.height), window.pixel_alpha) != (w, h, alpha) {
-            (window.signature.width, window.signature.height) = (w as u16, h as u16);
-            (window.signature.alpha, window.pixel_alpha) = (alpha, alpha);
-            window.stride = stride;
-            window.pixels = Arc::new(b.pixels().to_vec());
-        } else {
-            let pixels = Arc::make_mut(&mut window.pixels);
-            for y in rect.y as usize..(rect.y + rect.h) as usize {
-                let row = y * stride + rect.x as usize * step..y * stride + (rect.x + rect.w) as usize * step;
-                pixels[row.clone()].copy_from_slice(&b.pixels()[row]);
-            }
+        if (i32::from(window.signature.width), i32::from(window.signature.height), window.signature.alpha) != (w, h, alpha) {
+            (window.signature.width, window.signature.height, window.signature.alpha) = (w as u16, h as u16, alpha);
+            window.show(Raster::own(w as u16, h as u16, alpha));
         }
+        b.draw(window);
         self.damage.push((key, rect));
     }
 

@@ -533,7 +533,7 @@ mod tests {
         }
         assert_eq!(l.selected(), Some(5));
         l.paint(&mut c);
-        let (ops, _) = c.take();
+        let ops = c.take();
         assert_eq!(ops.iter().filter(|o| matches!(o, rdproto::draw::Op::Copy { .. })).count(), 1);
         assert_eq!(l.event(&key(Key::Enter, false, false)), Some(ListAction::Activate(5)));
         assert_eq!(l.event(&key(Key::End, false, false)), Some(ListAction::Select(49)));

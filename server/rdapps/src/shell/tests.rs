@@ -163,11 +163,11 @@ fn taskbar_buttons_activate_or_minimize_and_open_menus() {
     d.borrow_mut().rtt_ms = Some(45);
     bar.event(&Event::Wake, &mut Context::default());
     bar.paint(&mut c);
-    assert!(c.take().0.is_empty());
+    assert!(c.take().is_empty());
     d.borrow_mut().rtt_ms = Some(160);
     bar.event(&Event::Wake, &mut Context::default());
     bar.paint(&mut c);
-    assert!(!c.take().0.is_empty());
+    assert!(!c.take().is_empty());
 }
 
 #[test]
@@ -360,7 +360,7 @@ fn the_switcher_lights_the_hosts_choice_and_scrolls_to_it() {
     assert_eq!((lit(&canvas, 0), lit(&canvas, 1)), (false, true));
     canvas.take();
     switcher.paint(&mut canvas);
-    assert!(canvas.take().0.is_empty(), "nothing changed, nothing drawn");
+    assert!(canvas.take().is_empty(), "nothing changed, nothing drawn");
     desktop.borrow_mut().switch = Some(0);
     switcher.paint(&mut canvas);
     assert_eq!((lit(&canvas, 0), lit(&canvas, 1)), (true, false));
@@ -383,7 +383,7 @@ fn hovering_repaints_only_the_buttons_it_leaves_and_enters() {
     let at = bar.buttons()[0].1;
     bar.event(&Event::Move { x: at.x + 5, y: 9 }, &mut Context::default());
     bar.paint(&mut c);
-    let (ops, _) = c.take();
+    let ops = c.take();
     let bytes: usize = ops.iter().map(|op| rdproto::draw::size(op, rdproto::tile::PixelFormat::Rgb565)).sum();
     assert!((20..100).contains(&bytes), "{bytes}: {ops:?}");
     bar.event(&Event::Leave, &mut Context::default());

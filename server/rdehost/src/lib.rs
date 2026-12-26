@@ -15,6 +15,7 @@ mod pacing;
 mod poller;
 mod shm;
 mod shell_catalog;
+pub mod shown;
 mod surface;
 pub mod text_input;
 pub mod window;

@@ -491,9 +491,10 @@ both columns, and RTT + 3 s at 250 KB/s. Attach counts from the host's
 WELCOME. SSH connection and authentication can take another ten round
 trips (3 s at 300 ms RTT).
 
-Hosts range from a Raspberry Pi Zero to a 512 MB VPS without a GPU. The host
-needs no GPU and little memory. Heavy apps such as VS Code still need their own
-300–500 MB (see the [host design](../server/docs/HOST.md), "Small hosts").
+The usual host is a VPS with 256 to 512 MB of memory and no GPU. RMDE needs
+about 20 MB of that with a few windows open. A Raspberry Pi Zero works too.
+Heavy apps such as VS Code still need their own 300–500 MB (see the
+[host design](../server/docs/HOST.md), "Small hosts").
 
 Lossless updates use 16-bit colour (RGB565), or 256 colours (RGB332) on
 the low profile. RMDE detects vertical scrolling in ordinary Linux

@@ -143,40 +143,41 @@ impl Host {
         assert_eq!(applied, Applied::Media(self.seq));
     }
 
-    /// Sends what changed since the last call, as the host would: DRAW when
-    /// only commands changed the canvas; tiles for every changed cell when
-    /// pixels changed too, since commands may have drawn over them.
+    /// Sends what the canvas drew since the last call.
     fn sync(&mut self, w: &mut HostWindow) {
-        let (ops, dirty) = w.canvas.take();
-        let (width, height) = w.canvas.size();
-        let raw = w.canvas.raw().to_vec();
-        match dirty {
-            None => {
-                self.ops.extend(ops.iter().cloned());
-                let parts = ops.len().div_ceil(self.part);
-                for (i, part) in ops.chunks(self.part).enumerate() {
-                    let more = i + 1 < parts;
-                    self.model.frame(|_| ());
-                    self.media(draw::KIND, Draw { window: w.id, epoch: 1, more, ops: part.to_vec() }.encode(DEEP).unwrap());
-                    if more {
-                        assert_eq!(self.model.frame(|f| f.dirty), Some(None), "part {i} shows alone");
-                    }
-                    self.draws += 1;
-                }
+        let ops = w.canvas.take();
+        self.ops.extend(ops.iter().cloned());
+        let parts = ops.len().div_ceil(self.part);
+        for (i, part) in ops.chunks(self.part).enumerate() {
+            let more = i + 1 < parts;
+            self.model.frame(|_| ());
+            self.media(draw::KIND, Draw { window: w.id, epoch: 1, more, ops: part.to_vec() }.encode(DEEP).unwrap());
+            if more {
+                assert_eq!(self.model.frame(|f| f.dirty), Some(None), "part {i} shows alone");
             }
-            Some(dirty) => {
-                for (i, cell) in cells(width, height).enumerate() {
-                    let new = crop(&raw, width, cell, 2);
-                    let old = crop(&w.base, width, cell, 2);
-                    if cell.intersect(dirty).is_none() && new == old {
-                        continue;
-                    }
-                    let base = w.sent[i].then_some(old.as_slice());
-                    self.media(wire::WINDOW_TILE, tile(w.id, 1, cell, &new, base));
-                    w.sent[i] = true;
-                }
+            self.draws += 1;
+        }
+        self.check(w);
+    }
+
+    /// Sends the cells that changed instead, as after too many commands.
+    fn tiles(&mut self, w: &mut HostWindow) {
+        w.canvas.take();
+        let width = w.canvas.size().0;
+        for (i, cell) in cells(width, w.canvas.size().1).enumerate() {
+            let (new, old) = (crop(w.canvas.raw(), width, cell, 2), crop(&w.base, width, cell, 2));
+            if new != old {
+                let base = w.sent[i].then_some(old.as_slice());
+                self.media(wire::WINDOW_TILE, tile(w.id, 1, cell, &new, base));
+                w.sent[i] = true;
             }
         }
+        self.check(w);
+    }
+
+    fn check(&mut self, w: &mut HostWindow) {
+        let (width, height) = w.canvas.size();
+        let raw = w.canvas.raw().to_vec();
         same(&self.model.windows[&w.id].raw, &raw, "canonical bytes");
         // Composition after the damage matches the canvas too.
         let expected = tile::expand(&raw, false, DEEP);
@@ -289,11 +290,10 @@ fn notepad(host: &mut Host, w: &mut HostWindow) {
     // A long line scrolls sideways: the whole view repaints.
     step(host, w, &[Event::Input("x".repeat(100))]);
     step(host, w, &[key(Key::Home)]);
-    // A picture goes as tiles, XOR against what DRAW left there; a scroll
+    // Something goes as tiles, XOR against what DRAW left there; a scroll
     // then copies the cells they set.
-    let icon = Rect::new(300, top + 53, 13, 11);
-    w.canvas.pixels(icon, &[0x1C1F; 13 * 11]);
-    host.sync(w);
+    w.canvas.fill(Rect::new(300, top + 53, 13, 11), 0x1C1F);
+    host.tiles(w);
     step(host, w, &[wheel(3)]);
     title.set_title("*notes.txt — Notepad ▒");
     title.paint(&mut w.canvas);

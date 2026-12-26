@@ -96,7 +96,7 @@ def main():
             assert len(bridges) == 1, bridges
             result = dict(runtime=str(runtime), host=resources(host.pid), bridge=resources(bridges[0]), windows=state['scene']['windows'])
             result['host']['memory'] = memory(host.pid)
-            assert result['host']['rss_bytes'] <= 30_000_000, result
+            assert result['host']['rss_bytes'] <= 24_000_000, result
             assert result['bridge']['private_bytes'] <= 2_000_000, result
             for pid in state['app_pids']:
                 env = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')

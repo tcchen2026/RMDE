@@ -268,17 +268,18 @@ animation and font settings, and the theme, from GSettings
 A blinking caret costs a few bytes a second at RGB332, so these leftovers
 are cosmetic, not a bandwidth problem.
 
-## Small hosts: Pi Zero and 512 MB VPS
+## Small hosts: a VPS with 256 to 512 MB, and the Pi Zero
 
-The targets include a Raspberry Pi Zero (one ARMv6 core at 1 GHz, 512 MB)
-and 512 MB VPSs without graphics acceleration. The design suits them: the
-host never composites the desktop and needs no GPU. It only copies damaged
-regions and encodes them; the client composes.
+The usual host is a VPS with 256 to 512 MB of memory and no graphics
+acceleration, so memory comes first in the design. A Raspberry Pi Zero (one
+ARMv6 core at 1 GHz, 512 MB) is a target too. The host never composites the
+desktop and needs no GPU. It only copies damaged regions and encodes them; the
+client composes.
 
 **Budgets** (H1 measures them at 1920x1080 with gtk-eight and a terminal
 mapped):
 
-- `rdehost` RSS of at most 30 MB, including window pixels (2 B per window
+- `rdehost` RSS of at most 24 MB, including window pixels (2 B per window
   pixel), and a `serve-stdio` bridge of at most 2 MB of private memory;
 - no periodic wakeups while nothing changes;
 - Xwayland started only on demand.
@@ -412,9 +413,16 @@ back to `wl_shm`), text-input (no IME), layer-shell and screencopy.
 straight from the app's buffer into the window's canonical pixels, and the
 `wl_buffer` is released at once. There is no intermediate BGRA shadow.
 
-- Capture keeps RGB565 and optional A8. The encoder separately stores
-  each sent cell in its negotiated format. Hidden updates retain their
-  last sent base until delivery resumes or a new epoch replaces it.
+- Capture keeps RGB565, and A8 if something may show through. Toolkits often
+  attach buffers with alpha to windows that they declare opaque. Those are
+  kept without.
+- What the viewer has of a window is mostly what the window shows. Then a
+  mark for the cell says so (`shown.rs`), and no pixels are stored twice.
+  Before the pixels of a marked cell change, the viewer's go aside in the
+  negotiated format. They stay until new ones are sent or a new epoch
+  replaces them, however long the window is hidden. A window's pixels change
+  only through `Window::change`, `release` and `show`, which see to that.
+- The commands of a built-in app draw straight into its window's pixels.
 - Pixels never cross the socket. The app's buffer lives in memory shared
   through `wl_shm` (a memfd passed once), and each frame costs about 100
   bytes of messages. The host reads only damaged regions, in one pass that
@@ -541,14 +549,15 @@ listener for 100 ms instead of spinning, and logs it at most once a second.
 Every app runs as the user, so this guards against bugs and the OOM killer
 on small hosts, not against attacks.
 
-- Native glibc daemon builds set a 2 MiB
+- Native glibc daemon builds set a 128 KiB
   [mmap threshold](https://sourceware.org/glibc/manual/latest/html_node/Memory-Allocation-Tunables.html)
-  before starting threads. Large surface allocations can then be returned
-  on resize instead of accumulating in the heap. This costs extra mappings
-  when large buffers change size. The bundled musl server is unaffected.
+  before starting threads, like that of the bundled musl server. Surfaces and
+  the coder's buffers then go back to the system at once instead of
+  accumulating in the heap. This costs extra mappings.
 - Captured pixels (2 bytes per opaque pixel, 3 with alpha, plus the flattened
   copy of a multi-surface window) stay within a quarter of RAM, at least
-  64 MiB: 128 MiB on a 512 MB host.
+  64 MiB: 128 MiB on a 512 MB host. The viewer's pixels of cells that have
+  changed since come on top.
 - A commit that would pass the budget isn't captured. A new window stays
   out of SCENE; an existing one keeps its last pixels. The app is never
   disconnected for it. The user gets a notice at most once a minute ("Not
@@ -705,7 +714,8 @@ needs three votes. Only byte-exact matches against known canonical rows
 can turn into COPY. Each 64-pixel column has independent runs, so a
 sidebar, caret or pinned header can stay in place. Downward movement
 copies bottom first. The 8 ms pass deadline also bounds the search.
-At most 1,024 changed cells (6 MiB of pixels) are staged at once.
+A pass takes at most 1,024 changed cells. Only those that the copies leave
+unfinished need pixels of their own.
 
 The host queues the copies when their cost is below the headers of
 the tiles they eliminate. Only successful admission changes the bases.

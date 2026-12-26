@@ -187,8 +187,8 @@ fn joint_cells_change_all_they_name_or_nothing() {
     // The first and the last cell of the upper row.
     let paint = |_: i32, _: i32, out: &mut [u8]| out.fill(0x7B);
     let mut encoder = Encoder::new(shape, &[0, 2], &[], 1, State::new(shape.format, 16), true, &paint);
-    encoder.add(0, vec![0x7B; 6144]);
-    encoder.add(2, vec![0x7B; 96]);
+    encoder.add(0, vec![0x7B; 6144], 192);
+    encoder.add(2, vec![0x7B; 96], 3);
     let packet = encoder.finish();
     assert_eq!(packet.rows, 0..1);
     let (first, state) = (packet.body, packet.state);
@@ -199,7 +199,7 @@ fn joint_cells_change_all_they_name_or_nothing() {
     }
     // A row of cells that ends above the rectangle's end.
     let mut encoder = Encoder::new(shape, &[3], &[], 1, State::new(shape.format, 16), true, &paint);
-    encoder.add(3, vec![0x7B; 64 * 8 * 3]);
+    encoder.add(3, vec![0x7B; 64 * 8 * 3], 192);
     let below = encoder.finish();
     assert_eq!(below.rows, 1..2);
     assert!(joint(&mut model, 2, (0, 32, 129, 32), &below.body).is_err());
@@ -229,8 +229,8 @@ fn joint_cells_change_all_they_name_or_nothing() {
     let before = model.clone();
     for slot in [2, 1] {
         let mut encoder = Encoder::new(shape, &[0, 2], &[], slot, state.clone(), false, &paint);
-        encoder.add(0, vec![0x7B; 6144]);
-        encoder.add(2, vec![0x7B; 96]);
+        encoder.add(0, vec![0x7B; 6144], 192);
+        encoder.add(2, vec![0x7B; 96], 3);
         let next = encoder.finish().body;
         assert!(next.len() < first.len());
         let mut frame = data::tile(2, 1, 0, 0, 129, 40, rdproto::cells::TAG, &next);
@@ -258,7 +258,7 @@ fn joint_cells_learn_only_from_cells_with_valid_pixels() {
     let from = |old: usize, raw: &[u8]| {
         let view = View { bytes: raw, stride: 128 };
         let mut encoder = Encoder::new(shape, &[1], &[(old, view)], 0, State::new(shape.format, 16), true, &paint);
-        encoder.add(1, cell.clone());
+        encoder.add(1, cell.clone(), 128);
         encoder.finish().body
     };
     let white = [0xFF; 4096];

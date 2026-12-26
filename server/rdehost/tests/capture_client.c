@@ -230,6 +230,22 @@ int main(void) {
     wl_surface_commit(root);
     stage("remove");
 
+    // An app can say that a buffer with alpha has none to show.
+    opaque = wl_compositor_create_region(compositor);
+    wl_region_add(opaque, 0, 0, width, height);
+    wl_surface_set_opaque_region(root, opaque);
+    wl_region_destroy(opaque);
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+            ((uint32_t *)(memory + offset + y * stride))[x] = color(x, y);
+    old = released;
+    wl_surface_attach(root, buffer, 0, 0);
+    wl_surface_damage_buffer(root, 0, 0, 1, 1);
+    wl_surface_commit(root);
+    wait_release(old);
+    memset(memory, 0, size);
+    stage("solid");
+
     wl_buffer_destroy(child_buffer);
     wl_buffer_destroy(buffer);
     wl_shm_pool_destroy(pool);

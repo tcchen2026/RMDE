@@ -19,8 +19,8 @@ pub(super) struct Plan {
 
 struct Change {
     cell: usize,
-    pixels: Vec<u8>,
-    complete: bool,
+    /// None if they are what the window shows.
+    pixels: Option<Vec<u8>>,
 }
 
 impl Plan {
@@ -53,9 +53,11 @@ impl Plan {
             flow.background_tokens -= bytes as f64;
         }
         for t in self.tiles {
-            rec.base.insert(t.cell, t.pixels);
             rec.shown(t.cell, now);
-            if t.complete {
+            if let Some(pixels) = t.pixels {
+                rec.base.insert(t.cell, pixels);
+            } else {
+                rec.base.show(t.cell);
                 rec.dirty.remove(&t.cell);
                 rec.revealed.remove(&t.cell);
             }
@@ -78,6 +80,7 @@ fn displacement(
 ) -> Result<Option<i32>> {
     let step = format.bytes_per_pixel(w.signature.alpha);
     let cols = usize::from(w.signature.width).div_ceil(64);
+    let base = rec.base.read();
     let mut votes = [0u8; 2 * RADIUS as usize + 1];
     // Shift the probe within each group and advance the starting column
     // each cycle. A fixed stride can sample only blank sidebars.
@@ -87,14 +90,13 @@ fn displacement(
         if cpu_time() >= deadline {
             return Ok(None);
         }
-        let Some(base) = rec.base.get(&t) else {
+        let Some(old) = base.pixels(w, t) else {
             continue;
         };
         let rect = w.tile_rect(t);
-        let stride = rect.w as usize * step;
-        let pixels = w.cell(rect, format)?;
-        let Some((dy, row)) = pixels.chunks_exact(stride).enumerate().find(|(dy, row)| {
-            **row != base[dy * stride..(dy + 1) * stride] && row[step..] != row[..stride - step]
+        let pixels = w.pixels(t, format).ok_or("window cell storage bounds")?;
+        let Some((dy, row)) = pixels.rows().enumerate().find(|(dy, row)| {
+            *row != old.row(*dy) && row[step..] != row[..row.len() - step]
         }) else {
             continue;
         };
@@ -102,10 +104,10 @@ fn displacement(
         for cy in
             (y - RADIUS).max(0) / 32..=(y + RADIUS).min(i32::from(w.signature.height) - 1) / 32
         {
-            let Some(old) = rec.base.get(&(cy as usize * cols + t % cols)) else {
+            let Some(old) = base.pixels(w, cy as usize * cols + t % cols) else {
                 continue;
             };
-            for (i, source) in old.chunks_exact(stride).enumerate() {
+            for (i, source) in old.rows().enumerate() {
                 let offset = y - (cy * 32 + i as i32);
                 if offset.abs() <= RADIUS && source == row {
                     votes[(offset + RADIUS) as usize] += 1;
@@ -147,20 +149,24 @@ pub(super) fn detect(
         if ops.len() >= 256 || tiles.len() >= 1024 || cpu_time() >= deadline {
             break;
         }
-        let Some(base) = rec.base.get(&t) else {
+        if !rec.base.has(t) {
             continue;
-        };
+        }
         let r = w.tile_rect(t);
-        let stride = r.w as usize * step;
-        let mut pixels = w.cell(r, format)?;
         stats.encoded_source_bytes += (r.w * r.h * 4) as u64;
         stats.encode_attempts += 1;
-        if &pixels == base {
+        if rec.base.current(w, t) {
             rec.dirty.remove(&t);
             rec.revealed.remove(&t);
             stats.unchanged_tiles += 1;
             continue;
         }
+        let stride = r.w as usize * step;
+        let mut pixels = w.cell(r, format)?;
+        let base = rec.base.read();
+        let Some(before) = base.pixels(w, t) else {
+            continue;
+        };
         let mut complete = true;
         let mut copied = false;
         let col = t % cols;
@@ -169,14 +175,15 @@ pub(super) fn detect(
         let sources = [first, first + 1].map(|cy| {
             usize::try_from(cy)
                 .ok()
-                .and_then(|cy| rec.base.get(&(cy * cols + col)))
+                .map(|cy| cy * cols + col)
+                .filter(|&cell| cell < w.tile_count())
+                .and_then(|cell| base.pixels(w, cell))
         });
         for (i, row) in pixels.chunks_exact_mut(stride).enumerate() {
-            let old = &base[i * stride..(i + 1) * stride];
+            let old = before.row(i);
             let src = r.y + i as i32 - dy;
             let at = (src - first * 32) as usize;
-            let start = at % 32 * stride;
-            let source = sources[at / 32].and_then(|cell| cell.get(start..start + stride));
+            let source = sources[at / 32].as_ref().and_then(|cell| cell.rows().nth(at % 32));
             if source != Some(&*row) {
                 last[col] = None;
                 if row != old {
@@ -214,11 +221,7 @@ pub(super) fn detect(
         }
         if copied {
             saved += usize::from(complete);
-            tiles.push(Change {
-                cell: t,
-                pixels,
-                complete,
-            });
+            tiles.push(Change { cell: t, pixels: (!complete).then_some(pixels) });
         }
     }
     // The headers of the tiles we can omit already pay for the DRAW.

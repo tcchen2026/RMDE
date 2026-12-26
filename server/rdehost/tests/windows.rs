@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use rdehost::{
     delivery::{Flow, WindowStream, CONTROL},
-    window::{Rect, Window},
+    window::{Change, Raster, Rect, Window},
 };
 use rdproto::{
     cells,
@@ -11,7 +11,7 @@ use rdproto::{
 use serde_json::json;
 use rdproto::{color, tile::PixelFormat};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -45,6 +45,33 @@ mod tests {
     }
 }
 
+trait Paint {
+    /// Its pixels, to change them.
+    fn paint(&mut self) -> Change<'_>;
+    /// Others in their place.
+    fn put(&mut self, pixels: Vec<u8>);
+}
+
+impl Paint for Window {
+    fn paint(&mut self) -> Change<'_> {
+        let whole = self.bounds().offset(-self.x, -self.y);
+        self.change(&[whole])
+    }
+
+    fn put(&mut self, pixels: Vec<u8>) {
+        let alpha = self.signature.alpha;
+        let stride = usize::from(self.signature.width) * (2 + usize::from(alpha));
+        self.show(Raster { pixels: Arc::new(pixels), stride, alpha, ..Raster::default() });
+    }
+}
+
+/// What the host thinks the viewer has of a window's cells.
+fn base(stream: &WindowStream, w: &Window) -> BTreeMap<usize, Vec<u8>> {
+    let Some(record) = stream.records.get(&w.key) else { return BTreeMap::new() };
+    let shown = record.base.read();
+    shown.known().map(|cell| (cell, shown.pixels(w, cell).unwrap().joined().into_owned())).collect()
+}
+
 fn rgb565(q: u8) -> [u8; 2] {
     let [r, g, b] = color::expand332(q);
     color::rgb(r, g, b).to_le_bytes()
@@ -60,7 +87,7 @@ type Slots = [Option<cells::State>; cells::SLOTS];
 
 /// The cells a packet writes, given those the viewer has and what packets
 /// have taught it.
-fn cells_of(p: &protocol::Packet, w: &Window, format: PixelFormat, base: &std::collections::BTreeMap<usize, Vec<u8>>, slots: &mut Slots) -> Vec<usize> {
+fn cells_of(p: &protocol::Packet, w: &Window, format: PixelFormat, base: &BTreeMap<usize, Vec<u8>>, slots: &mut Slots) -> Vec<usize> {
     assert_eq!(p.kind, protocol::WINDOW_TILE);
     let field = |i| usize::from(protocol::u16_at(&p.payload, i));
     let (x, y, height) = (field(8), field(10), field(14));
@@ -76,9 +103,10 @@ fn cells_of(p: &protocol::Packet, w: &Window, format: PixelFormat, base: &std::c
 }
 
 fn low_pixels(window: &Window) -> Vec<u8> {
-    window.pixels.chunks_exact(2 + usize::from(window.pixel_alpha)).flat_map(|p| {
+    let Raster { pixels, alpha, .. } = window.raster();
+    pixels.chunks_exact(2 + usize::from(*alpha)).flat_map(|p| {
         let mut q = vec![color::rgb332(u16::from_le_bytes([p[0], p[1]]))];
-        if window.pixel_alpha { q.push(p[2]); }
+        if *alpha { q.push(p[2]); }
         q
     }).collect()
 }
@@ -88,12 +116,7 @@ fn fill(window: &mut Window, color: [u8; 4]) {
     if window.signature.alpha {
         pixel.push(color[3]);
     }
-    window.stride = usize::from(window.signature.width) * pixel.len();
-    window.offset = 0;
-    window.pixel_alpha = window.signature.alpha;
-    window.pixels = Arc::new(
-        pixel.repeat(usize::from(window.signature.width) * usize::from(window.signature.height)),
-    );
+    window.put(pixel.repeat(usize::from(window.signature.width) * usize::from(window.signature.height)));
 }
 
 #[test]
@@ -268,7 +291,7 @@ fn a_photo_under_the_pointer_goes_before_the_rest() {
     h.stream.pixel_format = PixelFormat::Rgb565;
     let w = &mut h.windows[0];
     w.focused = true;
-    for (i, pixel) in Arc::make_mut(&mut w.pixels).chunks_exact_mut(2).enumerate() {
+    for (i, pixel) in w.paint().chunks_exact_mut(2).enumerate() {
         if i % 1280 >= 1216 && i / 1280 >= 736 {
             pixel.copy_from_slice(&(i as u16).to_le_bytes());
         }
@@ -297,12 +320,12 @@ fn repeated_damage_under_the_pointer_does_not_starve_other_cells() {
     for pass in 0..24 {
         // Noise, of which one pass sends a cell or two.
         let w = &mut h.windows[0];
-        for byte in Arc::make_mut(&mut w.pixels) {
+        for byte in w.paint().iter_mut() {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             *byte = (seed >> 24) as u8;
         }
         h.stream.pixels_changed(w, w.bounds(), pass * 10);
-        let base = h.stream.records.get(&1).map(|r| r.base.clone()).unwrap_or_default();
+        let base = base(&h.stream, &h.windows[0]);
         h.flow.tokens = 8192.0;
         h.stream.media(&h.windows, h.viewport, (20, 20), pass * 10, &mut h.flow, Instant::now()).unwrap();
         let mut bytes = Vec::new();
@@ -425,7 +448,7 @@ fn hidden_updates_do_not_advance_xor_base() {
     let mut h = Harness::new();
     h.red(1);
     h.advance(4);
-    let base = h.stream.records[&1].base.clone();
+    let old = base(&h.stream, &h.windows[0]);
     h.add(2, 0, 0, 128, 64, [224, 0, 0, 255], false);
     h.advance(4);
     let before = h.stream.stats.encoded_source_bytes;
@@ -433,7 +456,7 @@ fn hidden_updates_do_not_advance_xor_base() {
         h.change(1, color);
         h.advance(1);
     }
-    assert_eq!(h.stream.records[&1].base, base);
+    assert_eq!(base(&h.stream, &h.windows[0]), old);
     assert_eq!(h.stream.stats.encoded_source_bytes, before);
     assert!(!h.stream.records[&1].dirty.is_empty());
     h.windows[1].x = 160;
@@ -557,7 +580,6 @@ fn resize_epoch_and_cache_reset() {
     h.advance(4);
     let e = h.stream.records[&1].epoch;
     h.windows[0].signature.width = 64;
-    h.windows[0].stride = 64;
     h.change(1, [0, 224, 0, 255]);
     h.advance(4);
     assert_eq!(h.stream.records[&1].epoch, e + 1);
@@ -741,15 +763,14 @@ fn scene_validation_before_mutation() {
 #[test]
 fn source_stride_and_partial_edge() {
     let mut window = Window::new(1, 65, 33, false);
-    window.offset = 4;
-    window.stride = 160;
-    let mut pixels = vec![0; window.offset + 160 * 33];
-    pixels[window.offset + 160 * 32 + 128..][..2].copy_from_slice(&rgb565(224));
-    window.pixels = Arc::new(pixels);
+    let mut pixels = vec![0; 4 + 160 * 33];
+    pixels[4 + 160 * 32 + 128..][..2].copy_from_slice(&rgb565(224));
+    let raster = Raster { pixels: Arc::new(pixels), stride: 160, offset: 4, ..Raster::default() };
+    window.show(raster.clone());
     assert_eq!(window.tile_rect(3), Rect::new(64, 32, 1, 1));
     assert_eq!(window.cell(window.tile_rect(3), PixelFormat::Rgb332).unwrap(), [224]);
     assert!(window.cell(Rect::new(65, 32, 1, 1), PixelFormat::Rgb332).is_err());
-    window.offset = usize::MAX;
+    window.show(Raster { offset: usize::MAX, ..raster });
     assert!(window.cell(window.tile_rect(3), PixelFormat::Rgb332).is_err());
 }
 
@@ -827,7 +848,6 @@ fn blocked_new_scene_never_sends_dependent_pixels() {
     h.red(1);
     h.advance(4);
     h.windows[0].signature.width = 64;
-    h.windows[0].stride = 64;
     h.change(1, [0, 224, 0, 255]);
     h.flow.tokens = 40.0;
     let n = h.stream.stats.window_tiles;
@@ -852,7 +872,7 @@ fn admission_failure_preserves_the_last_sent_base() {
     let mut h = Harness::new();
     h.red(1);
     h.advance(4);
-    let base = h.stream.records[&1].base.clone();
+    let before = base(&h.stream, &h.windows[0]);
     h.change(1, [0, 224, 0, 255]);
     h.flow.lanes[CONTROL].flight = h.flow.credit - 1;
     h.stream
@@ -865,7 +885,7 @@ fn admission_failure_preserves_the_last_sent_base() {
             Instant::now(),
         )
         .unwrap();
-    assert_eq!(h.stream.records[&1].base, base);
+    assert_eq!(base(&h.stream, &h.windows[0]), before);
     assert!(!h.stream.records[&1].dirty.is_empty());
     // More damage while blocked replaces the source, without queuing
     // intermediate colours or advancing the base the client has seen.
@@ -1081,8 +1101,8 @@ fn lanes_busy_window_drains_control_then_sends_its_latest_pixels_on_screen() {
     let record = &stream.records[&1];
     assert_eq!(record.lane, SCREEN);
     assert!(record.dirty.is_empty());
-    for (tile, base) in &record.base {
-        assert_eq!(*base, window.cell(window.tile_rect(*tile), PixelFormat::Rgb332).unwrap());
+    for (tile, base) in base(&stream, &window) {
+        assert_eq!(base, window.cell(window.tile_rect(tile), PixelFormat::Rgb332).unwrap());
     }
 }
 
@@ -1114,7 +1134,7 @@ fn lanes_three_changed_cells_among_unchanged_damage_choose_control() {
     for tile in [0, 6, 24] {
         let rect = window.tile_rect(tile);
         let at = (rect.y as usize * 320 + rect.x as usize) * 2;
-        Arc::make_mut(&mut window.pixels)[at..at + 2].copy_from_slice(&rgb565(0x1c));
+        window.paint()[at..at + 2].copy_from_slice(&rgb565(0x1c));
     }
     stream.pixels_changed(&window, window.bounds(), 1);
     pass(&mut stream, &mut flow, &window);
@@ -1216,7 +1236,7 @@ fn lanes_reset_sends_lane_closed_before_any_replacement() {
     // Six cells of noise in a row.
     let mut w = Window::new(1, 384, 32, false);
     let mut seed = 12345u32;
-    w.pixels = Arc::new(
+    w.put(
         (0..384 * 32)
             .flat_map(|_| {
                 seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
@@ -1292,7 +1312,7 @@ fn lanes_reset_sends_lane_closed_before_any_replacement() {
     let mut second = Vec::new();
     for cells in [0..4, 4..6] {
         for c in cells {
-            for byte in &mut Arc::make_mut(&mut windows[0].pixels)[(c * 64 + 5) * 2..][..2] {
+            for byte in &mut windows[0].paint()[(c * 64 + 5) * 2..][..2] {
                 *byte ^= 0xff;
             }
         }
@@ -1321,8 +1341,7 @@ fn lanes_reset_sends_lane_closed_before_any_replacement() {
         1
     );
     // It leans only on the cells that arrived, and on nothing learned.
-    let kept = &stream.records[&1].base;
-    let known = kept.iter().filter(|(t, _)| **t < 4).map(|(&t, raw)| (t, raw.clone())).collect();
+    let known = base(&stream, &windows[0]).into_iter().filter(|(t, _)| *t < 4).collect();
     let again: Vec<_> = third[CONTROL][1..].iter().flat_map(|p| cells_of(p, &windows[0], PixelFormat::Rgb332, &known, &mut Slots::default())).collect();
     assert_eq!(again, [4, 5]);
     // The lane's leftovers arrive before LANE, or after it and are ignored.
@@ -1350,7 +1369,7 @@ fn draw_sends_built_in_commands_only_over_cells_in_sync() {
     canvas.take();
     let mut w = Window::new(1, 320, 96, false);
     w.focused = true;
-    w.pixels = Arc::new(canvas.raw().to_vec());
+    w.put(canvas.raw().to_vec());
     let pass = |flow: &mut Flow, stream: &mut WindowStream, w: &Window| {
         flow.tokens = 1e9;
         stream.media(std::slice::from_ref(w), viewport, (0, 0), 0, flow, now).unwrap();
@@ -1373,15 +1392,13 @@ fn draw_sends_built_in_commands_only_over_cells_in_sync() {
     let kinds = |ps: &[protocol::Packet]| ps.iter().map(|p| p.kind).collect::<BTreeSet<_>>();
     let first = pass(&mut flow, &mut stream, &w);
     assert!(kinds(&first).contains(&protocol::WINDOW_TILE));
-    let mut client = w.pixels.to_vec();
+    let mut client = w.raster().pixels.to_vec();
 
     // Text and a scroll: one small DRAW, which reproduces the pixels.
     canvas.text(8, 8, 0x03, "hello 中文 ┌─┐");
     canvas.copy(rdui::Rect::new(0, 0, 320, 40), 0, 17);
-    let (ops, dirty) = canvas.take();
-    assert!(dirty.is_none());
-    w.pixels = Arc::new(canvas.raw().to_vec());
-    stream.drawn(&w, ops, false);
+    w.put(canvas.raw().to_vec());
+    stream.drawn(&w, canvas.take());
     stream.pixels_changed(&w, Rect::new(0, 0, 320, 96), 1);
     let second = pass(&mut flow, &mut stream, &w);
     assert_eq!(second.iter().map(|p| p.kind).collect::<Vec<_>>(), [draw::KIND]);
@@ -1391,19 +1408,16 @@ fn draw_sends_built_in_commands_only_over_cells_in_sync() {
     for op in &d.ops {
         surface.apply(op);
     }
-    assert_eq!(client, *w.pixels);
+    assert_eq!(client, *w.raster().pixels);
     assert!(stream.records[&1].dirty.is_empty());
     for t in 0..w.tile_count() {
-        assert_eq!(stream.records[&1].base[&t], w.cell(w.tile_rect(t), stream.pixel_format).unwrap());
+        assert!(stream.records[&1].base.current(&w, t));
     }
 
-    // Pixels drawn without a command: tiles, and the batch is dropped.
-    canvas.pixels(rdui::Rect::new(0, 0, 2, 2), &[0xe0; 4]);
-    canvas.text(100, 60, 0x03, "x");
-    let (ops, dirty) = canvas.take();
-    assert!(dirty.is_some());
-    w.pixels = Arc::new(canvas.raw().to_vec());
-    stream.drawn(&w, ops, true);
+    // Too many commands: tiles, and the batch is dropped.
+    too_much(&mut canvas);
+    w.put(canvas.raw().to_vec());
+    stream.drawn(&w, canvas.take());
     stream.pixels_changed(&w, Rect::new(0, 0, 320, 96), 2);
     let third = pass(&mut flow, &mut stream, &w);
     assert_eq!(kinds(&third), BTreeSet::from([protocol::WINDOW_TILE]));
@@ -1411,9 +1425,8 @@ fn draw_sends_built_in_commands_only_over_cells_in_sync() {
     // A batch can't start while a cell is pending: tiles again.
     stream.pixels_changed(&w, Rect::new(256, 64, 64, 32), 3);
     canvas.text(8, 60, 0x03, "y");
-    let (ops, _) = canvas.take();
-    w.pixels = Arc::new(canvas.raw().to_vec());
-    stream.drawn(&w, ops, false);
+    w.put(canvas.raw().to_vec());
+    stream.drawn(&w, canvas.take());
     stream.pixels_changed(&w, Rect::new(0, 0, 320, 96), 3);
     let fourth = pass(&mut flow, &mut stream, &w);
     assert_eq!(kinds(&fourth), BTreeSet::from([protocol::WINDOW_TILE]));
@@ -1421,12 +1434,18 @@ fn draw_sends_built_in_commands_only_over_cells_in_sync() {
     // Without draw-v1, commands are only pixels.
     stream.draw = false;
     canvas.text(8, 8, 0x03, "z");
-    let (ops, _) = canvas.take();
-    w.pixels = Arc::new(canvas.raw().to_vec());
-    stream.drawn(&w, ops, false);
+    w.put(canvas.raw().to_vec());
+    stream.drawn(&w, canvas.take());
     stream.pixels_changed(&w, Rect::new(0, 0, 320, 96), 4);
     let fifth = pass(&mut flow, &mut stream, &w);
     assert_eq!(kinds(&fifth), BTreeSet::from([protocol::WINDOW_TILE]));
+}
+
+/// More commands than a batch may have.
+fn too_much(canvas: &mut rdui::Canvas) {
+    for i in 0..1500 {
+        canvas.text(0, 8, i as u16, &"command ".repeat(9)[..40]);
+    }
 }
 
 /// A canvas laid out anew, with more commands than a slow link admits at once.
@@ -1454,9 +1473,8 @@ fn built_in_windows_open_by_draw_in_parts_that_a_slow_link_admits() {
     (w.deep, w.focused) = (true, true);
     h.windows.push(w);
     let commands = |h: &mut Harness, canvas: &mut rdui::Canvas| {
-        let (ops, dirty) = canvas.take();
-        h.windows[0].pixels = Arc::new(canvas.raw().to_vec());
-        h.stream.drawn(&h.windows[0], ops, dirty.is_some());
+        h.windows[0].put(canvas.raw().to_vec());
+        h.stream.drawn(&h.windows[0], canvas.take());
         h.stream.pixels_changed(&h.windows[0], Rect::new(0, 0, 320, 240), h.tick);
     };
     let parts = |h: &Harness| -> Vec<bool> {
@@ -1487,12 +1505,12 @@ fn built_in_windows_open_by_draw_in_parts_that_a_slow_link_admits() {
     assert_eq!(parts(&h), [true, false]);
     assert!(h.canvas.windows[&1].raw == canvas.raw());
 
-    // Pixels without commands end the change halfway: tiles that need no base.
+    // Too many commands end the change halfway: tiles that need no base.
     h.trace.clear();
     full_canvas(&mut canvas, 3);
     commands(&mut h, &mut canvas);
     h.advance(1);
-    canvas.pixels(rdui::Rect::new(0, 0, 2, 2), &[0xF800; 4]);
+    too_much(&mut canvas);
     commands(&mut h, &mut canvas);
     h.advance(24);
     assert_eq!(parts(&h), [true]);
@@ -1509,6 +1527,31 @@ fn built_in_windows_open_by_draw_in_parts_that_a_slow_link_admits() {
 }
 
 #[test]
+fn a_lane_lost_after_a_window_shrank_leaves_only_cells_that_it_has() {
+    use rdehost::delivery::SCREEN;
+    let mut h = Harness::new();
+    h.canvas.lane_token = Some("test".into());
+    h.flow.screen = true;
+    h.add(1, 0, 0, 640, 320, [0, 0, 224, 255], false);
+    let pass = |h: &mut Harness| {
+        h.flow.tokens = 1e9;
+        h.stream.media(&h.windows, h.viewport, (0, 0), 0, &mut h.flow, Instant::now()).unwrap();
+        h.flow.flush(SCREEN, &mut Vec::new(), false).unwrap();
+    };
+    pass(&mut h);
+    let w = &mut h.windows[0];
+    (w.signature.width, w.signature.height) = (64, 32);
+    fill(w, [0, 224, 0, 255]);
+    pass(&mut h);
+    let lost = h.flow.reset_screen(1, false);
+    assert!(lost.iter().any(|&(_, t)| t > 0), "{lost:?}");
+    h.stream.screen_reset(&lost);
+    h.advance(4);
+    assert!(h.stream.records[&1].dirty.is_empty(), "{:?}", h.stream.records[&1].dirty);
+    assert_eq!(h.pixel(0, 0), [0, 255, 0, 255]);
+}
+
+#[test]
 fn a_lane_lost_between_the_parts_of_a_change_is_repaired_by_tiles() {
     use rdehost::delivery::SCREEN;
     use rdproto::draw::{self, Draw};
@@ -1522,8 +1565,8 @@ fn a_lane_lost_between_the_parts_of_a_change_is_repaired_by_tiles() {
     full_canvas(&mut canvas, 5);
     let mut w = Window::new(1, 320, 240, false);
     w.deep = true;
-    w.pixels = Arc::new(canvas.raw().to_vec());
-    stream.drawn(&w, canvas.take().0, false);
+    w.put(canvas.raw().to_vec());
+    stream.drawn(&w, canvas.take());
     let pass = |flow: &mut Flow, stream: &mut WindowStream, w: &Window| {
         flow.tokens = 8192.0;
         stream.media(std::slice::from_ref(w), viewport, (0, 0), 0, flow, now).unwrap();
@@ -1629,7 +1672,7 @@ fn shell_restore_holds_pixels_when_its_signature_changes_before_scene_applied() 
             apply(&mut canvas, repaired);
             assert_eq!(canvas.windows[&id].raw, window.cell(window.tile_rect(0), PixelFormat::Rgb332).unwrap());
             flow.applied(lane, flow.lanes[lane].sequence, now).unwrap();
-            Arc::make_mut(&mut window.pixels)[0] ^= 0xff;
+            window.paint()[0] ^= 0xff;
             stream.pixels_changed(&window, Rect::new(0, 0, 1, 1), 1);
             apply(&mut canvas, pass(&mut flow, &mut stream, &window));
             assert_eq!(canvas.windows[&id].raw, window.cell(window.tile_rect(0), PixelFormat::Rgb332).unwrap());
@@ -1693,7 +1736,8 @@ fn raster_scroll_fixture(format: PixelFormat, alpha: bool) -> Harness {
     h.add(1, 0, 0, 265, 197, [0; 4], alpha);
     let w = &mut h.windows[0];
     let step = 2 + usize::from(alpha);
-    for (y, row) in Arc::make_mut(&mut w.pixels).chunks_exact_mut(w.stride).enumerate() {
+    let stride = w.raster().stride;
+    for (y, row) in w.paint().chunks_exact_mut(stride).enumerate() {
         for (x, pixel) in row.chunks_exact_mut(step).enumerate() {
             let value = if y % 19 < 4 { 0 } else { (x / 4 + y * 7) as u8 };
             pixel[..2].copy_from_slice(&rgb565(value));
@@ -1710,10 +1754,11 @@ fn raster_scroll_fixture(format: PixelFormat, alpha: bool) -> Harness {
 
 fn move_raster_rows(h: &mut Harness, dy: i32) {
     let w = &mut h.windows[0];
-    let pixels = Arc::make_mut(&mut w.pixels);
-    let top = 5 * w.stride;
-    let bottom = pixels.len() - 9 * w.stride;
-    let delta = dy.unsigned_abs() as usize * w.stride;
+    let stride = w.raster().stride;
+    let mut pixels = w.paint();
+    let top = 5 * stride;
+    let bottom = pixels.len() - 9 * stride;
+    let delta = dy.unsigned_abs() as usize * stride;
     if dy < 0 {
         pixels.copy_within(top + delta..bottom, top);
         pixels[bottom - delta..bottom].fill(0);
@@ -1722,7 +1767,8 @@ fn move_raster_rows(h: &mut Harness, dy: i32) {
         pixels[top..top + delta].fill(0);
     }
     // A caret in the middle of the scroll requires a residual update.
-    pixels[80 * w.stride..80 * w.stride + 2].fill(255);
+    pixels[80 * stride..80 * stride + 2].fill(255);
+    drop(pixels);
     h.stream.pixels_changed(w, Rect::new(0, 5, 265, 183), h.tick);
 }
 
@@ -1730,13 +1776,13 @@ fn check_raster(h: &Harness) {
     let w = &h.windows[0];
     let expected = match h.stream.pixel_format {
         PixelFormat::Rgb332 => low_pixels(w),
-        PixelFormat::Rgb565 => w.pixels.to_vec(),
+        PixelFormat::Rgb565 => w.raster().pixels.to_vec(),
     };
     assert!(h.canvas.windows[&1].raw == expected, "client raster differs");
-    for t in 0..w.tile_count() {
-        assert!(h.stream.records[&1].base[&t] == w.cell(w.tile_rect(t), h.stream.pixel_format).unwrap(),
-                "wrong base for cell {t}");
+    for (t, pixels) in base(&h.stream, w) {
+        assert!(pixels == w.cell(w.tile_rect(t), h.stream.pixel_format).unwrap(), "wrong base for cell {t}");
     }
+    assert_eq!(h.stream.records[&1].base.len(), w.tile_count());
 }
 
 #[test]
@@ -1752,14 +1798,16 @@ fn raster_scroll_leaves_only_the_exposed_strip_to_code() {
             pixel.fill(if seed >> 31 == 0 { 0 } else { 255 });
         }
     };
-    paint(Arc::make_mut(&mut h.windows[0].pixels).as_mut_slice());
+    paint(&mut h.windows[0].paint());
     h.advance(10);
     check_raster(&h);
     h.trace.clear();
     let w = &mut h.windows[0];
-    let pixels = Arc::make_mut(&mut w.pixels);
-    pixels.copy_within(17 * w.stride.., 0);
-    paint(&mut pixels[143 * w.stride..]);
+    let stride = w.raster().stride;
+    let mut pixels = w.paint();
+    pixels.copy_within(17 * stride.., 0);
+    paint(&mut pixels[143 * stride..]);
+    drop(pixels);
     h.stream.pixels_changed(w, w.bounds(), h.tick);
     h.advance(6);
     assert_eq!(h.trace[0].kind, rdproto::draw::KIND);
@@ -1804,7 +1852,8 @@ fn raster_scroll_replays_both_directions_caret_and_next_delta() {
                 assert!(ops.iter().all(|op| matches!(op, rdproto::draw::Op::Copy { dx: 0, dy: d, .. } if i32::from(*d) == dy)));
                 check_raster(&h);
                 let w = &mut h.windows[0];
-                Arc::make_mut(&mut w.pixels)[80 * w.stride..80 * w.stride + 2].fill(0);
+                let at = 80 * w.raster().stride;
+                w.paint()[at..at + 2].fill(0);
                 h.stream.pixels_changed(w, Rect::new(0, 80, 1, 1), h.tick);
                 h.advance(2);
                 check_raster(&h);
@@ -1818,14 +1867,15 @@ fn raster_scroll_preserves_hidden_unread_and_unnegotiated_cells() {
     let mut h = raster_scroll_fixture(PixelFormat::Rgb565, true);
     h.add(2, 64, 64, 64, 64, [0, 0, 0, 255], false);
     h.advance(3);
-    let before = h.stream.records[&1].base.clone();
+    let before = base(&h.stream, &h.windows[0]);
     h.windows[0].source_dirty.insert(7);
     move_raster_rows(&mut h, -19);
     h.advance(10);
     assert!(h.trace.iter().any(|p| p.kind == rdproto::draw::KIND));
+    let after = base(&h.stream, &h.windows[0]);
     for t in [11, 12, 16, 17] {
         assert!(h.stream.records[&1].dirty.contains(&t));
-        assert!(h.stream.records[&1].base[&t] == before[&t]);
+        assert!(after[&t] == before[&t]);
     }
     h.windows.pop();
     h.windows[0].source_dirty.clear();
@@ -1847,13 +1897,13 @@ fn raster_scroll_waits_for_credit_and_repairs_a_lost_copy() {
     h.canvas.lane_token = Some("test".into());
     h.flow.screen = true;
     move_raster_rows(&mut h, -19);
-    let old = h.stream.records[&1].base.clone();
+    let old = base(&h.stream, &h.windows[0]);
     let send = |h: &mut Harness, tokens| {
         h.flow.tokens = tokens;
         h.stream.media(&h.windows, h.viewport, (0, 0), h.tick, &mut h.flow, Instant::now()).unwrap();
     };
     send(&mut h, 64.0);
-    assert!(h.stream.records[&1].base == old);
+    assert!(base(&h.stream, &h.windows[0]) == old);
     assert_eq!(h.flow.queued(), 0);
     send(&mut h, 8192.0);
     let mut sent = vec![];
@@ -1865,8 +1915,8 @@ fn raster_scroll_waits_for_credit_and_repairs_a_lost_copy() {
     h.canvas.apply_lane(1, first).unwrap();
     let pending = h.flow.reset_screen(1, false);
     h.stream.screen_reset(&pending);
-    for (&t, base) in &h.stream.records[&1].base {
-        assert!(base == &old[&t], "cell {t} advanced without recovery");
+    for (t, base) in base(&h.stream, &h.windows[0]) {
+        assert!(base == old[&t], "cell {t} advanced without recovery");
     }
     h.advance(24);
     assert_eq!(h.trace[0].kind, protocol::LANE);
@@ -1883,7 +1933,8 @@ fn raster_scroll_finds_a_narrow_pane_between_static_columns() {
     h.add(1, 0, 0, 256, 512, [0; 4], false);
     // The only moving column is odd. Probing every second tile misses it.
     let paint = |w: &mut Window, offset: usize| {
-        for (y, row) in Arc::make_mut(&mut w.pixels).chunks_exact_mut(w.stride).enumerate() {
+        let stride = w.raster().stride;
+        for (y, row) in w.paint().chunks_exact_mut(stride).enumerate() {
             row[130..132].copy_from_slice(&rgb565((y + offset) as u8));
         }
     };
@@ -1926,7 +1977,8 @@ fn raster_scroll_keeps_one_cursor_repaint_off_congested_or_stalled_lanes() {
             }
         };
         for offset in [0, 17] {
-            for (y, row) in Arc::make_mut(&mut w.pixels).chunks_exact_mut(w.stride).enumerate() {
+            let stride = w.raster().stride;
+            for (y, row) in w.paint().chunks_exact_mut(stride).enumerate() {
                 for cell in row.chunks_exact_mut(128) {
                     cell[..2].copy_from_slice(&rgb565((y + offset) as u8));
                 }
@@ -1945,7 +1997,7 @@ fn raster_scroll_keeps_one_cursor_repaint_off_congested_or_stalled_lanes() {
             }
         }
         for lane in [expected, CONTROL] {
-            Arc::make_mut(&mut w.pixels)[0] ^= 0xff;
+            w.paint()[0] ^= 0xff;
             stream.pixels_changed(&w, Rect::new(0, 0, 1, 1), 1);
             send(&w, &mut stream, &mut flow, now + Duration::from_millis(after));
             assert_eq!(stream.records[&1].lane, lane);
@@ -1967,14 +2019,14 @@ fn joint_packets_skip_unread_and_occluded_cells_and_leave_exact_delta_bases() {
         h.add(2, 64, 0, 64, 32, [0, 224, 0, 255], false);
         let w = &mut h.windows[0];
         w.source_dirty.insert(0);
-        for (i, p) in Arc::make_mut(&mut w.pixels).chunks_exact_mut(2 + usize::from(alpha)).enumerate() {
+        for (i, p) in w.paint().chunks_exact_mut(2 + usize::from(alpha)).enumerate() {
             if i % 13 == 0 { p.fill(255); }
         }
         h.advance(12);
         assert!(h.trace.iter().any(joint));
         for t in [0, 1, 5] {
             assert!(h.stream.records[&1].dirty.contains(&t));
-            assert!(!h.stream.records[&1].base.contains_key(&t));
+            assert!(!h.stream.records[&1].base.has(t));
         }
         h.windows.pop();
         h.windows[0].source_dirty.clear();
@@ -1982,8 +2034,8 @@ fn joint_packets_skip_unread_and_occluded_cells_and_leave_exact_delta_bases() {
         check_raster(&h);
 
         let w = &mut h.windows[0];
-        let offset = w.stride * 65 + 128 * (2 + usize::from(alpha));
-        Arc::make_mut(&mut w.pixels)[offset..offset + 2].fill(0);
+        let offset = w.raster().stride * 65 + 128 * (2 + usize::from(alpha));
+        w.paint()[offset..offset + 2].fill(0);
         h.stream.pixels_changed(w, Rect::new(128, 65, 1, 1), h.tick);
         h.trace.clear();
         h.advance(4);
@@ -2002,16 +2054,16 @@ fn admission_and_screen_loss_preserve_all_dependencies() {
     h.canvas.lane_token = Some("test".into());
     h.flow.screen = true;
     let w = &mut h.windows[0];
-    for (i, pixel) in Arc::make_mut(&mut w.pixels).chunks_exact_mut(2).enumerate() {
+    for (i, pixel) in w.paint().chunks_exact_mut(2).enumerate() {
         if i % 31 == 0 { pixel.fill(255); }
     }
     h.stream.pixels_changed(w, w.bounds(), h.tick);
-    let old = h.stream.records[&1].base.clone();
+    let old = base(&h.stream, &h.windows[0]);
     for tokens in [64.0, 8192.0] {
         h.flow.tokens = tokens;
         h.stream.media(&h.windows, h.viewport, (0, 0), h.tick, &mut h.flow, Instant::now()).unwrap();
         if tokens == 64.0 {
-            assert!(h.stream.records[&1].base == old);
+            assert!(base(&h.stream, &h.windows[0]) == old);
             assert_eq!(h.flow.queued(), 0);
         }
     }
@@ -2025,7 +2077,7 @@ fn admission_and_screen_loss_preserve_all_dependencies() {
     assert!(!pending.is_empty());
     h.stream.screen_reset(&pending);
     for (_, t) in pending {
-        assert!(!h.stream.records[&1].base.contains_key(&t));
+        assert!(!h.stream.records[&1].base.has(t));
     }
     h.advance(24);
     check_raster(&h);
@@ -2053,7 +2105,7 @@ fn typing_holds_background_repaints_without_deferring_an_echo_or_advancing_bases
     for lane in [CONTROL, SCREEN] {
         flow.applied(lane, flow.lanes[lane].sequence, now).unwrap();
     }
-    let old = stream.records[&1].base.clone();
+    let old = base(&stream, &windows[0]);
     assert_eq!(old.len(), 8);
     assert!(flow.media(SCREEN, protocol::WINDOW_TILE, &[0; 8176], None, now).unwrap());
     flow.flush(SCREEN, &mut Vec::new(), false).unwrap();
@@ -2067,19 +2119,19 @@ fn typing_holds_background_repaints_without_deferring_an_echo_or_advancing_bases
     assert!(stream.records[&2].dirty.is_empty());
     assert_eq!(stream.records[&2].lane, CONTROL);
     assert_eq!(stream.records[&1].dirty.len(), 8);
-    assert!(stream.records[&1].base == old);
+    assert!(base(&stream, &windows[0]) == old);
     let mut fresh = Window::new(3, 256, 64, false);
     fresh.y = 64;
     windows.push(fresh);
     send(&mut stream, &mut flow, &windows, typing + Duration::from_millis(20));
     assert_eq!(stream.records[&3].base.len(), 8);
-    assert!(stream.records[&1].base == old);
+    assert!(base(&stream, &windows[0]) == old);
     fill(&mut windows[0], [224, 0, 0, 255]);
     stream.pixels_changed(&windows[0], windows[0].bounds(), 1);
     send(&mut stream, &mut flow, &windows, typing + Duration::from_secs(2));
     assert!(stream.records[&1].dirty.is_empty());
-    for (&cell, bytes) in &stream.records[&1].base {
-        assert_eq!(*bytes, windows[0].cell(windows[0].tile_rect(cell), PixelFormat::Rgb332).unwrap());
+    for (cell, bytes) in base(&stream, &windows[0]) {
+        assert_eq!(bytes, windows[0].cell(windows[0].tile_rect(cell), PixelFormat::Rgb332).unwrap());
     }
 }
 
@@ -2090,7 +2142,8 @@ fn shaded_text_repaints_use_bounded_packets_and_replay_without_font_commands() {
     h.canvas.profile = protocol::Profile::Medium;
     h.add(1, 0, 0, 319, 223, [0, 0, 0, 255], true);
     let w = &mut h.windows[0];
-    for (row, line) in Arc::make_mut(&mut w.pixels).chunks_exact_mut(w.stride).enumerate() {
+    let stride = w.raster().stride;
+    for (row, line) in w.paint().chunks_exact_mut(stride).enumerate() {
         for (x, pixel) in line.chunks_exact_mut(3).enumerate() {
             if row % 19 < 13 && x % 9 < 4 {
                 let shade = ((x % 27 + row % 19 * 7) % 70) as u8;
@@ -2117,7 +2170,8 @@ fn shaded_patterns_learn_from_the_old_page_and_survive_a_lane_reset() {
     h.add(1, 0, 0, 319, 223, [0, 0, 0, 255], false);
     let repaint = |h: &mut Harness, shift: usize| {
         let w = &mut h.windows[0];
-        for (y, row) in Arc::make_mut(&mut w.pixels).chunks_exact_mut(w.stride).enumerate() {
+        let stride = w.raster().stride;
+        for (y, row) in w.paint().chunks_exact_mut(stride).enumerate() {
             for (x, pixel) in row.chunks_exact_mut(2).enumerate() {
                 let (dx, dy) = ((x + shift) % 10, y % 15);
                 let shade = if dx < 6 && dy < 11 { 1 + dx * 97 + dy * 6151 } else { 0 };
@@ -2170,7 +2224,7 @@ fn a_busy_background_window_can_send_an_incompressible_cell() {
         flow.applied(CONTROL, flow.lanes[CONTROL].sequence, start).unwrap();
 
         let mut seed = 23u32;
-        for byte in Arc::make_mut(&mut w.pixels) {
+        for byte in w.paint().iter_mut() {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             *byte = (seed >> 24) as u8;
         }
@@ -2195,14 +2249,14 @@ fn hot_cells_still_share_a_packet_without_bypassing_the_background_allowance() {
     h.add(1, 0, 0, 320, 192, [0, 0, 0, 255], false);
     h.advance(12);
     let w = &mut h.windows[0];
-    let before = h.stream.records[&1].base.clone();
+    let before = base(&h.stream, w);
     fill(w, [224, 0, 0, 255]);
     for tick in 1..=3 {
         h.stream.pixels_changed(w, w.bounds(), tick);
     }
     h.flow.background_tokens = 0.0;
     h.stream.media(&h.windows, h.viewport, (0,0), 3, &mut h.flow, Instant::now()).unwrap();
-    assert!(h.stream.records[&1].base == before);
+    assert!(base(&h.stream, &h.windows[0]) == before);
     assert_eq!(h.flow.queued(), 0);
     h.flow.background_tokens = 4096.0;
     h.stream.media(&h.windows, h.viewport, (0,0), 3, &mut h.flow, Instant::now()).unwrap();

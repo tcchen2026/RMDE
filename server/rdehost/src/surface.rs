@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use crate::window::{Rect, Window};
+use crate::window::{Raster, Rect, Signature, Window};
 use rdproto::color;
 use smithay::{
     reexports::wayland_server::{
@@ -220,19 +220,8 @@ pub(crate) fn acquire(
                             ) {
                                 return Err("unsupported SHM format");
                             }
-                            let xrgb = spec.format == wl_shm::Format::Xrgb8888;
-                            let step = if cursor { 4 } else if xrgb { 2 } else { 3 };
-                            let bytes = width * height * step;
-                            let resized = image.width != width
-                                || image.height != height
-                                || image.xrgb != xrgb
-                                || image.cursor != cursor
-                                || image.pixels.is_empty();
-                            let shared = window
-                                .as_ref()
-                                .is_some_and(|w| Arc::ptr_eq(&w.pixels, &image.pixels));
-                            let direct = surfaces == 1
-                                && attrs.buffer_scale == 1
+                            let full = Rect::new(0, 0, width as i32, height as i32);
+                            let plain = attrs.buffer_scale == 1
                                 && attrs.buffer_transform == Transform::Normal.into()
                                 && source.is_none_or(|r| {
                                     r.loc.x == 0.0
@@ -242,6 +231,20 @@ pub(crate) fn acquire(
                                 })
                                 && destination
                                     .is_none_or(|s| s.w == width as i32 && s.h == height as i32);
+                            // Toolkits send alpha for windows that have none.
+                            let solid = if plain && !cursor { opaque_parts(&attrs.opaque_region, full) } else { vec![] };
+                            let xrgb = spec.format == wl_shm::Format::Xrgb8888 || solid.iter().any(|r| r.contains(full));
+                            let step = if cursor { 4 } else if xrgb { 2 } else { 3 };
+                            let bytes = width * height * step;
+                            let resized = image.width != width
+                                || image.height != height
+                                || image.xrgb != xrgb
+                                || image.cursor != cursor
+                                || image.pixels.is_empty();
+                            let shared = window
+                                .as_ref()
+                                .is_some_and(|w| Arc::ptr_eq(&w.raster().pixels, &image.pixels));
+                            let direct = surfaces == 1 && plain;
                             if resized || (shared && !direct) {
                                 let Some(charge) = PixelCharge::reserve(budget, bytes) else {
                                     image.missed = true;
@@ -254,12 +257,6 @@ pub(crate) fn acquire(
                                 } else {
                                     image.pixels.as_ref().clone()
                                 });
-                            } else if let Some(window) = window.as_deref_mut() {
-                                // Release the shared window view before an in-place update.
-                                if Arc::ptr_eq(&window.pixels, &image.pixels) {
-                                    window.pixels = Arc::default();
-                                    window.capture = None;
-                                }
                             }
                             image.width = width;
                             image.height = height;
@@ -267,9 +264,8 @@ pub(crate) fn acquire(
                             image.cursor = cursor;
                             update_size(image)?;
                             let mapping = image.mapping();
-                            let full = Rect::new(0, 0, width as i32, height as i32);
                             let missed = std::mem::take(&mut image.missed);
-                            let rects = if resized || missed {
+                            let rects: Vec<_> = if resized || missed {
                                 vec![full]
                             } else {
                                 damage
@@ -285,6 +281,11 @@ pub(crate) fn acquire(
                                     })
                                     .collect()
                             };
+                            // Release the shared window view before an in-place update.
+                            if let Some(window) = window.as_deref_mut().filter(|w| Arc::ptr_eq(&w.raster().pixels, &image.pixels)) {
+                                window.release(&rects);
+                                window.capture = None;
+                            }
                             let pixels = Arc::make_mut(&mut image.pixels);
                             for rect in rects {
                                 for y in rect.y as usize..(rect.y + rect.h) as usize {
@@ -304,6 +305,9 @@ pub(crate) fn acquire(
                                             pixels[dst + 2] = p[3];
                                         }
                                     }
+                                }
+                                if !xrgb {
+                                    solidify(pixels, width, &solid, rect);
                                 }
                                 if let Some(dirty) = mapping.to_surface(rect) {
                                     image.dirty.push(dirty);
@@ -348,9 +352,12 @@ pub(crate) fn acquire(
             image.opaque = attrs.opaque_region.clone();
             image.input = attrs.input_region.clone();
             if changed {
-                image
-                    .dirty
-                    .push(Rect::new(0, 0, image.size.0, image.size.1));
+                let full = Rect::new(0, 0, image.size.0, image.size.1);
+                image.dirty.push(full);
+                if image.plain() && !image.xrgb && !image.cursor {
+                    let (solid, width) = (opaque_parts(&image.opaque, full), image.width);
+                    solidify(Arc::make_mut(&mut image.pixels), width, &solid, full);
+                }
             }
         },
         |_, _, _| true,
@@ -374,6 +381,29 @@ pub(crate) fn acquire(
         })
 }
 
+/// The parts of a surface that it says are opaque, within `bounds`.
+fn opaque_parts(region: &Option<RegionAttributes>, bounds: Rect) -> Vec<Rect> {
+    let mut parts: Vec<Rect> = vec![];
+    for (kind, r) in region.iter().flat_map(|region| &region.rects) {
+        let rect = Rect::new(r.loc.x, r.loc.y, r.size.w, r.size.h);
+        match kind {
+            RectangleKind::Add => parts.extend(rect.intersection(bounds)),
+            RectangleKind::Subtract => parts.retain(|part| part.intersection(rect).is_none()),
+        }
+    }
+    parts
+}
+
+/// Has the alpha of what is opaque say so, in `part` of an image. Then the
+/// viewer can have the very bytes.
+fn solidify(pixels: &mut Vec<u8>, width: usize, solid: &[Rect], part: Rect) {
+    for r in solid.iter().filter_map(|r| r.intersection(part)) {
+        for row in pixels.chunks_exact_mut(width * 3).skip(r.y as usize).take(r.h as usize) {
+            row[r.x as usize * 3..][..r.w as usize * 3].iter_mut().skip(2).step_by(3).for_each(|alpha| *alpha = 255);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Mapping {
     width: usize,
@@ -384,6 +414,13 @@ struct Mapping {
     size: (i32, i32),
 }
 impl Image {
+    /// Whether its pixels are the surface's, one for one.
+    fn plain(&self) -> bool {
+        self.scale == 1
+            && self.transform == Transform::Normal
+            && self.src == (0.0, 0.0, self.width as f64, self.height as f64)
+            && self.size == (self.width as i32, self.height as i32)
+    }
     fn mapping(&self) -> Mapping {
         Mapping {
             width: self.width,
@@ -572,27 +609,8 @@ impl Layer {
         if self.image.xrgb {
             return vec![self.bounds()];
         }
-        let Some(region) = &self.image.opaque else {
-            return vec![];
-        };
-        let mut rects: Vec<Rect> = vec![];
-        for (kind, r) in &region.rects {
-            let rect = Rect::new(
-                r.loc.x.saturating_add(self.x),
-                r.loc.y.saturating_add(self.y),
-                r.size.w,
-                r.size.h,
-            );
-            match kind {
-                RectangleKind::Add => {
-                    if let Some(r) = rect.intersection(self.bounds()) {
-                        rects.push(r);
-                    }
-                }
-                RectangleKind::Subtract => rects.retain(|r| r.intersection(rect).is_none()),
-            }
-        }
-        rects
+        let own = Rect::new(0, 0, self.image.size.0, self.image.size.1);
+        opaque_parts(&self.image.opaque, own).into_iter().map(|r| r.offset(self.x, self.y)).collect()
     }
 }
 
@@ -643,7 +661,7 @@ pub(crate) fn flatten(
     let layers = layers(root);
     if layers.is_empty() {
         window.mapped = false;
-        window.pixels = Arc::default();
+        window.show(Raster::default());
         window.capture = None;
         return (old_geometry, None);
     }
@@ -679,6 +697,7 @@ pub(crate) fn flatten(
             "surface geometry exceeds supported bounds",
         );
         window.mapped = false;
+        window.show(Raster::default());
         return (old_geometry, None);
     }
     let opaque: Vec<_> = layers
@@ -704,78 +723,78 @@ pub(crate) fn flatten(
             .filter_map(|r| r.intersection(geometry))
             .reduce(|a, b| a.union(b))
     };
-    let direct = layers.len() == 1 && {
-        let image = &layers[0].image;
-        image.scale == 1
-            && image.transform == Transform::Normal
-            && image.src == (0.0, 0.0, image.width as f64, image.height as f64)
-            && image.size == (image.width as i32, image.height as i32)
-    };
+    let direct = layers.len() == 1 && layers[0].image.plain();
+    let part = damage.map(|r| r.offset(geometry.x.saturating_neg(), geometry.y.saturating_neg()));
+    let (width, height) = (geometry.w as u16, geometry.h as u16);
+    let signature = Signature { incarnation: window.signature.incarnation, width, height, alpha, opaque };
     if direct {
         let layer = &layers[0];
         let image = &layer.image;
         let step = if image.xrgb { 2 } else { 3 };
-        window.pixels = image.pixels.clone();
+        window.signature = signature;
         window.capture = image.charge.clone();
-        window.stride = image.width * step;
-        window.offset = ((geometry.y - layer.y) as usize * image.width
-            + (geometry.x - layer.x) as usize)
-            * step;
-        window.pixel_alpha = !image.xrgb;
-    } else if let Some(damage) = damage {
-        let step = 2 + usize::from(alpha);
-        let bytes = geometry.w as usize * geometry.h as usize * step;
-        if window.pixels.len() != bytes || Arc::strong_count(&window.pixels) != 1 {
+        window.show(Raster {
+            pixels: image.pixels.clone(),
+            stride: image.width * step,
+            offset: ((geometry.y - layer.y) as usize * image.width + (geometry.x - layer.x) as usize) * step,
+            alpha: !image.xrgb,
+            solid: true,
+        });
+    } else if let (Some(damage), Some(part)) = (damage, part) {
+        let raster = window.raster();
+        let stride = geometry.w as usize * (2 + usize::from(alpha));
+        let bytes = geometry.h as usize * stride;
+        if (raster.pixels.len(), raster.stride, raster.alpha) == (bytes, stride, alpha) && Arc::strong_count(&raster.pixels) == 1 {
+            window.signature = signature;
+            compose(&layers, geometry, damage, alpha, &mut window.change(&[part]));
+        } else {
             let Some(charge) = PixelCharge::reserve(budget, bytes) else {
                 window.capture_blocked = true;
                 return (old_geometry, None);
             };
+            let mut raster = Raster { solid: true, ..Raster::own(width, height, alpha) };
+            compose(&layers, geometry, damage, alpha, Arc::make_mut(&mut raster.pixels).as_mut_slice());
+            window.signature = signature;
             window.capture = Some(charge);
-            window.pixels = Arc::new(vec![0; bytes]);
-        }
-        window.stride = geometry.w as usize * step;
-        window.offset = 0;
-        window.pixel_alpha = alpha;
-        let pixels = Arc::make_mut(&mut window.pixels);
-        for y in damage.y..damage.y + damage.h {
-            for x in damage.x..damage.x + damage.w {
-                let mut pixel = [0u8; 4];
-                for layer in &layers {
-                    if !layer.bounds().contains(Rect::new(x, y, 1, 1)) {
-                        continue;
-                    }
-                    let p = layer.pixel(x, y);
-                    let a = u32::from(p[3]);
-                    for c in 0..4 {
-                        pixel[c] = (u32::from(p[c])
-                            + ((u32::from(pixel[c]) * (255 - a) + 127) / 255))
-                            .min(255) as u8;
-                    }
-                }
-                let offset = ((y - geometry.y) as usize * geometry.w as usize
-                    + (x - geometry.x) as usize)
-                    * step;
-                pixels[offset..offset + 2].copy_from_slice(&color::rgb(pixel[2], pixel[1], pixel[0]).to_le_bytes());
-                if alpha {
-                    pixels[offset + 2] = pixel[3];
-                }
-            }
+            window.show(raster);
         }
     }
     window.mapped = true;
-    window.signature.width = geometry.w as u16;
-    window.signature.height = geometry.h as u16;
-    window.signature.alpha = alpha;
-    window.signature.opaque = opaque;
     compositor::with_states(root, |states| {
         *states.data_map.get::<TreeLayout>().unwrap().lock().unwrap() = topology;
     });
     drop(layers);
     clear_damage(root);
-    (
-        geometry,
-        damage.map(|r| r.offset(geometry.x.saturating_neg(), geometry.y.saturating_neg())),
-    )
+    (geometry, part)
+}
+
+/// Lays the surfaces over each other in a part of the window.
+fn compose(layers: &[Layer], geometry: Rect, damage: Rect, alpha: bool, pixels: &mut [u8]) {
+    let step = 2 + usize::from(alpha);
+    for y in damage.y..damage.y + damage.h {
+        for x in damage.x..damage.x + damage.w {
+            let mut pixel = [0u8; 4];
+            for layer in layers {
+                if !layer.bounds().contains(Rect::new(x, y, 1, 1)) {
+                    continue;
+                }
+                let p = layer.pixel(x, y);
+                let a = u32::from(p[3]);
+                for c in 0..4 {
+                    pixel[c] = (u32::from(p[c])
+                        + ((u32::from(pixel[c]) * (255 - a) + 127) / 255))
+                        .min(255) as u8;
+                }
+            }
+            let offset = ((y - geometry.y) as usize * geometry.w as usize
+                + (x - geometry.x) as usize)
+                * step;
+            pixels[offset..offset + 2].copy_from_slice(&color::rgb(pixel[2], pixel[1], pixel[0]).to_le_bytes());
+            if alpha {
+                pixels[offset + 2] = pixel[3];
+            }
+        }
+    }
 }
 
 fn clear_damage(root: &WlSurface) {

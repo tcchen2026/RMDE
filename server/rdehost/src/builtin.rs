@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Built-in apps (docs/NATIVE.md): `rdui::App`s in host windows with no
 //! Wayland client. The compositor stacks, focuses and moves them like other
-//! windows; their canvas is the window's pixels, which go as tiles or DRAW.
-use crate::window::Rect;
+//! windows. Their commands draw the window's pixels, which go as tiles, or go
+//! as DRAW themselves.
+use crate::window::{Rect, Window};
 use rdproto::draw::Op;
 use rdui::{App, Button, Canvas, Context, Event, Glass, Mods};
 use std::ffi::OsString;
@@ -70,11 +71,11 @@ pub struct Builtin {
     canvas: Canvas,
     /// The viewer frosts what an app's frame leaves clear.
     glass: bool,
-    /// Drawing since delivery last took it: the commands, and whether
-    /// anything changed without one (those cells must go as tiles).
-    /// Commands that begin with a canvas draw the window from nothing.
+    /// Commands that the window's pixels don't show yet.
+    fresh: Vec<Op>,
+    /// Those that they do, since delivery last took them. Commands that begin
+    /// with a canvas draw the window from nothing.
     pub ops: Vec<Op>,
-    pub unrecorded: bool,
     /// The window rectangle the last event changed, for damage.
     pub changed: Option<Rect>,
     pub wake_at: Option<Instant>,
@@ -87,10 +88,9 @@ pub type Outcome = Option<Context>;
 impl Builtin {
     pub fn new(app: Box<dyn App>, width: i32, height: i32) -> Self {
         let alpha = catch_unwind(AssertUnwindSafe(|| app.alpha())).unwrap_or(false);
-        let canvas = if alpha { Canvas::with_alpha(width, height) } else { Canvas::new(width, height) };
         let mut builtin = Self {
-            app, canvas, glass: false, ops: Vec::new(),
-            unrecorded: false, changed: None, wake_at: None, last_click: None,
+            app, canvas: Canvas::recorder(width, height, alpha), glass: false, fresh: Vec::new(),
+            ops: Vec::new(), changed: None, wake_at: None, last_click: None,
         };
         builtin.event(&Event::Resize { width, height });
         builtin
@@ -136,8 +136,13 @@ impl Builtin {
         self.event(&Event::Resize { width, height })
     }
 
-    pub fn pixels(&self) -> &[u8] {
-        self.canvas.raw()
+    /// Draws what the app did since the last time in the pixels of a window
+    /// of its size.
+    pub fn draw(&mut self, window: &mut Window) {
+        let (size, alpha) = (self.size(), self.alpha());
+        let parts: Vec<_> = self.fresh.iter().map(op_rect).collect();
+        let mut pixels = window.change(&parts);
+        self.ops.extend(self.fresh.drain(..).filter(|op| rdui::draw(&mut pixels, size, alpha, op)));
     }
 
     pub fn title(&self) -> String {
@@ -184,8 +189,8 @@ impl Builtin {
             // The app paints it all, so nothing before this matters.
             let glass = if self.glass { self.look() } else { Glass::None };
             self.canvas.restart(width, height, glass);
+            self.fresh.clear();
             self.ops.clear();
-            self.unrecorded = false;
         }
         let mut cx = Context::default();
         let (app, canvas) = (&mut self.app, &mut self.canvas);
@@ -194,20 +199,9 @@ impl Builtin {
             app.paint(canvas);
         }))
         .ok()?;
-        let (ops, dirty) = self.canvas.take();
-        let mut changed = dirty.map(rect);
-        if dirty.is_some() {
-            self.unrecorded = true;
-        }
-        for op in &ops {
-            let r = op_rect(op);
-            changed = Some(changed.map_or(r, |c| c.union(r)));
-        }
-        self.ops.extend(ops);
-        self.changed = match (self.changed, changed) {
-            (Some(a), Some(b)) => Some(a.union(b)),
-            (a, b) => a.or(b),
-        };
+        let ops = self.canvas.take();
+        self.changed = ops.iter().map(op_rect).chain(self.changed).reduce(Rect::union);
+        self.fresh.extend(ops);
         if let Some(after) = cx.wake_after.take() {
             self.wake_at = Some(Instant::now() + after);
         }
@@ -262,10 +256,14 @@ mod tests {
     fn a_panic_ends_the_event_and_clicks_count_within_400_ms_and_4_px() {
         let mut b = builtin(Box::new(Panics));
         // From nothing: the canvas's own fill, then what the app drew.
-        assert!(!b.unrecorded && b.changed == Some(Rect::new(0, 0, 320, 200)));
-        assert!(matches!(b.ops[..], [Op::Fill { x: 0, y: 0, w: 320, h: 200, .. }, Op::Text { .. }]), "{:?}", b.ops);
+        assert!(b.changed == Some(Rect::new(0, 0, 320, 200)));
+        assert!(matches!(b.fresh[..], [Op::Fill { x: 0, y: 0, w: 320, h: 200, .. }, Op::Text { .. }]), "{:?}", b.fresh);
         b.repaint();
-        assert_eq!(b.ops.len(), 2);
+        assert_eq!(b.fresh.len(), 2);
+        let mut window = Window::new(1, 320, 200, false);
+        b.draw(&mut window);
+        assert_eq!((b.fresh.len(), b.ops.len()), (0, 2));
+        assert!(window.raster().raw(319, 199, 1) == Some(&[0xFF, 0xFF]));
         let key = Event::Key { key: rdui::Key::Enter, mods: rdui::Mods::default(), text: None };
         assert!(b.event(&key).is_none());
         // Clicks: the app sees the count in its Down event.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Damage alone includes cursor repaints and repeated commits of identical
 //! buffers. Track a small sample of the source before considering a stream.
-use super::super::{Flow, Record, Rect, Window};
+use super::super::{Flow, Pixels, Record, Rect, Window};
 use rdproto::{
     tile::{self, PixelFormat},
     video,
@@ -147,10 +147,10 @@ pub(super) fn candidate(
     let mut bytes = 0;
     for i in 0..5 {
         let t = cells[(cells.len() - 1) * i / 4];
-        let raw = w.cell(w.tile_rect(t), format)?;
-        let base = rec.base.get(&t).map(Vec::as_slice);
-        if base != Some(raw.as_slice()) {
-            bytes += tile::encode(&raw, base, step)?.1.len();
+        if !rec.base.current(w, t) {
+            let (new, base) = (w.cell(w.tile_rect(t), format)?, rec.base.read());
+            let old = base.pixels(w, t).map(Pixels::joined);
+            bytes += tile::encode(&new, old.as_deref(), step)?.1.len();
         }
     }
     Ok(
@@ -165,12 +165,12 @@ pub(super) fn candidate(
 // uniform background. Find and verify a majority colour on a coarse grid
 // without allocating a per-window histogram.
 fn flat_background(w: &Window, rect: Rect) -> Result<bool> {
-    let step = 2 + usize::from(w.pixel_alpha);
+    let step = 2 + usize::from(w.raster().alpha);
     let mut colour = 0;
     let mut balance = 0;
     let mut total = 0;
     for y in (rect.y..rect.y + rect.h).step_by(8) {
-        let pixels = row(w, y as usize, rect.x as usize, rect.w as usize)?;
+        let pixels = row(w, y, rect.x, rect.w)?;
         for p in pixels.chunks_exact(step).step_by(8) {
             let value = u16::from_le_bytes([p[0], p[1]]);
             if balance == 0 {
@@ -185,7 +185,7 @@ fn flat_background(w: &Window, rect: Rect) -> Result<bool> {
     }
     let mut matches = 0;
     for y in (rect.y..rect.y + rect.h).step_by(8) {
-        let pixels = row(w, y as usize, rect.x as usize, rect.w as usize)?;
+        let pixels = row(w, y, rect.x, rect.w)?;
         for p in pixels.chunks_exact(step).step_by(8) {
             matches += i32::from(u16::from_le_bytes([p[0], p[1]]) == colour);
         }
@@ -204,24 +204,15 @@ pub(super) fn coverage(area: Rect, cols: usize) -> Vec<usize> {
         .collect()
 }
 
-fn row(w: &Window, y: usize, x: usize, width: usize) -> Result<&[u8]> {
-    let step = 2 + usize::from(w.pixel_alpha);
-    let start = y
-        .checked_mul(w.stride)
-        .and_then(|s| s.checked_add(w.offset))
-        .and_then(|s| s.checked_add(x * step))
-        .ok_or("VP8 crop overflow")?;
-    w.pixels
-        .get(start..)
-        .and_then(|s| s.get(..width * step))
-        .ok_or_else(|| "VP8 crop bounds".into())
+fn row(w: &Window, y: i32, x: i32, width: i32) -> Result<&[u8]> {
+    w.raster().raw(x, y, width as usize).ok_or_else(|| "VP8 crop bounds".into())
 }
 
 fn fingerprint(w: &Window, r: Rect) -> Result<u64> {
     let mut hash = 0x811c9dc5u64;
-    let step = 2 + usize::from(w.pixel_alpha);
+    let step = 2 + usize::from(w.raster().alpha);
     for y in (r.y..r.y + r.h).step_by(8) {
-        let line = row(w, y as usize, r.x as usize, r.w as usize)?;
+        let line = row(w, y, r.x, r.w)?;
         for p in line.chunks_exact(step).step_by(8) {
             hash = (hash ^ u64::from(u16::from_le_bytes([p[0], p[1]]))).wrapping_mul(0x100000001b3);
         }
@@ -233,8 +224,8 @@ fn fingerprint(w: &Window, r: Rect) -> Result<u64> {
 pub(super) fn crop(w: &Window, r: Rect) -> Result<Vec<u8>> {
     let mut pixels = Vec::with_capacity(r.w as usize * r.h as usize * 2);
     for y in r.y..r.y + r.h {
-        let bytes = row(w, y as usize, r.x as usize, r.w as usize)?;
-        if w.pixel_alpha {
+        let bytes = row(w, y, r.x, r.w)?;
+        if w.raster().alpha {
             for p in bytes.chunks_exact(3) {
                 pixels.extend_from_slice(&p[..2]);
             }

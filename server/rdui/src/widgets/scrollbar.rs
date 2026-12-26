@@ -114,8 +114,8 @@ mod tests {
         let mut c = Canvas::new(120, 220);
         let _ = c.take();
         s.paint(&mut c, super::super::PAPER, false);
-        assert_eq!(c.take().0.len(), 2);
+        assert_eq!(c.take().len(), 2);
         s.paint(&mut c, super::super::PAPER, false);
-        assert!(c.take().0.is_empty(), "unchanged");
+        assert!(c.take().is_empty(), "unchanged");
     }
 }

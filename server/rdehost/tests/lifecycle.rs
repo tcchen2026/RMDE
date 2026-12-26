@@ -3035,12 +3035,15 @@ fn fifty_resizes_with_a_maximized_terminal_keep_host_memory_flat() {
     eprintln!("resize RSS: {samples:?}");
     // The first downsize must release the large surface just like later ones.
     // Up to the third, what packets teach and the digests of kept cells fill
-    // their 1.5 MB. From then on nothing may grow.
+    // their room. From then on nothing may stay, but a sample can catch the
+    // host at coding, which takes 0.8 MB for that moment.
     for width in [3840, 640] {
         let sizes: Vec<u64> = samples.iter().filter(|s| s.1 == width).map(|s| s.2).collect();
-        let filled = *sizes[2..5].iter().max().unwrap();
+        let least = |sizes: &[u64]| *sizes.iter().min().unwrap();
+        let filled = least(&sizes[2..5]);
         assert!(filled <= sizes[0] + 3584 * 1024, "{samples:?}");
-        assert!(sizes[5..].iter().all(|&rss| rss <= filled + 512 * 1024), "{samples:?}");
+        assert!(sizes[5..].iter().all(|&rss| rss <= filled + 1536 * 1024), "{samples:?}");
+        assert!(least(&sizes[20..]) <= filled + 512 * 1024, "{samples:?}");
     }
 }
 

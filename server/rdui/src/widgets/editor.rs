@@ -1345,8 +1345,7 @@ mod tests {
             e.event(&key(Key::Down), &mut cx);
         }
         e.paint(&mut c);
-        let (ops, dirty) = c.take();
-        assert_eq!(dirty, None);
+        let ops = c.take();
         let texts = |ops: &[Op]| ops.iter().filter_map(|o| match o { Op::Text { text, .. } => Some(text.clone()), _ => None }).collect::<Vec<_>>();
         let copies = |ops: &[Op]| ops.iter().filter(|o| matches!(o, Op::Copy { .. })).count();
         assert_eq!((copies(&ops), texts(&ops)), (1, vec!["line 10".into()]), "{ops:?}");
@@ -1358,7 +1357,7 @@ mod tests {
         let _ = c.take();
         e.event(&typed("x"), &mut cx);
         e.paint(&mut c);
-        let (ops, _) = c.take();
+        let ops = c.take();
         let size: usize = ops.iter().map(|op| rdproto::draw::size(op, rdproto::tile::PixelFormat::Rgb565)).sum();
         assert!(size < 40 && texts(&ops) == ["x"], "{size} bytes: {ops:?}");
         // A new line moves the rows below it.
@@ -1367,7 +1366,7 @@ mod tests {
         let _ = c.take();
         e.event(&key(Key::Enter), &mut cx);
         e.paint(&mut c);
-        let (ops, _) = c.take();
+        let ops = c.take();
         assert_eq!(copies(&ops), 1, "{ops:?}");
         assert!(texts(&ops).len() <= 2, "{ops:?}");
         check(&mut e, &mut c);
@@ -1377,7 +1376,7 @@ mod tests {
         let _ = c.take();
         e.event(&key(Key::Enter), &mut cx);
         e.paint(&mut c);
-        assert_eq!(copies(&c.take().0), 1);
+        assert_eq!(copies(&c.take()), 1);
         check(&mut e, &mut c);
     }
 

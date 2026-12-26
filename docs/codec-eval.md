@@ -1,5 +1,36 @@
 # Codec evaluation
 
+## One copy of each window's pixels (2026-12-26)
+
+The host kept the pixels of an app's window twice, the second time as what the
+viewer had, and those of a built-in window also in its canvas. Now there is
+[one copy](../server/docs/HOST.md#compositor) and a mark for each cell that
+the viewer shows as it is. Only before such a cell changes do the viewer's
+pixels go aside. The wire format is the same.
+
+What the static x64 host has for itself, without the pages of the program
+file and what it shares with apps, on a desktop of 1920×1080:
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| A viewer and the taskbar | 1.8 MB | 1.4 MB |
+| Files, Notepad and Terminal | 9.8 MB | 4.1 MB |
+| A maximized Xfce terminal adds | 12.4 MB | 6.4 MB |
+
+What the stream has for one window of about 1920×1080, as the least, the
+median and the most of the 23 recordings below:
+
+| | RGB565 before | RGB565 after | RGB332 before | RGB332 after |
+| --- | ---: | ---: | ---: | ---: |
+| Between steps | 4.1, 4.6, 4.9 MB | 0.5, 0.5, 0.6 MB | 2.4, 2.6, 2.9 MB | 0.5, 0.5, 0.6 MB |
+| At any time | 5.1, 5.8, 6.2 MB | 1.8, 3.4, 5.1 MB | 2.9, 3.3, 4.1 MB | 2.9, 3.2, 3.4 MB |
+| A pass, on top | 1.2, 1.9, 4.7 MB | 0.7, 0.7, 1.5 MB | 1.0, 1.3, 2.7 MB | 1.9, 2.2, 2.7 MB |
+
+A pass takes more in RGB332 now, because it has to convert the pixels it
+learns from. RGB565 pixels are read where they are. Over all recordings the
+host needs 2% more processor time in RGB565 and 3% more in RGB332, as the
+least of six rounds each.
+
 ## What packets teach in windows-v1 (2026-12-26)
 
 Joint cells used to start from an empty model in every packet. Now a packet

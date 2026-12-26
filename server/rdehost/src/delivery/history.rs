@@ -3,7 +3,7 @@
 //! their pixels: another tab, the page before, a menu that opens again. It
 //! keeps what stayed for a while. This side remembers just a digest of each.
 use super::{cpu_time, Flow, Record, Stats, Window, CONTROL, SCREEN};
-use crate::window::Rect;
+use crate::{shown::Pixels, window::Rect};
 use rdproto::{
     history::{self, KEEP, MAX_CELLS, RECALL, SLOTS},
     tile::PixelFormat,
@@ -174,8 +174,7 @@ impl History {
             stats.window_tile_bytes += 16 + payload.len() as u64;
             stats.recalled_cells += pairs.len() as u64;
             for &(cell, _) in pairs {
-                let pixels = w.cell(w.tile_rect(cell), format)?;
-                rec.commit_cell(cell, pixels, now, stats);
+                rec.commit_cell(cell, now, stats);
                 rec.watch.changed.remove(&cell);
             }
         }
@@ -211,11 +210,12 @@ impl History {
                 break;
             }
             // One colour costs less than looking for it.
-            let pixels = rec.base.get(&cell).filter(|pixels| {
+            let base = rec.base.read();
+            let pixels = base.pixels(w, cell).map(Pixels::joined).filter(|pixels| {
                 let step = format.bytes_per_pixel(w.signature.alpha);
                 pixels[step..] != pixels[..pixels.len() - step]
             });
-            let digest = pixels.map(|pixels| self.digest(w.tile_rect(cell), format, w.signature.alpha, pixels));
+            let digest = pixels.map(|pixels| self.digest(w.tile_rect(cell), format, w.signature.alpha, &pixels));
             match digest.filter(|digest| !self.places.contains_key(digest) && new.insert(*digest)) {
                 Some(digest) => fresh.push((cell, digest)),
                 None => done.push(cell),

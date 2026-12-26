@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::{model, protocol, Flow, Rect, Window, WindowStream, CONTROL};
+use super::{model, protocol, Flow, Paint, Rect, Window, WindowStream, CONTROL};
 use rdehost::delivery::SCREEN;
 use rdproto::{
     tile::PixelFormat,
     video::{self, Fragment},
 };
 use serde_json::json;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 struct Replay {
     time: Instant,
@@ -79,8 +76,7 @@ impl Replay {
 
     // Report full damage including a motionless 64-pixel sidebar.
     fn repaint(&mut self, mut seed: u32) {
-        let pixels = Arc::make_mut(&mut self.windows[0].pixels);
-        for line in pixels.chunks_exact_mut(384 * 2) {
+        for line in self.windows[0].paint().chunks_exact_mut(384 * 2) {
             for p in line[64 * 2..].chunks_exact_mut(2) {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 p.copy_from_slice(&((seed >> 16) as u16).to_le_bytes());
@@ -186,7 +182,7 @@ impl Replay {
         assert_eq!(self.stream.video_interval(1), None);
         assert_eq!(
             self.model.windows[&1].raw.as_slice(),
-            self.windows[0].pixels.as_slice()
+            self.windows[0].raster().pixels.as_slice()
         );
         assert_eq!(
             self.stream.records[&1].base.len(),
@@ -198,7 +194,7 @@ impl Replay {
                 for y in 0..192 {
                     let mut exact = vec![0; 384 * 4];
                     rdproto::tile::expand_into(
-                        &original.pixels[y * 768..][..768],
+                        &original.raster().pixels[y * 768..][..768],
                         false,
                         PixelFormat::Rgb565,
                         &mut exact,
@@ -334,7 +330,7 @@ fn video_exceeds_credit_and_then_repairs_the_frozen_overlay() {
         assert!(h.fragments > h.frames.len());
         assert_eq!(h.frames[0][0] & 1, 0);
         assert_eq!(h.frames[1][0] & 1, 1);
-        assert!(!h.stream.records[&1].base.contains_key(&1));
+        assert!(!h.stream.records[&1].base.has(1));
         let canonical = h.model.windows[&1].raw.clone();
         h.model
             .frame(|f| {
@@ -371,7 +367,7 @@ fn video_reset_repairs_acknowledged_cells_and_discards_partial_frames() {
 fn video_refresh_forces_replacements_even_if_the_source_returns_to_black() {
     let mut h = Replay::new(true, false);
     h.play();
-    Arc::make_mut(&mut h.windows[0].pixels).fill(0);
+    h.windows[0].paint().fill(0);
     h.stream.refresh();
     h.repair();
     assert_eq!(h.ends, 1);
@@ -409,7 +405,7 @@ fn enlarging_a_playing_video_replaces_the_small_stream() {
     for seed in 1..=16 {
         h.repaint(seed);
         // Only a small preview moves, even though the app reports full damage.
-        for line in Arc::make_mut(&mut h.windows[0].pixels).chunks_exact_mut(384 * 2) {
+        for line in h.windows[0].paint().chunks_exact_mut(384 * 2) {
             line[192 * 2..].fill(0);
         }
         h.step(80);
@@ -483,7 +479,7 @@ fn repeated_text_on_a_uniform_background_stays_lossless() {
     h.step(1);
     for seed in 1..=15 {
         h.repaint(seed);
-        for (i, pixel) in Arc::make_mut(&mut h.windows[0].pixels)
+        for (i, pixel) in h.windows[0].paint()
             .chunks_exact_mut(2)
             .enumerate()
         {
@@ -506,7 +502,7 @@ fn video_sparse_typing_stops_the_stream_and_repairs_it() {
         h.step(40);
     }
     assert_eq!(h.ends, 0);
-    Arc::make_mut(&mut h.windows[0].pixels)[128..136].fill(7);
+    h.windows[0].paint()[128..136].fill(7);
     h.damage();
     h.step(60);
     h.step(40);
@@ -527,8 +523,7 @@ fn damage_order_and_window_motion_do_not_repack_the_prediction_grid() {
         // Alternate repaint order and the two moving columns. Leave an
         // unchanged strip between them, and move the window each time.
         for x in if i % 2 == 0 { [64, 256] } else { [256, 64] } {
-            let pixels = Arc::make_mut(&mut w.pixels);
-            for line in pixels.chunks_exact_mut(384 * 2) {
+            for line in w.paint().chunks_exact_mut(384 * 2) {
                 line[x * 2..(x + 64) * 2].fill((i as usize + x / 64) as u8);
             }
             h.stream
@@ -563,7 +558,7 @@ fn video_moves_with_the_window_and_stays_under_other_windows() {
     let mut top = Window::new(2, 32, 24, false);
     top.x = 84;
     top.y = 10;
-    top.pixels = Arc::new(0xf800u16.to_le_bytes().repeat(32 * 24));
+    top.put(0xf800u16.to_le_bytes().repeat(32 * 24));
     h.windows.push(top);
     h.step(20);
     h.model
@@ -597,7 +592,7 @@ fn video_hidden_repair_waits_for_visibility() {
     }
     assert_eq!(h.ends, 1);
     assert_eq!(h.stream.summary()["vp8_repair_cells"], 1);
-    assert!(!h.stream.records[&1].base.contains_key(&1));
+    assert!(!h.stream.records[&1].base.has(1));
     h.windows.pop();
     h.repair();
     assert_eq!(h.stream.summary()["vp8_repair_cells"], 0);

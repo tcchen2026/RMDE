@@ -250,7 +250,7 @@ impl Video {
         for t in &v.cells {
             rec.repair.remove(t);
             rec.dirty.remove(t);
-            rec.base.remove(t);
+            rec.base.remove(*t);
             rec.revealed.remove(t);
         }
         ready.retain(|t| rec.dirty.contains(t));

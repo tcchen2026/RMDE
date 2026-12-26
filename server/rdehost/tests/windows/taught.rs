@@ -7,7 +7,7 @@ use rdehost::delivery::SCREEN;
 /// Paints lines of shaded letters, always the same twenty.
 fn letters(w: &mut Window, page: u32) {
     let width = usize::from(w.signature.width);
-    for (i, pixel) in Arc::make_mut(&mut w.pixels).chunks_exact_mut(2).enumerate() {
+    for (i, pixel) in w.paint().chunks_exact_mut(2).enumerate() {
         let (x, y) = ((i % width) as u32, (i / width) as u32);
         let letter = noise(x / 8 + page * 977, y / 14) % 20;
         let (x, y) = (x % 8, y % 14);

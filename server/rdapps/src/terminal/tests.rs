@@ -94,14 +94,13 @@ fn echo_costs_less_than_a_hundred_bytes_and_idle_paints_nothing() {
     canvas.take();
     feed(&mut app, b"x");
     app.paint(&mut canvas);
-    let (ops, dirty) = canvas.take();
+    let ops = canvas.take();
     let bytes: usize = ops.iter().map(|op| size(op, PixelFormat::Rgb565)).sum();
     println!("N1 echo: {bytes} bytes, {} ops", ops.len());
     assert!(bytes < 100, "{bytes}: {ops:?}");
-    assert_eq!(dirty, None);
     fresh_matches(&mut app, &canvas);
     app.paint(&mut canvas);
-    assert_eq!(canvas.take(), (vec![], None));
+    assert_eq!(canvas.take(), []);
 }
 
 #[test]
@@ -114,8 +113,7 @@ fn seq_1000_uses_copy_and_new_rows() {
     for i in 1..=1000 {
         feed(&mut app, format!("{i}\r\n").as_bytes());
         app.paint(&mut canvas);
-        let (ops, dirty) = canvas.take();
-        assert_eq!(dirty, None);
+        let ops = canvas.take();
         bytes += ops.iter().map(|op| size(op, PixelFormat::Rgb565)).sum::<usize>();
         let count = ops
             .iter()
@@ -144,7 +142,7 @@ fn scroll_inside_a_region_preserves_outside_rows_and_cursor_pixels() {
     canvas.take();
     feed(&mut app, b"\x1b[2;6r\x1b[6;1H\r\nnew");
     app.paint(&mut canvas);
-    let (ops, _) = canvas.take();
+    let ops = canvas.take();
     let ch = cell().1;
     assert!(
         ops.iter().any(|op| matches!(op, Op::Copy { y, h, dy, .. }
@@ -862,9 +860,9 @@ fn a_flood_is_bounded_per_read_event_and_does_not_paint() {
         }
         cx.close
     });
-    assert_eq!(canvas.take(), (vec![], None));
+    assert_eq!(canvas.take(), []);
     app.paint(&mut canvas);
-    assert!(!canvas.take().0.is_empty());
+    assert!(!canvas.take().is_empty());
     fresh_matches(&mut app, &canvas);
 }
 
@@ -991,7 +989,7 @@ fn text_styles_cursor_shapes_and_program_colours_draw_the_same_in_parts() {
     feed(&mut app, "\x1b[1mbold \x1b[3mboth\x1b[0m \x1b[4:3mcurl\x1b[0m \x1b[9mstruck\x1b[0m \x1b[2mdim\x1b[0m\r\n".as_bytes());
     feed(&mut app, "\x1b[21mdouble\x1b[0m \x1b[4m\x1b[58;2;255;0;0mred line\x1b[0m \x1b]8;;https://example.org\x07link\x1b]8;;\x07".as_bytes());
     app.paint(&mut canvas);
-    let (ops, _) = canvas.take();
+    let ops = canvas.take();
     let styles: Vec<(u8, String)> = ops.iter().filter_map(|op| match op {
         Op::Text { style, text, .. } => Some((*style, text.clone())),
         _ => None,

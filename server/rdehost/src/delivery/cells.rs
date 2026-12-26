@@ -2,13 +2,14 @@
 //! Raster damage. Many cells share a packet that codes them closely and goes
 //! on from what an earlier one taught. Where the link outruns the processor,
 //! each goes by itself and cheaply.
-use super::{cpu_time, taught::Taught, Flow, Record, Stats, Window, CONTROL, SCREEN};
+use super::{cpu_time, taught::Taught, Flow, Pixels, Record, Shown, Stats, Window, CONTROL, SCREEN};
 use crate::window::Rect;
 use rdproto::{
-    cells::{Encoder, Shape, View, MAX_CELLS, MAX_LEARNED, TAG},
+    cells::{Encoder, Shape, MAX_CELLS, MAX_LEARNED, TAG},
     tile::{self, PixelFormat},
     wire::{self, Result},
 };
+use std::cell::OnceCell;
 use std::time::{Duration, Instant};
 
 /// The most bytes of one packet: more would only appear later.
@@ -146,6 +147,8 @@ impl Pass<'_> {
             alpha: w.signature.alpha,
         };
         let picture = |x: i32, y: i32, out: &mut [u8]| w.row(x, y, format, out);
+        let base = rec.base.read();
+        let old = OnceCell::new();
         let mut encoder = None;
         let mut same = Vec::new();
         let (mut raw, mut learned) = (0, Duration::ZERO);
@@ -155,26 +158,26 @@ impl Pass<'_> {
                 break;
             }
             let rect = w.tile_rect(cell);
-            let pixels = w.cell(rect, format)?;
             self.stats.encoded_source_bytes += (rect.w * rect.h * 4) as u64;
             self.stats.encode_attempts += 1;
             done += 1;
-            if rec.base.get(&cell) == Some(&pixels) {
+            let Some(new) = base.news(w, cell)? else {
                 same.push(cell);
                 continue;
-            }
+            };
             let (_, encoder) = encoder.get_or_insert_with(|| {
                 let began = cpu_time();
                 let (slot, state, study) = self.taught.take(rec, shape, self.flow);
                 let pace = &mut self.pace.0[usize::from(study)];
-                let old = known(rec, shape, cells, (LEARN_TIME / pace.each()) as usize);
-                let encoder = Encoder::new(shape, cells, &old, slot, state, study, &picture);
+                let old = old.get_or_init(|| known(&base, w, cells, (LEARN_TIME / pace.each()) as usize));
+                let views: Vec<_> = old.iter().map(|(cell, pixels)| (*cell, pixels.view())).collect();
+                let encoder = Encoder::new(shape, cells, &views, slot, state, study, &picture);
                 learned = cpu_time();
                 measure(pace, learned - began, old.len());
                 (slot, encoder)
             });
-            raw += pixels.len();
-            let size = encoder.add(cell, pixels);
+            raw += new.line * new.rows;
+            let size = encoder.add(cell, new.bytes, new.stride);
             // The next one is likely to take what these did.
             if size + size / encoder.count() > room {
                 break;
@@ -182,24 +185,32 @@ impl Pass<'_> {
         }
         self.stats.unchanged_tiles += same.len() as u64;
         let packet = encoder.map(|(slot, encoder)| (slot, encoder.finish()));
+        let coding = cpu_time() - learned;
+        // What some of them would take by themselves.
+        let mut alone = 0.0;
+        if let Some((_, packet)) = packet.as_ref().filter(|_| cells.len() > FEW) {
+            let some = packet.cells.iter().step_by(packet.cells.len().div_ceil(SOME));
+            let count = some.len();
+            for &cell in some {
+                let (new, old) = (w.cell(w.tile_rect(cell), format)?, base.pixels(w, cell).map(Pixels::joined));
+                let step = format.bytes_per_pixel(w.signature.alpha);
+                alone += (HEADERS + tile::encode(&new, old.as_deref(), step)?.1.len()) as f64;
+            }
+            alone *= packet.cells.len() as f64 / count as f64;
+        }
+        drop(old);
+        drop(base);
         for cell in same {
+            rec.base.show(cell);
             rec.dirty.remove(&cell);
             rec.revealed.remove(&cell);
         }
         let Some((slot, packet)) = packet else {
             return Ok(done);
         };
-        let (body, fresh, coding) = (packet.body, packet.cells, cpu_time() - learned);
+        let (body, fresh) = (packet.body, packet.cells);
         // A key's echo says nothing about a page.
         if cells.len() > FEW {
-            let mut alone = 0;
-            let some = fresh.iter().step_by(fresh.len().div_ceil(SOME));
-            let count = some.len();
-            for (cell, pixels) in some {
-                let step = format.bytes_per_pixel(w.signature.alpha);
-                alone += HEADERS + tile::encode(pixels, rec.base.get(cell).map(Vec::as_slice), step)?.1.len();
-            }
-            let alone = (alone * fresh.len() / count) as f64;
             rec.worth.bytes.add(alone - (HEADERS + body.len()) as f64, fresh.len());
             measure(&mut rec.worth.seconds, coding, fresh.len());
             rec.worth.looked = Some(self.now);
@@ -208,10 +219,10 @@ impl Pass<'_> {
         let rect = Rect::new(0, top, shape.width as i32, (packet.rows.end as i32 * 32).min(shape.height as i32) - top);
         let payload = rec.tile_payload(rect, TAG, &body);
         let n = 16 + payload.len();
-        let marks = if rec.lane == CONTROL { Vec::new() } else { fresh.iter().map(|f| (w.key, f.0)).collect() };
+        let marks = if rec.lane == CONTROL { Vec::new() } else { fresh.iter().map(|&cell| (w.key, cell)).collect() };
         // Noise gains nothing from company, and there must be credit for it all.
         if body.len() >= raw || !self.flow.overdraw(rec.lane, wire::WINDOW_TILE, &payload, marks, self.now)? {
-            for (cell, _) in fresh {
+            for cell in fresh {
                 if !self.single(rec, cell, background)? {
                     return Ok(cells.iter().position(|c| *c == cell).unwrap_or(0));
                 }
@@ -222,7 +233,7 @@ impl Pass<'_> {
         if background {
             self.flow.background_tokens -= n as f64;
         }
-        let priority = fresh.iter().any(|f| self.pointer == Some(f.0));
+        let priority = fresh.iter().any(|&cell| self.pointer == Some(cell));
         // A jump to the pointer must not rewind the ordinary scan.
         if let Some(&last) = cells[..done].last().filter(|&&last| self.pointer != Some(last)) {
             rec.cursor = (last + 1) % w.tile_count();
@@ -230,8 +241,8 @@ impl Pass<'_> {
         if fresh.len() > 4 {
             rec.follow_scroll(self.flow, self.now);
         }
-        for (cell, pixels) in fresh {
-            rec.commit_cell(cell, pixels, self.now, self.stats);
+        for cell in fresh {
+            rec.commit_cell(cell, self.now, self.stats);
         }
         self.record(rec, n, priority);
         Ok(done)
@@ -241,17 +252,15 @@ impl Pass<'_> {
     fn single(&mut self, rec: &mut Record, cell: usize, background: bool) -> Result<bool> {
         let w = self.window;
         let rect = w.tile_rect(cell);
-        let pixels = w.cell(rect, self.format)?;
         self.stats.encoded_source_bytes += (rect.w * rect.h * 4) as u64;
         self.stats.encode_attempts += 1;
-        let old = rec.base.get(&cell);
-        if old == Some(&pixels) {
-            rec.dirty.remove(&cell);
-            rec.revealed.remove(&cell);
-            self.stats.unchanged_tiles += 1;
-        } else {
-            let step = self.format.bytes_per_pixel(w.signature.alpha);
-            let (tag, data) = tile::encode(&pixels, old.map(Vec::as_slice), step)?;
+        let base = rec.base.read();
+        let new = base.news(w, cell)?.map(|new| {
+            let old = base.pixels(w, cell).map(Pixels::joined);
+            tile::encode(&new.joined(), old.as_deref(), self.format.bytes_per_pixel(w.signature.alpha))
+        });
+        drop(base);
+        if let Some((tag, data)) = new.transpose()? {
             let payload = rec.tile_payload(rect, tag, &data);
             let n = 16 + payload.len();
             if background && n as f64 > self.flow.background_tokens {
@@ -263,8 +272,13 @@ impl Pass<'_> {
             if background {
                 self.flow.background_tokens -= n as f64;
             }
-            rec.commit_cell(cell, pixels, self.now, self.stats);
+            rec.commit_cell(cell, self.now, self.stats);
             self.record(rec, n, self.pointer == Some(cell));
+        } else {
+            rec.base.show(cell);
+            rec.dirty.remove(&cell);
+            rec.revealed.remove(&cell);
+            self.stats.unchanged_tiles += 1;
         }
         if self.pointer != Some(cell) || rec.cursor == cell {
             rec.cursor = (cell + 1) % w.tile_count();
@@ -283,26 +297,20 @@ impl Pass<'_> {
 
 /// The viewer's pixels to learn from, for this many cells at most: those
 /// that change, then those nearest to the first of them.
-fn known<'r>(rec: &'r Record, shape: Shape, cells: &[usize], most: usize) -> Vec<(usize, View<'r>)> {
+fn known<'r>(base: &'r Shown, w: &'r Window, cells: &[usize], most: usize) -> Vec<(usize, Pixels<'r>)> {
     let most = most.clamp(1, MAX_LEARNED);
-    let step = shape.format.bytes_per_pixel(shape.alpha);
-    let base = |cell: usize| {
-        let bytes = rec.base.get(&cell)?.as_slice();
-        Some((cell, View { bytes, stride: shape.kind(cell).0 * step }))
-    };
-    let mut old: Vec<_> = cells.iter().filter_map(|&cell| base(cell)).take(most).collect();
+    let mut old: Vec<_> = cells.iter().copied().filter(|&cell| base.has(cell)).take(most).collect();
     let changing: std::collections::BTreeSet<_> = cells.iter().copied().collect();
     let first = cells[0];
-    let before = rec.base.range(..first).rev();
-    let after = rec.base.range(first..);
     let more = most.min(32 + 4 * cells.len()).saturating_sub(old.len());
-    let mut near: Vec<_> = before.take(more).chain(after.take(more + cells.len())).map(|(&cell, _)| cell)
-        .filter(|cell| !changing.contains(cell)).collect();
+    let before = base.known().rev().skip_while(|&cell| cell >= first);
+    let after = base.known().skip_while(|&cell| cell < first);
+    let mut near: Vec<_> = before.take(more).chain(after.take(more + cells.len())).filter(|cell| !changing.contains(cell)).collect();
     near.sort_by_key(|cell| cell.abs_diff(first));
-    old.extend(near.into_iter().take(more).filter_map(base));
+    old.extend(near.into_iter().take(more));
     // Steps from one to the next cost nothing in this order.
-    old.sort_unstable_by_key(|old| old.0);
-    old
+    old.sort_unstable();
+    old.into_iter().filter_map(|cell| Some((cell, base.pixels(w, cell)?))).collect()
 }
 
 /// An unoptimized build would say nothing about the processor.

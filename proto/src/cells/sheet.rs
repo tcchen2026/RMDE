@@ -3,7 +3,7 @@
 //! viewer had in its window, and new cells in the bytes they came in. Only
 //! the cell at hand is spread out, with some of what is around it.
 use crate::tile::PixelFormat;
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 pub(super) const CELL_W: usize = 64;
 pub(super) const CELL_H: usize = 32;
@@ -85,6 +85,13 @@ pub struct View<'a> {
     pub stride: usize,
 }
 
+/// The new bytes of a cell, with rows that start `stride` bytes apart.
+struct Done<'a> {
+    cell: usize,
+    bytes: Cow<'a, [u8]>,
+    stride: usize,
+}
+
 /// What a packet knows of a cell.
 #[derive(Clone, Copy, Default)]
 struct Cell<'a> {
@@ -100,7 +107,7 @@ pub(super) struct Known<'a> {
     shape: Shape,
     first: usize,
     cells: Vec<Cell<'a>>,
-    done: Vec<(usize, Vec<u8>)>,
+    done: Vec<Done<'a>>,
 }
 
 impl Known<'_> {
@@ -115,7 +122,8 @@ impl Known<'_> {
         let cell = self.cells.get((y / CELL_H * self.shape.cols() + x / CELL_W).wrapping_sub(self.first))?;
         let (left, count, step) = (x % CELL_W, (CELL_W - x % CELL_W).min(width - x), self.shape.step());
         let View { bytes, stride } = if old || cell.new == 0 { cell.old? } else {
-            View { bytes: &self.done[usize::from(cell.new) - 1].1, stride: (left + count) * step }
+            let done = &self.done[usize::from(cell.new) - 1];
+            View { bytes: &done.bytes, stride: done.stride }
         };
         Some((View { bytes: bytes.get(y % CELL_H * stride + left * step..)?, stride }, count))
     }
@@ -280,23 +288,26 @@ impl<'a> Sheet<'a> {
         self.known.cells[cell - self.known.first].old.is_some()
     }
 
-    /// Keeps the new bytes of the cell at hand, or what it shows now.
-    pub fn leave(&mut self, cell: usize, bytes: Option<Vec<u8>>) {
-        let bytes = bytes.unwrap_or_else(|| {
-            let mut bytes = Vec::with_capacity(self.w * self.h * self.shape.step());
-            for row in &self.here[ABOVE..ABOVE + self.h] {
-                self.shape.write(&row[LEFT..LEFT + self.w], &mut bytes);
-            }
-            bytes
-        });
-        self.known.done.push((cell, bytes));
+    /// The bytes that the cell at hand shows now.
+    pub fn shows(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.w * self.h * self.shape.step());
+        for row in &self.here[ABOVE..ABOVE + self.h] {
+            self.shape.write(&row[LEFT..LEFT + self.w], &mut bytes);
+        }
+        bytes
+    }
+
+    /// Has the new bytes of the cell at hand and goes on.
+    pub fn leave(&mut self, cell: usize, bytes: Cow<'a, [u8]>, stride: usize) {
+        self.known.done.push(Done { cell, bytes, stride });
         self.known.cells[cell - self.known.first].new = self.known.done.len() as u16;
         // Nothing is at hand.
         (self.w, self.h) = (0, 0);
     }
 
-    pub fn done(self) -> Vec<(usize, Vec<u8>)> {
-        self.known.done
+    /// The new cells with their bytes.
+    pub fn done(self) -> impl Iterator<Item = (usize, Cow<'a, [u8]>)> {
+        self.known.done.into_iter().map(|done| (done.cell, done.bytes))
     }
 
     /// A pixel of the old picture or the present one.

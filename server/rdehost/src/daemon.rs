@@ -1766,7 +1766,6 @@ impl Host {
             // The next attachment starts with tiles; keep no commands for it.
             for b in self.compositor.builtins.values_mut() {
                 b.ops.clear();
-                b.unrecorded = true;
             }
             return;
         };
@@ -1777,9 +1776,7 @@ impl Host {
         // Before the damage, so a batch starts only from cells in sync.
         for window in &self.compositor.windows {
             let Some(b) = self.compositor.builtins.get_mut(&window.key) else { continue };
-            if !b.ops.is_empty() || b.unrecorded {
-                stream.drawn(window, std::mem::take(&mut b.ops), std::mem::take(&mut b.unrecorded));
-            }
+            stream.drawn(window, std::mem::take(&mut b.ops));
         }
         let mut interval = c.flow.media_interval();
         for (key, rect) in std::mem::take(&mut self.compositor.damage) {

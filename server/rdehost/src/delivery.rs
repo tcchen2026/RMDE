@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{
     pacing::{Adaptive, Sent},
+    shown::{Base, Pixels, Shown},
     window::{covered, scene_start, scene_windows, Rect, Signature, Window},
 };
 use rdproto::{
@@ -729,7 +730,7 @@ mod flow_tests {
         }
         let now = start + Duration::from_secs(1);
         flow.prioritize_input(now);
-        std::sync::Arc::make_mut(&mut window.pixels).fill(255);
+        window.change(&[Rect::new(0, 0, 256, 64)]).fill(255);
         stream.pixels_changed(&window, window.bounds(), 1);
         send(&window, &mut stream, &mut flow, now);
         assert!(stream.records[&1].dirty.is_empty());
@@ -1087,7 +1088,7 @@ pub struct Record {
     pub dirty: BTreeSet<usize>,
     pub visible: BTreeSet<usize>,
     revealed: BTreeSet<usize>,
-    pub base: BTreeMap<usize, Vec<u8>>,
+    pub base: Base,
     worth: cells::Worth,
     watch: history::Watch,
     heat: BTreeMap<usize, (u64, u8)>,
@@ -1134,8 +1135,9 @@ impl Record {
         payload
     }
 
-    fn commit_cell(&mut self, cell: usize, pixels: Vec<u8>, now: Instant, stats: &mut Stats) {
-        self.base.insert(cell, pixels);
+    /// The viewer gets what the window shows in a cell.
+    fn commit_cell(&mut self, cell: usize, now: Instant, stats: &mut Stats) {
+        self.base.show(cell);
         self.shown(cell, now);
         self.repair.remove(&cell);
         self.dirty.remove(&cell);
@@ -1174,7 +1176,12 @@ impl Record {
         !w.focused || self.lane != SCREEN
     }
 
-    fn new(window: &Window, id: u32, epoch: u32) -> Self {
+    /// Whether this is about a window as it is.
+    fn suits(&self, window: &Window) -> bool {
+        self.signature == window.signature && self.base.is_of(window)
+    }
+
+    fn new(window: &Window, id: u32, epoch: u32, format: tile::PixelFormat) -> Self {
         Self {
             id,
             epoch,
@@ -1182,7 +1189,7 @@ impl Record {
             dirty: (0..window.tile_count()).collect(),
             visible: BTreeSet::new(),
             revealed: BTreeSet::new(),
-            base: BTreeMap::new(),
+            base: Base::new(window, format),
             worth: cells::Worth::default(),
             watch: history::Watch::default(),
             heat: BTreeMap::new(),
@@ -1352,39 +1359,21 @@ impl WindowStream {
         let Some(rec) = self.records.get_mut(&window.key) else {
             return;
         };
-        let Some(r) = rect.intersection(Rect::new(
-            0,
-            0,
-            window.signature.width.into(),
-            window.signature.height.into(),
-        )) else {
+        let mut cells = window.cells(rect).peekable();
+        if cells.peek().is_none() {
             return;
-        };
-        let cols = usize::from(window.signature.width).div_ceil(64);
+        }
         rec.check_scroll = true;
         rec.motion.damage_tick = self.video.enabled.then_some(tick);
         if rec.pointer_served && rec.dirty.is_disjoint(&rec.visible) {
             rec.pointer_served = false;
         }
-        for y in r.y / 32..=(r.y + r.h - 1) / 32 {
-            for x in r.x / 64..=(r.x + r.w - 1) / 64 {
-                let t = y as usize * cols + x as usize;
-                rec.dirty.insert(t);
-                rec.watch.damaged(t);
-                let (last, count) = rec.heat.get(&t).copied().unwrap_or((u64::MAX - 1, 0));
-                if tick != last {
-                    rec.heat.insert(
-                        t,
-                        (
-                            tick,
-                            if tick == last + 1 {
-                                (count + 1).min(15)
-                            } else {
-                                1
-                            },
-                        ),
-                    );
-                }
+        for t in cells {
+            rec.dirty.insert(t);
+            rec.watch.damaged(t);
+            let (last, count) = rec.heat.get(&t).copied().unwrap_or((u64::MAX - 1, 0));
+            if tick != last {
+                rec.heat.insert(t, (tick, if tick == last + 1 { (count + 1).min(15) } else { 1 }));
             }
         }
     }
@@ -1409,34 +1398,27 @@ impl WindowStream {
             r.scroll_until = None;
         }
         for &(key, t) in cells {
-            if let Some(r) = self.records.get_mut(&key) {
+            // It may have been larger when they were sent.
+            if let Some(r) = self.records.get_mut(&key).filter(|r| t < r.signature.cells()) {
                 r.dirty.insert(t);
-                r.base.remove(&t);
+                r.base.remove(t);
                 r.drop_batch();
             }
         }
     }
     /// A built-in window's drawing since the last pass (draw-v1). Commands
     /// extend its batch while every other cell is in sync, or start one
-    /// that needs nothing if they begin by filling the window. Drawing
-    /// without a command, or a batch over 64 KiB (a hidden window that
-    /// keeps drawing), sends tiles instead.
-    pub fn drawn(&mut self, window: &Window, mut ops: Vec<draw::Op>, unrecorded: bool) {
-        if !self.draw || unrecorded {
-            self.openings.remove(&window.key);
-            if let Some(rec) = self.records.get_mut(&window.key) {
-                rec.drop_batch();
-            }
-            return;
-        }
-        if ops.is_empty() {
+    /// that needs nothing if they begin by filling the window. A batch over
+    /// 64 KiB (a hidden window that keeps drawing) sends tiles instead.
+    pub fn drawn(&mut self, window: &Window, mut ops: Vec<draw::Op>) {
+        if !self.draw || ops.is_empty() {
             return;
         }
         let opening = ops.iter().rposition(|op| fills(op, &window.signature));
         ops.drain(..opening.unwrap_or(0));
         // A window that is new, or that changed its shape, gets a new record
         // when the scene does.
-        let Some(rec) = self.records.get_mut(&window.key).filter(|r| r.signature == window.signature) else {
+        let Some(rec) = self.records.get_mut(&window.key).filter(|r| r.suits(window)) else {
             let batch = self.openings.entry(window.key).or_default();
             if opening.is_some() {
                 batch.clear();
@@ -1468,10 +1450,7 @@ impl WindowStream {
         self.taught.clear();
         for r in self.records.values_mut() {
             r.motion = video::Watch::default();
-            r.dirty.extend(
-                0..usize::from(r.signature.width).div_ceil(64)
-                    * usize::from(r.signature.height).div_ceil(32),
-            );
+            r.dirty.extend(0..r.signature.cells());
             r.base.clear();
             r.drop_batch();
         }
@@ -1490,7 +1469,7 @@ impl WindowStream {
             let (id, epoch) = if let Some(r) = self.records.get(&w.key) {
                 (
                     r.id,
-                    if r.signature == w.signature {
+                    if r.suits(w) {
                         r.epoch
                     } else {
                         r.epoch.checked_add(1).ok_or("window epoch wrapped")?
@@ -1518,13 +1497,13 @@ impl WindowStream {
             if !self
                 .records
                 .get(&w.key)
-                .is_some_and(|r| r.signature == w.signature)
+                .is_some_and(|r| r.suits(w))
             {
                 let wait_scene = self.records.get(&w.key).map_or(
                     e.id <= self.highest_sent_id,
                     |r| r.wait_scene > flow.lanes[CONTROL].ack,
                 );
-                let mut record = Record::new(w, e.id, e.epoch);
+                let mut record = Record::new(w, e.id, e.epoch, w.format(self.pixel_format));
                 if wait_scene { record.wait_scene = u32::MAX; }
                 record.batch = self.openings.remove(&w.key).filter(|ops| ops.first().is_some_and(|op| fills(op, &w.signature)));
                 self.records.insert(w.key, record);
@@ -1654,7 +1633,7 @@ impl WindowStream {
             // New and newly uncovered cells must repair promptly.
             let budget = background.filter(|_| {
                 !w.focused && ready.len() > 4 && rec.revealed.is_empty()
-                    && ready.iter().all(|t| rec.base.contains_key(t))
+                    && ready.iter().all(|&t| rec.base.has(t))
             });
             // Even a packet that fits is spaced by this smaller flight
             // window. Its ACK cannot establish a lower link capacity.
@@ -1678,10 +1657,9 @@ impl WindowStream {
                         return Ok(());
                     }
                     let rect = w.tile_rect(t);
-                    let q = w.cell(rect, format)?;
                     self.stats.encoded_source_bytes += (rect.w * rect.h * 4) as u64;
                     self.stats.encode_attempts += 1;
-                    if rec.base.get(&t) == Some(&q) {
+                    if rec.base.current(w, t) {
                         rec.dirty.remove(&t);
                         rec.revealed.remove(&t);
                         rec.cursor = (t + 1) % nt;
@@ -1813,7 +1791,7 @@ impl WindowStream {
             "encode_attempts":s.encode_attempts,"kept_cells":s.kept_cells,"recalled_cells":s.recalled_cells,"windows":self.records.len(),
             "pending_tiles":self.records.values().map(|r| r.dirty.len()).sum::<usize>(),
             "hidden_dirty_tiles":self.records.values().map(|r| r.dirty.difference(&r.visible).count()).sum::<usize>(),
-            "base_bytes":self.records.values().flat_map(|r| r.base.values()).map(Vec::len).sum::<usize>()})
+            "base_bytes":self.records.values().map(|r| r.base.size()).sum::<usize>()})
     }
 }
 
@@ -1832,17 +1810,7 @@ fn fills(op: &draw::Op, shape: &Signature) -> bool {
 
 /// The cells `ops` write, within the window.
 fn drawn_cells(w: &Window, ops: &[draw::Op]) -> BTreeSet<usize> {
-    let bounds = Rect::new(0, 0, w.signature.width.into(), w.signature.height.into());
-    let cols = usize::from(w.signature.width).div_ceil(64);
-    let mut cells = BTreeSet::new();
-    for r in ops.iter().filter_map(|op| crate::builtin::op_rect(op).intersection(bounds)) {
-        for cy in r.y / 32..=(r.y + r.h - 1) / 32 {
-            for cx in r.x / 64..=(r.x + r.w - 1) / 64 {
-                cells.insert(cy as usize * cols + cx as usize);
-            }
-        }
-    }
-    cells
+    ops.iter().flat_map(|op| w.cells(crate::builtin::op_rect(op))).collect()
 }
 
 /// Sends a window's batch. Some(false): not all of it was admitted now.
@@ -1862,8 +1830,9 @@ fn send_draw(
         let mut tiles = 0;
         let step = format.bytes_per_pixel(w.signature.alpha);
         for t in drawn_cells(w, &ops) {
-            let q = w.cell(w.tile_rect(t), format)?;
-            tiles += 33 + tile::encode(&q, rec.base.get(&t).map(Vec::as_slice), step)?.1.len();
+            let (new, base) = (w.cell(w.tile_rect(t), format)?, rec.base.read());
+            let old = base.pixels(w, t).map(Pixels::joined);
+            tiles += 33 + tile::encode(&new, old.as_deref(), step)?.1.len();
         }
         if tiles < size && tiles < encode(rec, false, ops.clone(), format)?.len() {
             return Ok(None);
@@ -1908,7 +1877,7 @@ fn send_draw(
         stats.draw_bytes += 16 + payload.len() as u64;
         if more {
             for t in written {
-                rec.base.remove(&t);
+                rec.base.remove(t);
                 rec.dirty.insert(t);
                 rec.partial.insert(t);
             }
@@ -1919,11 +1888,11 @@ fn send_draw(
         // wrote; the rest of the damage rectangle didn't change.
         written.append(&mut rec.partial);
         for &t in &written {
-            rec.base.insert(t, w.cell(w.tile_rect(t), format)?);
+            rec.base.show(t);
             rec.revealed.remove(&t);
         }
         for t in std::mem::take(&mut rec.dirty) {
-            if !written.contains(&t) && rec.base.get(&t) != Some(&w.cell(w.tile_rect(t), format)?) {
+            if !written.contains(&t) && !rec.base.current(w, t) {
                 rec.dirty.insert(t);
             }
         }

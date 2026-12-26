@@ -13,7 +13,7 @@ pub(super) fn noise(x: u32, y: u32) -> u32 {
 /// row of cells repeat one cell's pixels.
 fn page(w: &mut Window, number: u32) {
     let width = usize::from(w.signature.width);
-    for (i, pixel) in Arc::make_mut(&mut w.pixels).chunks_exact_mut(2).enumerate() {
+    for (i, pixel) in w.paint().chunks_exact_mut(2).enumerate() {
         let (x, y) = ((i % width) as u32, (i / width) as u32);
         let inside = x > 70 && y / 16 % 3 < 2;
         let x = if y / 32 % 4 == 3 { x % 64 } else { x };
@@ -63,7 +63,7 @@ impl Link {
     fn key(&mut self, x: usize, y: usize) {
         let w = &mut self.h.windows[0];
         let at = (y * usize::from(w.signature.width) + x) * 2;
-        Arc::make_mut(&mut w.pixels)[at..at + 8].iter_mut().for_each(|v| *v ^= 0x55);
+        w.paint()[at..at + 8].iter_mut().for_each(|v| *v ^= 0x55);
         self.h.stream.pixels_changed(w, Rect::new(x as i32, y as i32, 4, 1), self.h.tick);
     }
 
@@ -132,13 +132,13 @@ impl Link {
         for w in &self.h.windows {
             let record = &self.h.stream.records[&w.key];
             let shown = &self.h.canvas.windows[&record.id];
-            for (&cell, base) in &record.base {
+            for (cell, base) in base(&self.h.stream, w) {
                 let there = shown.cell(cell);
-                assert!(there.as_ref() == Some(base), "window {} cell {cell} of {:?}: {:?} is not {:?}", w.key,
+                assert!(there.as_ref() == Some(&base), "window {} cell {cell} of {:?}: {:?} is not {:?}", w.key,
                     (w.signature.width, w.signature.height), there.map(|t| t[..20].to_vec()), &base[..20]);
             }
             for &cell in &record.visible {
-                assert!(record.base[&cell] == w.cell(w.tile_rect(cell), PixelFormat::Rgb332).unwrap(), "window {} cell {cell}", w.key);
+                assert!(record.base.current(w, cell), "window {} cell {cell}", w.key);
             }
         }
     }
@@ -313,13 +313,13 @@ fn lanes_scenes_and_pages_in_any_order_end_with_the_right_pixels() {
                 4..6 => {
                     let at = roll(200) as usize;
                     l.change(index, |w| {
-                        let at = at * 2_000 % w.pixels.len();
-                        Arc::make_mut(&mut w.pixels)[at..at + 6].fill(number as u8);
+                        let at = at * 2_000 % w.raster().pixels.len();
+                        w.paint()[at..at + 6].fill(number as u8);
                     });
                 }
                 6 => l.change(index, |w| {
                     let stride = usize::from(w.signature.width) * 2;
-                    Arc::make_mut(&mut w.pixels).rotate_left(stride * 48);
+                    w.paint().rotate_left(stride * 48);
                 }),
                 7 if count < 4 => {
                     l.open(next, 256, 416, number);
