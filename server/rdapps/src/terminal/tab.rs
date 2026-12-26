@@ -223,8 +223,14 @@ impl Tab {
         self.pty.as_ref().and_then(Pty::cwd)
     }
 
+    /// Lines in history are packed. Those that were read since take less room
+    /// again, and so does the screen of a tab that isn't shown.
+    pub fn pack(&mut self, hidden: bool) {
+        self.term.grid_mut().pack(hidden);
+    }
+
     pub fn input(&mut self, bytes: &[u8]) {
-        self.term.scroll_display(Scroll::Bottom);
+        self.scroll(Scroll::Bottom);
         self.term.selection = None;
         self.pending.extend(bytes);
     }
@@ -367,12 +373,16 @@ impl Tab {
                 self.key(if lines < 0 { Key::Up } else { Key::Down }, Mods::default(), None);
             }
         } else {
-            self.term.scroll_display(Scroll::Delta(lines.saturating_neg()));
+            self.scroll(Scroll::Delta(lines.saturating_neg()));
         }
     }
 
     pub fn scroll(&mut self, scroll: Scroll) {
+        let before = self.term.grid().display_offset();
         self.term.scroll_display(scroll);
+        if self.term.grid().display_offset() != before {
+            self.pack(false);
+        }
     }
 
     /// The matches in view.
@@ -388,6 +398,12 @@ impl Tab {
     /// Selects the next match from the selected one, or from the last line
     /// in view, and scrolls it below the `covered` rows at the top.
     pub fn find(&mut self, regex: &mut RegexSearch, older: bool, here: bool, covered: usize) -> bool {
+        let found = self.select_match(regex, older, here, covered);
+        self.pack(false);
+        found
+    }
+
+    fn select_match(&mut self, regex: &mut RegexSearch, older: bool, here: bool, covered: usize) -> bool {
         let selected = self.term.selection.as_ref().and_then(|s| s.to_range(&self.term)).map(|r| (r.start, r.end));
         let bottom = Line(self.term.screen_lines() as i32 - 1 - self.term.grid().display_offset() as i32);
         let corner = Point::new(bottom, self.term.last_column());
@@ -412,6 +428,13 @@ impl Tab {
             self.term.scroll_display(Scroll::Delta(covered as i32 - row));
         }
         true
+    }
+
+    /// The selected text, if there is any.
+    pub fn selected(&mut self) -> Option<String> {
+        let text = self.term.selection_to_string().filter(|t| !t.is_empty());
+        self.pack(false);
+        text
     }
 
     /// The address at a cell: a link the program marked, or one it wrote.

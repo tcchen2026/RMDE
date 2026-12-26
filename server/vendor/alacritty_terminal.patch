@@ -1,0 +1,688 @@
+--- a/src/grid/mod.rs
++++ b/src/grid/mod.rs
+@@ -7,7 +7,7 @@
+ use serde::{Deserialize, Serialize};
+ 
+ use crate::index::{Column, Line, Point};
+-use crate::term::cell::{Flags, ResetDiscriminant};
++use crate::term::cell::{Flags, Packed, ResetDiscriminant};
+ use crate::vte::ansi::{CharsetIndex, StandardCharset};
+ 
+ pub mod resize;
+@@ -28,6 +28,18 @@
+ 
+     fn flags(&self) -> &Flags;
+     fn flags_mut(&mut self) -> &mut Flags;
++
++    /// Hold the cells of a row in less room, up to the last that isn't blank, and count those.
++    ///
++    /// All cells from `occ` on are equal. This returns `None` for cells that can't be packed.
++    fn pack(_cells: &[Self], _occ: usize) -> Option<(Packed, usize)> {
++        None
++    }
++
++    /// Get packed cells back, with blank ones after them.
++    fn unpack(_packed: &Packed, _columns: usize) -> Vec<Self> {
++        unreachable!()
++    }
+ }
+ 
+ #[derive(Debug, Default, Clone, PartialEq, Eq)]
+@@ -293,6 +305,13 @@
+             for i in (region.end.0..screen_lines).rev().map(Line::from) {
+                 self.raw.swap(i, i - positions);
+             }
++
++            // Pack the lines that went into history, and reuse their buffers for the new ones.
++            for i in 1..=min(positions, self.history_size()) as i32 {
++                if let Some(row) = self.raw[Line(-i)].pack() {
++                    self.raw[region.end - i] = row;
++                }
++            }
+         } else {
+             // Rotate lines without moving anything into history.
+             for i in (region.start.0..region.end.0 - positions as i32).map(Line::from) {
+@@ -388,6 +407,17 @@
+         self.display_offset = 0;
+     }
+ 
++    /// Pack the lines in history that someone has read, and the screen too if nobody sees it.
++    pub fn pack(&mut self, screen: bool)
++    where
++        T: GridCell,
++    {
++        let end = if screen { self.screen_lines() as i32 } else { 0 };
++        for line in (self.topmost_line().0..end).map(Line::from) {
++            self.raw[line].pack();
++        }
++    }
++
+     /// This is used only for initializing after loading ref-tests.
+     #[inline]
+     pub fn initialize_all(&mut self)
+--- a/src/grid/resize.rs
++++ b/src/grid/resize.rs
+@@ -9,6 +9,14 @@
+ use crate::grid::row::Row;
+ use crate::grid::{Dimensions, Grid, GridCell};
+ 
++/// Add a row below others, of which the last one is done.
++fn push<T: GridCell>(rows: &mut Vec<Row<T>>, row: Row<T>) {
++    if let Some(done) = rows.last_mut() {
++        done.pack();
++    }
++    rows.push(row);
++}
++
+ impl<T: GridCell + Default + PartialEq> Grid<T> {
+     /// Resize the grid's width and/or height.
+     pub fn resize<D>(&mut self, reflow: bool, lines: usize, columns: usize)
+@@ -101,8 +109,7 @@
+     fn grow_columns(&mut self, reflow: bool, columns: usize) {
+         // Check if a row needs to be wrapped.
+         let should_reflow = |row: &Row<T>| -> bool {
+-            let len = Column(row.len());
+-            reflow && len.0 > 0 && len < columns && row[len - 1].flags().contains(Flags::WRAPLINE)
++            reflow && row.len() < columns && row.is_wrapped()
+         };
+ 
+         self.columns = columns;
+@@ -123,7 +130,7 @@
+             let last_row = match reversed.last_mut() {
+                 Some(last_row) if should_reflow(last_row) => last_row,
+                 _ => {
+-                    reversed.push(row);
++                    push(&mut reversed, row);
+                     continue;
+                 },
+             };
+@@ -206,14 +213,14 @@
+                 cell.flags_mut().insert(Flags::WRAPLINE);
+             }
+ 
+-            reversed.push(row);
++            push(&mut reversed, row);
+         }
+ 
+         // Make sure we have at least the viewport filled.
+         if reversed.len() < self.lines {
+             let delta = (self.lines - reversed.len()) as i32;
+             self.cursor.point.line = max(self.cursor.point.line - delta, Line(0));
+-            reversed.resize_with(self.lines, || Row::new(columns));
++            reversed.resize_with(self.lines, || Row::blank(columns));
+         }
+ 
+         // Pull content down to put cursor in correct position, or move cursor up if there's no
+@@ -280,7 +287,7 @@
+                             Vec::new()
+                         } else {
+                             // Since it fits, just push the existing line without any reflow.
+-                            new_raw.push(row);
++                            push(&mut new_raw, row);
+                             break;
+                         }
+                     },
+@@ -302,7 +309,7 @@
+                 if len > 0 && wrapped[len - 1].flags().contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                     if len == 1 {
+                         row[Column(columns - 1)].flags_mut().insert(Flags::WRAPLINE);
+-                        new_raw.push(row);
++                        push(&mut new_raw, row);
+                         break;
+                     } else {
+                         // Remove the leading spacer from the end of the wrapped row.
+@@ -311,7 +318,7 @@
+                     }
+                 }
+ 
+-                new_raw.push(row);
++                push(&mut new_raw, row);
+ 
+                 // Set line as wrapped if cells got removed.
+                 if let Some(cell) = new_raw.last_mut().and_then(|r| r.last_mut()) {
+--- a/src/grid/row.rs
++++ b/src/grid/row.rs
+@@ -1,21 +1,30 @@
+ //! Defines the Row type which makes up lines in the grid.
+ 
++use std::cell::OnceCell;
+ use std::cmp::{max, min};
+ use std::ops::{Index, IndexMut, Range, RangeFrom, RangeFull, RangeTo, RangeToInclusive};
+ use std::{ptr, slice};
+ 
+ #[cfg(feature = "serde")]
+-use serde::{Deserialize, Serialize};
++use serde::{Deserialize, Deserializer, Serialize, Serializer};
+ 
+ use crate::grid::GridCell;
+ use crate::index::Column;
+-use crate::term::cell::ResetDiscriminant;
++use crate::term::cell::{Flags, Packed, ResetDiscriminant};
+ 
+ /// A row in the grid.
++///
++/// Most rows are in history, where nobody looks at them. Those are packed: they have no cells
++/// until someone reads or writes them.
+ #[derive(Default, Clone, Debug)]
+-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+ pub struct Row<T> {
+-    inner: Vec<T>,
++    inner: OnceCell<Vec<T>>,
++
++    /// The same cells in less room, and how to get them back from there.
++    packed: Option<(Packed, fn(&Packed, usize) -> Vec<T>)>,
++
++    /// Number of columns.
++    len: usize,
+ 
+     /// Maximum number of occupied entries.
+     ///
+@@ -26,7 +35,7 @@
+ 
+ impl<T: PartialEq> PartialEq for Row<T> {
+     fn eq(&self, other: &Self) -> bool {
+-        self.inner == other.inner
++        self.cells() == other.cells()
+     }
+ }
+ 
+@@ -52,17 +61,29 @@
+             inner.set_len(columns);
+         }
+ 
+-        Row { inner, occ: 0 }
++        Row::from_vec(inner, 0)
++    }
++
++    /// Create a row like [`Row::new`] that has no cells before someone uses it.
++    pub fn blank(columns: usize) -> Row<T> {
++        let unpack = |_: &Packed, columns| (0..columns).map(|_| T::default()).collect();
++        Row { inner: OnceCell::new(), packed: Some((Packed::default(), unpack)), len: columns, occ: 0 }
+     }
+ 
+     /// Increase the number of columns in the row.
+     #[inline]
+     pub fn grow(&mut self, columns: usize) {
+-        if self.inner.len() >= columns {
++        if self.len >= columns {
+             return;
+         }
+ 
+-        self.inner.resize_with(columns, T::default);
++        // What isn't packed is blank.
++        self.len = columns;
++        if let Some(inner) = self.inner.get_mut() {
++            // The last reset may have coloured the cells there are.
++            self.occ = inner.len();
++            inner.resize_with(columns, T::default);
++        }
+     }
+ 
+     /// Reduce the number of columns in the row.
+@@ -72,12 +93,19 @@
+     where
+         T: GridCell,
+     {
+-        if self.inner.len() <= columns {
++        if self.len <= columns {
++            return None;
++        }
++
++        // Only blank cells go.
++        if self.inner.get().is_none() && self.occ <= columns {
++            self.len = columns;
+             return None;
+         }
+ 
+         // Split off cells for a new row.
+-        let mut new_row = self.inner.split_off(columns);
++        let mut new_row = self.cells_mut().split_off(columns);
++        self.len = columns;
+         let index = new_row.iter().rposition(|c| !c.is_empty()).map_or(0, |i| i + 1);
+         new_row.truncate(index);
+ 
+@@ -93,16 +121,25 @@
+         T: ResetDiscriminant<D> + GridCell,
+         D: PartialEq,
+     {
+-        debug_assert!(!self.inner.is_empty());
++        debug_assert!(self.len > 0);
++
++        // Nobody needs the old cells.
++        if self.inner.get().is_none() {
++            *self = Row::blank(self.len);
++            if T::default().discriminant() == template.discriminant() {
++                return;
++            }
++        }
+ 
+         // Mark all cells as dirty if template cell changed.
+-        let len = self.inner.len();
+-        if self.inner[len - 1].discriminant() != template.discriminant() {
++        let len = self.len;
++        if self.cells()[len - 1].discriminant() != template.discriminant() {
+             self.occ = len;
+         }
+ 
+         // Reset every dirty cell in the row.
+-        for item in &mut self.inner[0..self.occ] {
++        let occ = self.occ;
++        for item in &mut self.cells_mut()[0..occ] {
+             item.reset(template);
+         }
+ 
+@@ -114,23 +151,72 @@
+ impl<T> Row<T> {
+     #[inline]
+     pub fn from_vec(vec: Vec<T>, occ: usize) -> Row<T> {
+-        Row { inner: vec, occ }
++        Row { len: vec.len(), inner: OnceCell::from(vec), packed: None, occ }
++    }
++
++    #[inline]
++    fn cells(&self) -> &Vec<T> {
++        self.inner.get_or_init(|| match &self.packed {
++            Some((packed, unpack)) => unpack(packed, self.len),
++            None => Vec::new(),
++        })
++    }
++
++    #[inline]
++    fn cells_mut(&mut self) -> &mut Vec<T> {
++        self.cells();
++        if self.packed.is_some() {
++            self.packed = None;
++        }
++        self.inner.get_mut().unwrap()
++    }
++
++    /// Hold the cells in less room until someone needs them.
++    ///
++    /// This returns a row that has them still. Cells that can't be packed stay here.
++    pub fn pack(&mut self) -> Option<Row<T>>
++    where
++        T: GridCell,
++    {
++        let occ = self.occ;
++        if self.packed.is_none() {
++            let (packed, occ) = T::pack(self.inner.get()?, occ)?;
++            self.packed = Some((packed, T::unpack));
++            self.occ = occ;
++        }
++        self.inner.take().map(|cells| Row::from_vec(cells, occ))
++    }
++
++    /// Check if the row has no cells now.
++    pub fn is_packed(&self) -> bool {
++        self.inner.get().is_none()
++    }
++
++    /// Check if the next row goes on with this one.
++    #[inline]
++    pub(crate) fn is_wrapped(&self) -> bool
++    where
++        T: GridCell,
++    {
++        // The last cell says so, unless it was blank when the row was packed.
++        let blank = self.len == 0 || self.inner.get().is_none() && self.occ < self.len;
++        !blank && self.cells()[self.len - 1].flags().contains(Flags::WRAPLINE)
+     }
+ 
+     #[inline]
+     pub fn len(&self) -> usize {
+-        self.inner.len()
++        self.len
+     }
+ 
+     #[inline]
+     pub fn last(&self) -> Option<&T> {
+-        self.inner.last()
++        self.cells().last()
+     }
+ 
+     #[inline]
+     pub fn last_mut(&mut self) -> Option<&mut T> {
+-        self.occ = self.inner.len();
+-        self.inner.last_mut()
++        self.occ = self.len;
++        self.cells_mut().last_mut()
+     }
+ 
+     #[inline]
+@@ -139,15 +225,17 @@
+         T: GridCell,
+     {
+         self.occ += vec.len();
+-        self.inner.append(vec);
++        self.cells_mut().append(vec);
++        self.len = self.cells().len();
+     }
+ 
+     #[inline]
+     pub fn append_front(&mut self, mut vec: Vec<T>) {
+         self.occ += vec.len();
+ 
+-        vec.append(&mut self.inner);
+-        self.inner = vec;
++        vec.append(self.cells_mut());
++        self.len = vec.len();
++        self.inner = OnceCell::from(vec);
+     }
+ 
+     /// Check if all cells in the row are empty.
+@@ -156,15 +244,16 @@
+     where
+         T: GridCell,
+     {
+-        self.inner.iter().all(GridCell::is_empty)
++        self.cells().iter().all(GridCell::is_empty)
+     }
+ 
+     #[inline]
+     pub fn front_split_off(&mut self, at: usize) -> Vec<T> {
+         self.occ = self.occ.saturating_sub(at);
+ 
+-        let mut split = self.inner.split_off(at);
+-        std::mem::swap(&mut split, &mut self.inner);
++        let mut split = self.cells_mut().split_off(at);
++        std::mem::swap(&mut split, self.cells_mut());
++        self.len = self.cells().len();
+         split
+     }
+ }
+@@ -175,7 +264,7 @@
+ 
+     #[inline]
+     fn into_iter(self) -> slice::Iter<'a, T> {
+-        self.inner.iter()
++        self.cells().iter()
+     }
+ }
+ 
+@@ -186,7 +275,7 @@
+     #[inline]
+     fn into_iter(self) -> slice::IterMut<'a, T> {
+         self.occ = self.len();
+-        self.inner.iter_mut()
++        self.cells_mut().iter_mut()
+     }
+ }
+ 
+@@ -195,7 +284,7 @@
+ 
+     #[inline]
+     fn index(&self, index: Column) -> &T {
+-        &self.inner[index.0]
++        &self.cells()[index.0]
+     }
+ }
+ 
+@@ -203,7 +292,7 @@
+     #[inline]
+     fn index_mut(&mut self, index: Column) -> &mut T {
+         self.occ = max(self.occ, *index + 1);
+-        &mut self.inner[index.0]
++        &mut self.cells_mut()[index.0]
+     }
+ }
+ 
+@@ -212,7 +301,7 @@
+ 
+     #[inline]
+     fn index(&self, index: Range<Column>) -> &[T] {
+-        &self.inner[(index.start.0)..(index.end.0)]
++        &self.cells()[(index.start.0)..(index.end.0)]
+     }
+ }
+ 
+@@ -220,7 +309,7 @@
+     #[inline]
+     fn index_mut(&mut self, index: Range<Column>) -> &mut [T] {
+         self.occ = max(self.occ, *index.end);
+-        &mut self.inner[(index.start.0)..(index.end.0)]
++        &mut self.cells_mut()[(index.start.0)..(index.end.0)]
+     }
+ }
+ 
+@@ -229,7 +318,7 @@
+ 
+     #[inline]
+     fn index(&self, index: RangeTo<Column>) -> &[T] {
+-        &self.inner[..(index.end.0)]
++        &self.cells()[..(index.end.0)]
+     }
+ }
+ 
+@@ -237,7 +326,7 @@
+     #[inline]
+     fn index_mut(&mut self, index: RangeTo<Column>) -> &mut [T] {
+         self.occ = max(self.occ, *index.end);
+-        &mut self.inner[..(index.end.0)]
++        &mut self.cells_mut()[..(index.end.0)]
+     }
+ }
+ 
+@@ -246,7 +335,7 @@
+ 
+     #[inline]
+     fn index(&self, index: RangeFrom<Column>) -> &[T] {
+-        &self.inner[(index.start.0)..]
++        &self.cells()[(index.start.0)..]
+     }
+ }
+ 
+@@ -254,7 +343,7 @@
+     #[inline]
+     fn index_mut(&mut self, index: RangeFrom<Column>) -> &mut [T] {
+         self.occ = self.len();
+-        &mut self.inner[(index.start.0)..]
++        &mut self.cells_mut()[(index.start.0)..]
+     }
+ }
+ 
+@@ -263,7 +352,7 @@
+ 
+     #[inline]
+     fn index(&self, _: RangeFull) -> &[T] {
+-        &self.inner[..]
++        &self.cells()[..]
+     }
+ }
+ 
+@@ -271,7 +360,7 @@
+     #[inline]
+     fn index_mut(&mut self, _: RangeFull) -> &mut [T] {
+         self.occ = self.len();
+-        &mut self.inner[..]
++        &mut self.cells_mut()[..]
+     }
+ }
+ 
+@@ -280,7 +369,7 @@
+ 
+     #[inline]
+     fn index(&self, index: RangeToInclusive<Column>) -> &[T] {
+-        &self.inner[..=(index.end.0)]
++        &self.cells()[..=(index.end.0)]
+     }
+ }
+ 
+@@ -288,6 +377,28 @@
+     #[inline]
+     fn index_mut(&mut self, index: RangeToInclusive<Column>) -> &mut [T] {
+         self.occ = max(self.occ, *index.end + 1);
+-        &mut self.inner[..=(index.end.0)]
++        &mut self.cells_mut()[..=(index.end.0)]
++    }
++}
++
++#[cfg(feature = "serde")]
++#[derive(Serialize, Deserialize)]
++#[serde(rename = "Row")]
++struct Cells<V> {
++    inner: V,
++    occ: usize,
++}
++
++#[cfg(feature = "serde")]
++impl<T: Serialize> Serialize for Row<T> {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        Cells { inner: self.cells(), occ: self.occ }.serialize(serializer)
++    }
++}
++
++#[cfg(feature = "serde")]
++impl<'de, T: Deserialize<'de>> Deserialize<'de> for Row<T> {
++    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++        Cells::deserialize(deserializer).map(|Cells { inner, occ }| Row::from_vec(inner, occ))
+     }
+ }
+--- a/src/grid/storage.rs
++++ b/src/grid/storage.rs
+@@ -1,6 +1,5 @@
+ use std::cmp::max;
+ use std::mem;
+-use std::mem::MaybeUninit;
+ use std::ops::{Index, IndexMut};
+ 
+ #[cfg(feature = "serde")]
+@@ -70,7 +69,7 @@
+     {
+         // Initialize visible lines; the scrollback buffer is initialized dynamically.
+         let mut inner = Vec::with_capacity(visible_lines);
+-        inner.resize_with(visible_lines, || Row::new(columns));
++        inner.resize_with(visible_lines, || Row::blank(columns));
+ 
+         Storage { inner, zero: 0, visible_lines, len: visible_lines }
+     }
+@@ -131,7 +130,7 @@
+             self.rezero();
+ 
+             let realloc_size = self.inner.len() + max(additional_rows, MAX_CACHE_SIZE);
+-            self.inner.resize_with(realloc_size, || Row::new(columns));
++            self.inner.resize_with(realloc_size, || Row::blank(columns));
+         }
+ 
+         self.len += additional_rows;
+@@ -142,37 +141,10 @@
+         self.len
+     }
+ 
+-    /// Swap implementation for Row<T>.
+-    ///
+-    /// Exploits the known size of Row<T> to produce a slightly more efficient
+-    /// swap than going through slice::swap.
+-    ///
+-    /// The default implementation from swap generates 8 movups and 4 movaps
+-    /// instructions. This implementation achieves the swap in only 8 movups
+-    /// instructions.
+     pub fn swap(&mut self, a: Line, b: Line) {
+-        debug_assert_eq!(mem::size_of::<Row<T>>(), mem::size_of::<usize>() * 4);
+-
+         let a = self.compute_index(a);
+         let b = self.compute_index(b);
+-
+-        unsafe {
+-            // Cast to a qword array to opt out of copy restrictions and avoid
+-            // drop hazards. Byte array is no good here since for whatever
+-            // reason LLVM won't optimized it.
+-            let a_ptr = self.inner.as_mut_ptr().add(a) as *mut MaybeUninit<usize>;
+-            let b_ptr = self.inner.as_mut_ptr().add(b) as *mut MaybeUninit<usize>;
+-
+-            // Copy 1 qword at a time.
+-            //
+-            // The optimizer unrolls this loop and vectorizes it.
+-            let mut tmp: MaybeUninit<usize>;
+-            for i in 0..4 {
+-                tmp = *a_ptr.offset(i);
+-                *a_ptr.offset(i) = *b_ptr.offset(i);
+-                *b_ptr.offset(i) = tmp;
+-            }
+-        }
++        self.inner.swap(a, b);
+     }
+ 
+     /// Rotate the grid, moving all lines up/down in history.
+--- a/src/term/cell.rs
++++ b/src/term/cell.rs
+@@ -221,7 +221,70 @@
+     }
+ }
+ 
++/// Cells of a line that look the same.
++#[derive(Clone, Copy, Debug, PartialEq)]
++struct Run {
++    count: u16,
++    flags: Flags,
++    fg: Color,
++    bg: Color,
++}
++
++impl Run {
++    fn is_like(&self, cell: &Cell) -> bool {
++        (self.flags, self.fg, self.bg) == (cell.flags, cell.fg, cell.bg)
++    }
++}
++
++/// What a line has in history: its text, and how that looks.
++#[derive(Clone, Debug, Default)]
++pub struct Packed {
++    text: Box<str>,
++    /// Plain text has none.
++    runs: Box<[Run]>,
++}
++
+ impl GridCell for Cell {
++    fn pack(cells: &[Self], occ: usize) -> Option<(Packed, usize)> {
++        let blank = Cell::default();
++        let end = if cells.last() == Some(&blank) { occ } else { cells.len() };
++        let count = cells[..end].iter().rposition(|cell| *cell != blank).map_or(0, |last| last + 1);
++
++        let mut text = String::with_capacity(count);
++        let mut runs: Vec<Run> = Vec::new();
++        for cell in &cells[..count] {
++            if cell.extra.is_some() {
++                return None;
++            }
++            text.push(cell.c);
++            match runs.last_mut() {
++                Some(run) if run.is_like(cell) && run.count < u16::MAX => run.count += 1,
++                _ => runs.push(Run { count: 1, flags: cell.flags, fg: cell.fg, bg: cell.bg }),
++            }
++        }
++        if runs.len() == 1 && runs[0].is_like(&blank) {
++            runs = Vec::new();
++        }
++
++        Some((Packed { text: text.into_boxed_str(), runs: runs.into_boxed_slice() }, count))
++    }
++
++    fn unpack(packed: &Packed, columns: usize) -> Vec<Self> {
++        let blank = Cell::default();
++        let mut cells = Vec::with_capacity(columns);
++        cells.extend(packed.text.chars().map(|c| Cell { c, ..blank.clone() }));
++        let mut rest = &mut cells[..];
++        for run in &packed.runs {
++            let (these, others) = rest.split_at_mut(run.count.into());
++            for cell in these {
++                (cell.flags, cell.fg, cell.bg) = (run.flags, run.fg, run.bg);
++            }
++            rest = others;
++        }
++        cells.resize(columns, blank);
++        cells
++    }
++
+     #[inline]
+     fn is_empty(&self) -> bool {
+         (self.c == ' ' || self.c == '\t')
+--- a/src/term/mod.rs
++++ b/src/term/mod.rs
+@@ -729,6 +729,7 @@
+         self.set_keyboard_mode(keyboard_mode, KeyboardModesApplyBehavior::Replace);
+ 
+         mem::swap(&mut self.grid, &mut self.inactive_grid);
++        self.inactive_grid.pack(true);
+         self.mode ^= TermMode::ALT_SCREEN;
+         self.selection = None;
+         self.mark_fully_damaged();

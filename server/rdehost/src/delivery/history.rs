@@ -9,7 +9,7 @@ use rdproto::{
     tile::PixelFormat,
     wire::{self, Result},
 };
-use std::collections::{hash_map::RandomState, BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{hash_map::RandomState, BTreeMap, BTreeSet, HashSet};
 use std::hash::BuildHasher;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,8 @@ const TIME: Duration = Duration::from_millis(if cfg!(debug_assertions) { 100 } e
 /// A cell's shape and pixels in 128 bits. The keys are random, so no app can
 /// make two cells that share them.
 type Digest = [u64; 2];
+/// Of a slot that holds nothing that the host knows.
+const NONE: Digest = [0; 2];
 
 /// A packet that keeps cells and isn't acknowledged yet.
 struct Sent {
@@ -40,9 +42,7 @@ struct Sent {
 
 pub(super) struct History {
     keys: [RandomState; 2],
-    /// What the viewer has in each slot, and where a digest is.
-    slots: Vec<Option<Digest>>,
-    places: HashMap<Digest, usize>,
+    kept: Kept,
     /// The slot to fill next. The oldest go first.
     next: usize,
     sent: Vec<Sent>,
@@ -52,7 +52,58 @@ pub(super) struct History {
 
 impl Default for History {
     fn default() -> Self {
-        Self { keys: Default::default(), slots: vec![None; SLOTS], places: HashMap::new(), next: 0, sent: Vec::new(), read: [0; 2] }
+        Self { keys: Default::default(), kept: Kept::default(), next: 0, sent: Vec::new(), read: [0; 2] }
+    }
+}
+
+/// What the viewer has in each slot. A digest is found by its lowest bits:
+/// `heads` has the last slot with those, plus 1, and `links` the one before
+/// each. A map would take four times the room.
+struct Kept {
+    slots: Vec<Digest>,
+    heads: Vec<u16>,
+    links: Vec<u16>,
+    count: usize,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Self { slots: vec![NONE; SLOTS], heads: vec![0; SLOTS], links: vec![0; SLOTS], count: 0 }
+    }
+}
+
+impl Kept {
+    fn find(&self, digest: &Digest) -> Option<usize> {
+        let mut link = self.heads[digest[0] as usize % SLOTS];
+        while let Some(slot) = usize::from(link).checked_sub(1) {
+            if self.slots[slot] == *digest {
+                return Some(slot);
+            }
+            link = self.links[slot];
+        }
+        None
+    }
+
+    fn put(&mut self, slot: usize, digest: Digest) {
+        let old = std::mem::replace(&mut self.slots[slot], digest);
+        if old != NONE {
+            self.count -= 1;
+            let after = std::mem::take(&mut self.links[slot]);
+            let head = &mut self.heads[old[0] as usize % SLOTS];
+            if usize::from(*head) == slot + 1 {
+                *head = after;
+            } else {
+                let mut before = usize::from(*head) - 1;
+                while usize::from(self.links[before]) != slot + 1 {
+                    before = usize::from(self.links[before]) - 1;
+                }
+                self.links[before] = after;
+            }
+        }
+        if digest != NONE {
+            self.count += 1;
+            self.links[slot] = std::mem::replace(&mut self.heads[digest[0] as usize % SLOTS], slot as u16 + 1);
+        }
     }
 }
 
@@ -83,20 +134,8 @@ impl History {
         self.keys.each_ref().map(|key| key.hash_one((rect.w, rect.h, format.name(), alpha, pixels)))
     }
 
-    fn fill(&mut self, slot: usize, digest: Option<Digest>) {
-        if let Some(old) = std::mem::replace(&mut self.slots[slot], digest) {
-            if self.places.get(&old) == Some(&slot) {
-                self.places.remove(&old);
-            }
-        }
-        if let Some(digest) = digest {
-            self.places.insert(digest, slot);
-        }
-    }
-
     pub fn clear(&mut self) {
-        self.slots.fill(None);
-        self.places.clear();
+        self.kept = Kept::default();
         self.sent.iter_mut().flat_map(|sent| &mut sent.cells).for_each(|cell| cell.1 = None);
     }
 
@@ -105,7 +144,7 @@ impl History {
         while let Some(i) = self.sent.iter().position(|sent| sent.sequence <= flow.lanes[sent.lane].ack) {
             let sent = self.sent.remove(i);
             for (i, (_, digest)) in sent.cells.into_iter().enumerate() {
-                self.fill((sent.first + i) % SLOTS, digest);
+                self.kept.put((sent.first + i) % SLOTS, digest.unwrap_or(NONE));
             }
         }
     }
@@ -138,7 +177,7 @@ impl History {
     #[allow(clippy::too_many_arguments)]
     pub fn recall(&mut self, w: &Window, rec: &mut Record, cells: &mut Vec<usize>, format: PixelFormat, flow: &mut Flow, stats: &mut Stats,
         tick: u64, now: Instant) -> Result<bool> {
-        if rec.native || self.places.is_empty() || cells.len() <= MANY {
+        if rec.native || self.kept.count == 0 || cells.len() <= MANY {
             return Ok(true);
         }
         let deadline = cpu_time() + TIME;
@@ -157,8 +196,8 @@ impl History {
             }
             let rect = w.tile_rect(cell);
             let pixels = w.cell(rect, format)?;
-            match self.places.get(&self.digest(rect, format, w.signature.alpha, &pixels)) {
-                Some(&slot) => found.push((cell, slot)),
+            match self.kept.find(&self.digest(rect, format, w.signature.alpha, &pixels)) {
+                Some(slot) => found.push((cell, slot)),
                 None => _ = rec.watch.unknown.insert(cell),
             }
         }
@@ -216,7 +255,7 @@ impl History {
                 pixels[step..] != pixels[..pixels.len() - step]
             });
             let digest = pixels.map(|pixels| self.digest(w.tile_rect(cell), format, w.signature.alpha, &pixels));
-            match digest.filter(|digest| !self.places.contains_key(digest) && new.insert(*digest)) {
+            match digest.filter(|digest| self.kept.find(digest).is_none() && new.insert(*digest)) {
                 Some(digest) => fresh.push((cell, digest)),
                 None => done.push(cell),
             }
@@ -236,7 +275,7 @@ impl History {
             return Ok(());
         }
         for (cell, slot) in pairs {
-            self.fill(slot, None);
+            self.kept.put(slot, NONE);
             rec.watch.changed.remove(&cell);
         }
         stats.window_tiles += 1;
@@ -259,4 +298,41 @@ fn rows(w: &Window, pairs: &[(usize, usize)]) -> Rect {
     let top = |pair: &(usize, usize)| w.tile_rect(pair.0).y;
     let (first, last) = (top(&pairs[0]), top(&pairs[pairs.len() - 1]));
     Rect::new(0, first, w.signature.width.into(), (last + 32).min(w.signature.height.into()) - first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digests_are_found_in_the_slot_that_got_them_last() {
+        let mut kept = Kept::default();
+        let mut map = std::collections::HashMap::new();
+        let mut slots = vec![NONE; SLOTS];
+        let mut seed = 1u32;
+        for _ in 0..60_000 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            // Few enough that many share their lowest bits and come again.
+            let slot = seed as usize >> 8 & 511;
+            let value = u64::from(seed >> 20 & 1023);
+            let digest = if value < 100 { NONE } else { [value % 40 + value / 40 * SLOTS as u64, value] };
+            if map.get(&slots[slot]) == Some(&slot) {
+                map.remove(&slots[slot]);
+            }
+            slots[slot] = digest;
+            if digest != NONE {
+                map.insert(digest, slot);
+            }
+            kept.put(slot, digest);
+            for &(digest, slot) in &[(digest, slot), ([value, value], 0)] {
+                let known = kept.find(&digest);
+                assert!(known.is_none_or(|slot| slots[slot] == digest && digest != NONE));
+                assert!(digest == NONE || known.is_some() || slots[slot] != digest);
+            }
+            assert_eq!(kept.count, slots.iter().filter(|digest| **digest != NONE).count());
+        }
+        for (digest, slot) in map {
+            assert_eq!(kept.find(&digest).map(|slot| slots[slot]), Some(slots[slot]), "{digest:?}");
+        }
+    }
 }

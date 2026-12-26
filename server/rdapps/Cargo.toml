@@ -6,7 +6,8 @@ license = "Apache-2.0"
 description = "RMDE's built-in apps: terminal, notepad and file manager"
 
 [dependencies]
-alacritty_terminal = { version = "0.26.0", default-features = false }
+# Packs the lines in history, which took up to 29 MB for one tab.
+alacritty_terminal = { path = "../vendor/alacritty_terminal", default-features = false }
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 encoding_rs = "0.8.35"

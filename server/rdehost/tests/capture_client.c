@@ -245,6 +245,22 @@ int main(void) {
     wait_release(old);
     memset(memory, 0, size);
     stage("solid");
+    // It can also just not show any. Then a pixel does, and is gone again.
+    wl_surface_set_opaque_region(root, NULL);
+    for (int step = 0; step < 3; step++) {
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+                ((uint32_t *)(memory + offset + y * stride))[x] = color(x, y);
+        if (step == 1)
+            *(uint32_t *)(memory + offset + 3 * stride + 5 * 4) = 0x80402040;
+        old = released;
+        wl_surface_attach(root, buffer, 0, 0);
+        wl_surface_damage_buffer(root, 5, 3, 1, 1);
+        wl_surface_commit(root);
+        wait_release(old);
+        memset(memory, 0, size);
+        stage(step == 0 ? "silent" : step == 1 ? "a clear pixel" : "opaque again");
+    }
 
     wl_buffer_destroy(child_buffer);
     wl_buffer_destroy(buffer);

@@ -254,6 +254,23 @@ fn capture_releases_shm_preserves_partial_damage_and_flattens_subsurfaces() {
     assert_eq!(*w.raster().pixels, opaque, "alpha that nobody sees takes no room");
     assert_eq!(pixels(w, full), opaque);
     viewer.check(w, "solid");
+    next(&mut app);
+    stage(&mut event_loop, &mut native, &runtime, "silent");
+    let w = window(&native);
+    assert!(!w.signature.alpha);
+    assert_eq!(*w.raster().pixels, opaque, "nor does alpha that the app says nothing about");
+    viewer.check(w, "silent");
+    let mut expected: Vec<u8> = opaque.chunks_exact(2).flat_map(|p| [p[0], p[1], 255]).collect();
+    let [lo, hi] = color::rgb(64, 32, 64).to_le_bytes();
+    for (name, last) in [("a clear pixel", [lo, hi, 128]), ("opaque again", expected[69..].try_into().unwrap())] {
+        next(&mut app);
+        stage(&mut event_loop, &mut native, &runtime, name);
+        expected[69..].copy_from_slice(&last);
+        let w = window(&native);
+        assert!(w.signature.alpha, "{name}: alpha must not come and go");
+        assert_eq!(pixels(w, full), expected, "{name}");
+        viewer.check(w, name);
+    }
     let key = window(&native).key;
     next(&mut app);
     stage(&mut event_loop, &mut native, &runtime, "unmap");

@@ -296,8 +296,8 @@ host that is slow for its link measures that and sends single cells with a
 palette or an LZ4 block instead, which cost it far less. Scrolls copy pixels
 that the viewer has. It also keeps up to 8192 cells that stayed on the screen
 for a while, so another tab, a page or a menu can come back for a few bytes.
-The host has no copy of those, only hashes that take about 0.6 MB. An optional
-[VP8 stream](#software-vp8) handles sustained motion.
+The host has no copy of those, only hashes that take less than 0.2 MB. An
+optional [VP8 stream](#software-vp8) handles sustained motion.
 
 **Desktop size** defaults to 1280x720 on hosts with less than 1 GB of RAM,
 and a client's `resize-v1` request is capped at 1920x1080 there. When
@@ -414,8 +414,10 @@ straight from the app's buffer into the window's canonical pixels, and the
 `wl_buffer` is released at once. There is no intermediate BGRA shadow.
 
 - Capture keeps RGB565, and A8 if something may show through. Toolkits often
-  attach buffers with alpha to windows that they declare opaque. Those are
-  kept without.
+  attach buffers with alpha to windows that they declare opaque, or that show
+  none, such as VTE's terminals. Those are kept without. Once a window does
+  show some, it has A8 for as long as it keeps its size, so it can't go back
+  and forth, which would send it anew each time.
 - What the viewer has of a window is mostly what the window shows. Then a
   mark for the cell says so (`shown.rs`), and no pixels are stored twice.
   Before the pixels of a marked cell change, the viewer's go aside in the

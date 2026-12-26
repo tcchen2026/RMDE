@@ -144,6 +144,11 @@ their XOR bases.
     Closing one with a program running asks first.
   - A scroll bar, search through the scrollback, and links that open in the
     desktop's browser on Ctrl+click (`http`, `https`, `ftp` and `mailto`).
+  - 5,000 lines of scrollback in each tab. A line that leaves the screen
+    keeps its text and how that looks. Its cells come back when the view, a
+    search or a selection reads them. A full history takes 1–2 MB that way,
+    not 11 at 90 columns or 29 at 240. The same goes for the screen of a tab
+    that isn't shown.
   - Bold, italic, dim, struck and underlined text, the cursor's shapes, and
     colours that programs set.
   - Selection by character, word, line or block, which scrolls at the edges.

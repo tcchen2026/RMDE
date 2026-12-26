@@ -218,6 +218,9 @@ OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE
 OR PERFORMANCE OF THIS SOFTWARE.
 
 
+alacritty_terminal 0.26.0 — https://github.com/alacritty/alacritty
+Apache License, Version 2.0. Vendored with changes, which pack the lines in history and mark coloured cells of a widened row as occupied (server/vendor/alacritty_terminal.patch). The license text is in server/vendor/alacritty_terminal/LICENSE-APACHE.
+
 Smithay 0.7.0 — https://github.com/Smithay/smithay
 Vendored at revision 712d565b4b8bf34a136f42b39fcbf729ab635d3f, patched for host-owned Xwayland startup and child reaping, destruction of Xwayland serial associations, EWMH ping/pong hooks, cleanup of event sources when X11Wm is dropped, and the XFixes WM disconnect mode for idle shutdown (server/vendor/smithay.patch).
 

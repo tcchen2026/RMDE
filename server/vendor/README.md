@@ -8,3 +8,10 @@ Smithay is vendored from upstream revision `712d565b4b8bf34a136f42b39fcbf729ab63
 - Idle Xwayland shutdown: upstream needs to negotiate XFixes 6 and set `ClientDisconnectFlagTerminate` on the WM connection when available, so that it does not prevent `-terminate` from stopping an idle server.
 
 Drop this copy and restore the upstream Cargo patch once Smithay provides all five. Unused workspace applications, examples and benches are omitted.
+
+alacritty_terminal is vendored from crates.io, version 0.26.0, with two changes in `alacritty_terminal.patch`:
+
+- Packed history: a line that leaves the screen keeps its text and how that looks, and no cells until someone reads or writes it. A blank line has none either. Upstream needs a compact form for `Row`, a use for it in `Grid::scroll_up`, `Grid::resize`, `Storage` and `Term::swap_alt`, and `Grid::pack` for lines that were read and screens that nobody sees.
+- Coloured cells in a widened row: upstream needs `Row::grow` to mark the cells there are as occupied. Otherwise the next reset leaves the background of an earlier one behind.
+
+Drop this copy once upstream packs its history. The recorded sessions in `tests` are omitted. Run them in a full copy of the crate when the patch changes.

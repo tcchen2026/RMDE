@@ -176,6 +176,7 @@ impl Terminal {
         if index != self.active && index < self.tabs.len() {
             let focused = self.focused;
             self.tab_mut().focus(false);
+            self.tab_mut().pack(true);
             self.active = index;
             self.tab_mut().focus(focused);
         }
@@ -276,7 +277,7 @@ impl Terminal {
     }
 
     fn open_search(&mut self) {
-        let selected = self.tab().term.selection_to_string().filter(|t| !t.contains('\n'));
+        let selected = self.tab_mut().selected().filter(|t| !t.contains('\n'));
         let search = self.search.get_or_insert_with(|| Search {
             field: Field::new("").with_hint(Icon::Search, "Find").on_frame(GRID),
             tools: Toolbar::new().with_look(GRID).icon(Icon::Up, "").icon(Icon::Down, "").icon(Icon::Close, ""),
@@ -309,7 +310,7 @@ impl Terminal {
     }
 
     fn open_menu(&mut self, x: i32, y: i32, link: Option<String>, cx: &mut Context) {
-        let copied = self.tab().term.selection_to_string().is_some_and(|t| !t.is_empty());
+        let copied = self.tab_mut().selected().is_some();
         let item = |label: &str, keys: &str, icon, choice| (MenuItem::new(label).keys(keys).icon(icon), Some(choice));
         let mut items = Vec::new();
         if let Some(link) = link {
@@ -340,7 +341,7 @@ impl Terminal {
                 let cwd = self.tab().cwd().unwrap_or_default();
                 cx.open.push(("terminal".into(), cwd.to_string_lossy().into_owned()));
             }
-            Choice::Copy => cx.copy = self.tab().term.selection_to_string().filter(|t| !t.is_empty()),
+            Choice::Copy => cx.copy = self.tab_mut().selected(),
             Choice::Paste => cx.paste = true,
             Choice::SelectAll => self.tab_mut().select_all(),
             Choice::Find => self.open_search(),
@@ -438,7 +439,7 @@ impl Terminal {
             }
             Button::Right => {
                 // A single left click can leave a zero-width selection.
-                cx.copy = self.tab().term.selection_to_string().filter(|t| !t.is_empty());
+                cx.copy = self.tab_mut().selected();
                 cx.paste = cx.copy.is_none();
                 self.tab_mut().term.selection = None;
             }
@@ -502,6 +503,16 @@ impl Terminal {
         }
     }
 
+    /// Takes what the tabs' programs wrote.
+    fn read(&mut self, cx: &mut Context) {
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            tab.read(cx);
+            if i != self.active {
+                tab.pack(true);
+            }
+        }
+    }
+
     /// Applies what the tabs' programs did.
     fn settle(&mut self, cx: &mut Context) {
         for tab in &mut self.tabs {
@@ -544,12 +555,10 @@ impl App for Terminal {
     fn event(&mut self, event: &Event, cx: &mut Context) {
         match event {
             Event::Close => self.ask_close(None, cx),
-            Event::Readable => self.tabs.iter_mut().for_each(|t| t.read(cx)),
+            Event::Readable => self.read(cx),
             Event::Wake => {
-                for tab in &mut self.tabs {
-                    tab.stop_waiting();
-                    tab.read(cx);
-                }
+                self.tabs.iter_mut().for_each(Tab::stop_waiting);
+                self.read(cx);
                 let (beyond, x, y) = self.dragged;
                 if beyond != 0 {
                     self.tab_mut().scroll(Scroll::Delta(-beyond.clamp(-5, 5)));

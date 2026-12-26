@@ -99,7 +99,10 @@ pub struct Image {
     charge: Option<Arc<PixelCharge>>,
     width: usize,
     height: usize,
+    /// Its pixels have no alpha. If `seen`, then only because all that the app
+    /// has drawn is opaque.
     xrgb: bool,
+    seen: bool,
     cursor: bool,
     scale: i32,
     transform: Transform,
@@ -231,16 +234,48 @@ pub(crate) fn acquire(
                                 })
                                 && destination
                                     .is_none_or(|s| s.w == width as i32 && s.h == height as i32);
-                            // Toolkits send alpha for windows that have none.
+                            let mut next = Image { width, height, ..Image::default() };
+                            update_size(&mut next)?;
+                            let mapping = next.mapping();
+                            let same = (image.width, image.height, image.cursor) == (width, height, cursor)
+                                && !image.pixels.is_empty();
+                            let mut rects: Vec<_> = if same && !image.missed {
+                                damage
+                                    .iter()
+                                    .filter_map(|d| match d {
+                                        Damage::Buffer(r) => {
+                                            Rect::new(r.loc.x, r.loc.y, r.size.w, r.size.h)
+                                                .intersection(full)
+                                        }
+                                        Damage::Surface(r) => mapping.to_buffer(Rect::new(
+                                            r.loc.x, r.loc.y, r.size.w, r.size.h,
+                                        )),
+                                    })
+                                    .collect()
+                            } else {
+                                vec![full]
+                            };
+                            // Toolkits send alpha for windows that have none. Some say so,
+                            // others just don't show any. Once a window does, it keeps it
+                            // for as long as it has this size.
                             let solid = if plain && !cursor { opaque_parts(&attrs.opaque_region, full) } else { vec![] };
-                            let xrgb = spec.format == wl_shm::Format::Xrgb8888 || solid.iter().any(|r| r.contains(full));
+                            let declared = spec.format == wl_shm::Format::Xrgb8888 || solid.iter().any(|r| r.contains(full));
+                            let shows_none = |parts: &[Rect]| parts.iter().all(|r| (r.y..r.y + r.h).all(|y| {
+                                let first = offset + y as usize * stride + r.x as usize * 4 + 3;
+                                // Smithay guards this mapping until the buffer is released.
+                                (0..r.w as usize).fold(255, |all, x| all & unsafe { ptr.add(first + x * 4).read() }) == 255
+                            }));
+                            let xrgb = declared || !cursor && if same && (image.seen || !image.xrgb) {
+                                image.seen && shows_none(&rects)
+                            } else {
+                                shows_none(&[full])
+                            };
                             let step = if cursor { 4 } else if xrgb { 2 } else { 3 };
                             let bytes = width * height * step;
-                            let resized = image.width != width
-                                || image.height != height
-                                || image.xrgb != xrgb
-                                || image.cursor != cursor
-                                || image.pixels.is_empty();
+                            let resized = !same || image.xrgb != xrgb;
+                            if resized {
+                                rects = vec![full];
+                            }
                             let shared = window
                                 .as_ref()
                                 .is_some_and(|w| Arc::ptr_eq(&w.raster().pixels, &image.pixels));
@@ -261,26 +296,10 @@ pub(crate) fn acquire(
                             image.width = width;
                             image.height = height;
                             image.xrgb = xrgb;
+                            image.seen = xrgb && !declared;
                             image.cursor = cursor;
+                            image.missed = false;
                             update_size(image)?;
-                            let mapping = image.mapping();
-                            let missed = std::mem::take(&mut image.missed);
-                            let rects: Vec<_> = if resized || missed {
-                                vec![full]
-                            } else {
-                                damage
-                                    .iter()
-                                    .filter_map(|d| match d {
-                                        Damage::Buffer(r) => {
-                                            Rect::new(r.loc.x, r.loc.y, r.size.w, r.size.h)
-                                                .intersection(full)
-                                        }
-                                        Damage::Surface(r) => mapping.to_buffer(Rect::new(
-                                            r.loc.x, r.loc.y, r.size.w, r.size.h,
-                                        )),
-                                    })
-                                    .collect()
-                            };
                             // Release the shared window view before an in-place update.
                             if let Some(window) = window.as_deref_mut().filter(|w| Arc::ptr_eq(&w.raster().pixels, &image.pixels)) {
                                 window.release(&rects);

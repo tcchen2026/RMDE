@@ -1,5 +1,35 @@
 # Codec evaluation
 
+## Less memory for Terminal and for windows without alpha (2026-12-26)
+
+This isn't about the codec, but Terminal took by far the most memory. Its
+library stored every column of every line with 24 bytes, in history too, and
+there are 5,000 lines of that in each tab. The
+[patched copy](../server/vendor/README.md) packs a line to its text and how
+that looks when it leaves the screen. The screens of hidden tabs, and the
+second screen that programs like Vim use, are packed as well.
+
+A window whose app sends alpha but shows none is stored without it, as those
+that declare themselves opaque already were. Xfce's terminal is one.
+
+What the static x64 host has for itself in one session at 1920×1080:
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Files, Notepad and Terminal | 4.1 MB | 3.9 MB |
+| 6,000 lines of output in Terminal | 15.5 MB | 4.7 MB |
+| That window maximized, and 6,000 lines more | 46.0 MB | 9.0 MB |
+| Two more tabs with 6,000 lines | 110.4 MB | 10.3 MB |
+| An Xfce terminal on top, maximized | 116.8 MB | 14.9 MB |
+
+The digests of kept cells are found through 16-bit chains now and no longer
+through a hash map, which takes 0.16 MB instead of 0.6. Before this section and
+the next one, the last row was 135.2 MB.
+
+Output in Terminal costs 0.2 µs more for each line. Packing again after a
+scroll takes 5 to 12 µs. 3,000 random sessions with 2.6 million lines read the
+same as with the original library.
+
 ## One copy of each window's pixels (2026-12-26)
 
 The host kept the pixels of an app's window twice, the second time as what the

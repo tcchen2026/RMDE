@@ -498,9 +498,10 @@ Heavy apps such as VS Code still need their own 300–500 MB (see the
 
 Lossless updates use 16-bit colour (RGB565), or 256 colours (RGB332) on
 the low profile. RMDE detects vertical scrolling in ordinary Linux
-windows and reuses the matching pixels on the client. On a repaint,
-RMDE can send a repeated shape once and reuse it at many locations.
-It can also copy an exact match from the previous window contents.
+windows and reuses the matching pixels on the client. On a repaint, it
+predicts each pixel from its neighbours and from shapes that it has sent
+before. It brings back a tab, page or menu that was on the screen a while
+ago without sending it again.
 Use a host and desktop client from the same revision.
 
 In a 1920×1080 Xfce terminal running `less`, the medium profile received

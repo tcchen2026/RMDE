@@ -601,6 +601,104 @@ fn history_is_bounded_and_typing_returns_to_the_bottom() {
     assert_eq!(pending(&mut app), b"\x1bOB\x1bOB\x1bOB");
 }
 
+/// The lines in history that have cells and don't need any: accents of their
+/// own and links can't be packed.
+fn loose_lines(app: &Terminal) -> usize {
+    let grid = app.tab().term.grid();
+    let loose: Vec<_> = (grid.topmost_line().0..0).filter(|&y| !grid[Line(y)].is_packed()).collect();
+    loose.into_iter().filter(|&y| grid[Line(y)][..].iter().all(|cell| cell.extra.is_none())).count()
+}
+
+#[test]
+fn history_has_no_cells_until_someone_reads_it_and_reads_as_it_was() {
+    let (mut app, mut canvas) = empty(40, 10);
+    let line = |i: usize| match i % 5 {
+        0 => format!("{i} plain"),
+        1 => format!("{i} \x1b[1;31mred \x1b[0;44mon blue\x1b[0m and not"),
+        2 => format!("{i} 中文 \x1b[7m宽\x1b[0m"),
+        3 => format!("{i} e\u{301} \x1b]8;;http://e.x\x1b\\link\x1b]8;;\x1b\\"),
+        _ => format!("{i} {}", "wraps ".repeat(12)),
+    };
+    let plain = |i: usize| match i % 5 {
+        0 => format!("{i} plain"),
+        1 => format!("{i} red on blue and not"),
+        2 => format!("{i} 中文 宽"),
+        3 => format!("{i} e\u{301} link"),
+        _ => format!("{i} {}", "wraps ".repeat(12)).trim_end().to_owned(),
+    };
+    for i in 0..2000 {
+        feed(&mut app, format!("{}\r\n", line(i)).as_bytes());
+    }
+    assert_eq!(loose_lines(&app), 0);
+    let all = |app: &mut Terminal| {
+        app.tab_mut().select_all();
+        let text = app.tab_mut().selected().unwrap();
+        assert_eq!(loose_lines(app), 0, "copying unpacks lines only for a while");
+        app.tab_mut().term.selection = None;
+        text.lines().map(|line| line.trim_end().to_owned()).collect::<Vec<_>>()
+    };
+    let expected: Vec<_> = (0..2000).map(plain).collect();
+    assert_eq!(all(&mut app), expected);
+
+    // Lines in view have cells, and no more than those.
+    app.paint(&mut canvas);
+    for _ in 0..200 {
+        app.tab_mut().scroll(Scroll::Delta(7));
+        app.paint(&mut canvas);
+        assert!(loose_lines(&app) <= 10);
+    }
+    fresh_matches(&mut app, &canvas);
+    event(&mut app, Event::Key { key: Key::Char('f'), mods: Mods { ctrl: true, shift: true, alt: false }, text: None });
+    event(&mut app, Event::Input("\u{37} plain".into()));
+    event(&mut app, Event::Key { key: Key::Char('a'), mods: Mods { ctrl: true, shift: false, alt: false }, text: None });
+    event(&mut app, Event::Input("5 plain".into()));
+    assert_eq!(app.tab_mut().selected().as_deref(), Some("5 plain"));
+    assert!(loose_lines(&app) <= 10);
+    app.close_search();
+
+    // Another width wraps them anew, and back again.
+    for cols in [23, 91, 40] {
+        app.tab_mut().resize(Size { rows: 10, cols }).unwrap();
+        assert!(loose_lines(&app) <= 10, "{} lines at {cols} columns", loose_lines(&app));
+        assert!(all(&mut app).ends_with(&expected[500..]), "{cols} columns");
+    }
+}
+
+#[test]
+fn a_tab_that_is_not_shown_has_no_cells() {
+    let (mut app, mut canvas) = empty(40, 10);
+    app.tabs.push(Tab::empty(grid_size(app.size.0, app.size.1)));
+    let packed = |app: &Terminal, tab: usize| {
+        let grid = app.tabs[tab].term.grid();
+        (grid.topmost_line().0..10).filter(|&y| grid[Line(y)].is_packed()).count()
+    };
+    assert_eq!((packed(&app, 0), packed(&app, 1)), (10, 10), "a new screen is blank");
+    for i in 0..30 {
+        feed(&mut app, format!("\x1b[4{}mline {i}\r\n", i % 8).as_bytes());
+    }
+    app.paint(&mut canvas);
+    assert_eq!((packed(&app, 0), packed(&app, 1)), (21, 10));
+    app.select_tab(1);
+    assert_eq!(packed(&app, 0), 31);
+    app.paint(&mut canvas);
+    feed(&mut app, b"\x1b[0mmore\r\n");
+    event(&mut app, Event::Wake);
+    assert_eq!(packed(&app, 0), 32, "and none after more output");
+    app.select_tab(0);
+    app.paint(&mut canvas);
+    fresh_matches(&mut app, &canvas);
+    assert!(text(&app).trim_end().ends_with("line 29\nmore"));
+    // A full-screen program comes and goes.
+    feed(&mut app, b"\x1b[?1049h\x1b[2J\x1b[Hfull");
+    app.paint(&mut canvas);
+    assert!(text(&app).starts_with("full"));
+    feed(&mut app, b"\x1b[?1049l");
+    assert_eq!(packed(&app, 0), 32, "the shell's screen was packed meanwhile");
+    app.paint(&mut canvas);
+    fresh_matches(&mut app, &canvas);
+    assert!(text(&app).trim_end().ends_with("line 29\nmore"));
+}
+
 #[test]
 fn mouse_reporting_receives_wheel_buttons_in_both_screens() {
     let (mut app, _) = empty(80, 24);
