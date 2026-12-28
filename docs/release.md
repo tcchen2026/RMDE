@@ -1,9 +1,10 @@
 # Releasing RMDE
 
-Run [Release](../.github/workflows/release.yml) manually on the reviewed
-commit. **Build** is the default and stops at verified packages. Start
-with that mode for a new release environment. The other modes publish
-all three clients together after the macOS job succeeds.
+Run the single [Release workflow](../.github/workflows/release.yml)
+manually on the reviewed commit. The default `build` mode stops at verified
+packages. Windows and macOS run in parallel after Linux produces the
+shared inputs. Only `prerelease` and `release` publish the three clients,
+and both require all three jobs to succeed.
 
 | Job | Runner | Output |
 | --- | --- | --- |
@@ -32,8 +33,9 @@ xvfb-run -a python3 -B clients/desktop/tests/appimage_smoke.py
 The AppImage carries the client, the shared payload, the desktop entry,
 the icon and the [runtime notices](../clients/desktop/app/linux/appimage-runtime.txt).
 The build verifies the pinned upstream runtime before use. The Linux job
-launches the image without FUSE and passes its digest to the publish job.
-The publisher checks the downloaded bytes before creating a draft.
+launches the image without FUSE. Each platform passes the SHA-256 of its
+finished package to the publish job. The publisher checks the exact set
+of downloads and their digests before creating a draft.
 
 Only the AppImage goes into Linux releases. For local APT installation,
 `make deb` uses the same executable. Verify it with
@@ -41,8 +43,8 @@ Only the AppImage goes into Linux releases. For local APT installation,
 Running `make appimage deb` builds that executable once.
 
 To build Windows locally on Linux, install `gcc-mingw-w64-x86-64`, `nasm` and the Rust `x86_64-pc-windows-gnu` target.
-For a Mac, install Xcode and the `aarch64-apple-darwin` and
-`x86_64-apple-darwin` Rust targets.
+Use the workflow's macOS job for the Mac build. It uses Xcode and both
+the `aarch64-apple-darwin` and `x86_64-apple-darwin` Rust targets.
 
 Linux and Windows builds use NASM. Each job verifies the same pinned
 libvpx source archive and statically links the software VP8 decoder.
@@ -50,12 +52,13 @@ Each static Linux host includes its encoder. Keep libvpx's license and
 patent notices in `server/rdehost/THIRD_PARTY_NOTICES` and check the
 packaged NOTICE after changing the dependency.
 
-The workflow uploads `build/payload/` and
-`build/fonts/rmde-mono-14.rdf` as the intermediate artifact
-`linux-inputs`. Restore it under `build/` in a checkout of **the same
-commit**. Keep the shared `NOTICE` and `version` under `build/payload/`,
-plus `rmde-server.gz` and `cksum` in each of its `x64/`, `armv6/` and
-`arm64/` subdirectories. Then use the command for the destination.
+Linux uploads `linux-inputs.tar` with the font strike at
+`build/fonts/rmde-mono-14.rdf`, `NOTICE` and `version` under
+`build/payload/`, plus `rmde-server.gz` and `cksum` in each of its
+`x64/`, `armv6/` and `arm64/` subdirectories. Windows and macOS verify
+the archive against the Linux job's SHA-256 before extracting it at the
+repository root in a checkout of **the same commit**. Each job runs its
+corresponding command on its own runner.
 
 ```sh
 make RMDE_PREBUILT=1 client-windows
@@ -67,8 +70,8 @@ timestamp, ELF architecture, embedded font and checksum of each server.
 The Linux job runs all three builds with `--version`, using QEMU for ARM.
 Run `python3 -B clients/desktop/tests/check_package.py`
 with `linux`, `windows` or `macos` as its argument to verify all three
-embedded servers, the font strike, notices and revision. The development Mac ZIP is ad
-hoc signed. Only the release job produces the distribution DMG.
+embedded servers, the font strike, notices and revision. The macOS job
+verifies the ad hoc signed ZIP before packaging the DMG.
 
 The strike contains Unicode width ranges as well as glyph pixels. Python
 versions can generate different ranges from identical font sources.
@@ -79,8 +82,12 @@ strike. A mismatched HELLO font can fail before the first frame.
 ## Apple credentials
 
 Configure a GitHub Actions environment named **release**. Restrict it to
-reviewed refs and keep the following secrets there. Even build-only runs
-sign and notarize the Mac package.
+reviewed refs and keep the following secrets there. In `build` mode only,
+an absent `MACOS_DEVELOPER_ID_P12` produces a development DMG containing
+the ad hoc signed app. That DMG has no notarization ticket. With a
+certificate configured, `build` exercises signing and notarization too.
+Both publishing modes always require all five secrets. A signing or
+notarization failure stops the job.
 
 | Secret | Value |
 | --- | --- |
@@ -127,8 +134,9 @@ For notarization and tickets see [Apple's workflow](https://developer.apple.com/
 Choose **prerelease** for testing or **release** to update Latest.
 The [publisher](../server/deploy/publish.sh) uses a tag such as
 `v2026.12.16-abcdef` based on the commit's UTC date and short ID.
-It creates a draft, checks the target commit and all three asset sizes,
-then makes the release public. It refuses to overwrite an existing tag or
+It verifies the draft's tag, commit and prerelease flag and checks every
+uploaded asset's name, state, size and SHA-256 before making the draft
+public. It refuses to overwrite an existing tag or
 release. Inspect any partial draft before retrying. Promote an existing
 prerelease through GitHub if releasing the same commit.
 

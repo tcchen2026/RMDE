@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Build all packages or publish them together
+        description: Build all three clients or publish them together
         type: choice
         default: build
         options: [build, prerelease, release]
@@ -12,139 +12,189 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 concurrency:
-  group: rmde-release-${{ github.sha }}
+  group: rmde-${{ github.sha }}-${{ inputs.mode == 'build' && 'build' || 'publish' }}
   cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   linux:
-    name: Linux x86-64 AppImage and x64, ARMv6, ARM64 servers
-    outputs:
-      appimage_sha256: ${{ steps.appimage.outputs.sha256 }}
+    name: Linux AppImage and shared server images
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      inputs_sha256: ${{ steps.bundle.outputs.sha256 }}
+      appimage_sha256: ${{ steps.appimage.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Install build tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             clang llvm lld nasm ninja-build bison pkg-config python3-venv ffmpeg qemu-user \
             libfreetype6 libgtk-4-dev libwayland-dev libxkbcommon-dev xkb-data \
-            curl squashfs-tools openssh-client xvfb xauth xdotool
+            curl squashfs-tools openssh-client xvfb xauth xdotool zip unzip
           rustup toolchain install stable --profile minimal \
             --target x86_64-unknown-linux-musl,arm-unknown-linux-musleabihf,aarch64-unknown-linux-musl
-          rustup default stable
+      - name: Cache pinned downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            tmp/fonts/*.deb
+            tmp/host-static/*.tar.*
+            tmp/libvpx/*.tar.gz
+            tmp/deb/libc6_*.deb
+            tmp/appimage/runtime-x86_64-*
+          key: rmde-sources-${{ hashFiles('fonts/build.py', 'server/rdehost/build-static.sh', 'vp8/build.sh', 'server/deploy/build-linux.sh', 'server/deploy/build-appimage.sh') }}
       - name: Build, test and launch the AppImage
         id: appimage
         run: |
           make appimage client-test kit-test vp8-test
           python3 -B clients/desktop/tests/check_package.py linux --smoke-servers
           xvfb-run -a python3 -B clients/desktop/tests/appimage_smoke.py
-          digest=$(sha256sum build/linux/rmde-client-linux-x86_64.AppImage)
-          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v7
+          echo "sha256=$(sha256sum build/linux/rmde-client-linux-x86_64.AppImage | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Bundle the verified servers, notices and font
+        id: bundle
+        run: |
+          archive="$RUNNER_TEMP/linux-inputs.tar"
+          tar -cf "$archive" build/payload/{NOTICE,version} \
+            build/payload/{x64,armv6,arm64}/{rmde-server.gz,cksum} build/fonts/rmde-mono-14.rdf
+          echo "sha256=$(sha256sum "$archive" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: linux-inputs
-          path: |
-            build/payload/
-            build/fonts/rmde-mono-14.rdf
-          if-no-files-found: error
+          name: linux-inputs.tar
+          path: ${{ runner.temp }}/linux-inputs.tar
+          archive: false
           retention-days: 7
-      - uses: actions/upload-artifact@v7
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
+          name: rmde-client-linux-x86_64.AppImage
           path: build/linux/rmde-client-linux-x86_64.AppImage
           archive: false
           if-no-files-found: error
+          overwrite: true
 
   windows:
-    name: Windows x64
+    name: Windows x64 ZIP
     needs: linux
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    outputs:
+      zip_sha256: ${{ steps.windows.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: linux-inputs
-          path: build
+          name: linux-inputs.tar
+          path: ${{ runner.temp }}
+          skip-decompress: true
       - name: Cross-build the Windows client and verify the ZIP
+        id: windows
+        env:
+          INPUTS_SHA256: ${{ needs.linux.outputs.inputs_sha256 }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 nasm
+          echo "$INPUTS_SHA256  $RUNNER_TEMP/linux-inputs.tar" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/linux-inputs.tar"
+          sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc-mingw-w64-x86-64 nasm
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
-          rustup default stable
           make RMDE_PREBUILT=1 client-windows
           python3 -B clients/desktop/tests/check_package.py windows
-      - uses: actions/upload-artifact@v7
+          echo "sha256=$(sha256sum build/windows/rmde-client-windows-x64.zip | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
+          name: rmde-client-windows-x64.zip
           path: build/windows/rmde-client-windows-x64.zip
           archive: false
           if-no-files-found: error
+          overwrite: true
 
   macos:
     name: macOS universal DMG
-    needs: windows
+    needs: linux
     runs-on: macos-26
     timeout-minutes: 85
     environment: release
+    outputs:
+      dmg_sha256: ${{ steps.dmg.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: linux-inputs
-          path: build
+          name: linux-inputs.tar
+          path: ${{ runner.temp }}
+          skip-decompress: true
       - name: Build and verify both Mac architectures
+        env:
+          INPUTS_SHA256: ${{ needs.linux.outputs.inputs_sha256 }}
         run: |
+          echo "$INPUTS_SHA256  $RUNNER_TEMP/linux-inputs.tar" | shasum -a 256 -c -
+          tar -xf "$RUNNER_TEMP/linux-inputs.tar"
           xcodebuild -version
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
-          rustup default stable
           make RMDE_PREBUILT=1 client-macos
           cargo test --locked --manifest-path clients/desktop/Cargo.toml -p rdcore \
             --test session concurrent_desktops_keep_their_own_clipboard_input_and_lifetime
           python3 -B clients/desktop/tests/check_package.py macos
-      - name: Sign, notarize, staple and verify the DMG
+      - name: Package the DMG and notarize distribution builds
+        id: dmg
         env:
+          MODE: ${{ inputs.mode }}
           MACOS_DEVELOPER_ID_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
           MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-        run: bash clients/desktop/app/macos/release.sh
-      - uses: actions/upload-artifact@v7
+        run: |
+          bash clients/desktop/app/macos/release.sh
+          echo "sha256=$(shasum -a 256 build/macos/rmde-client-macos-universal.dmg | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
+          name: rmde-client-macos-universal.dmg
           path: build/macos/rmde-client-macos-universal.dmg
           archive: false
           if-no-files-found: error
+          overwrite: true
 
   publish:
     name: Publish all three clients
-    needs: [linux, macos]
+    needs: [linux, windows, macos]
     if: inputs.mode == 'prerelease' || inputs.mode == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/download-artifact@v8
+          sparse-checkout: /server/deploy/publish.sh
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: rmde-client*
+          pattern: rmde-client-*
           path: dist
           merge-multiple: true
           skip-decompress: true
-      - name: Verify release files and publish from a draft
+      - name: Verify the three downloads and publish a checked draft
         env:
           GH_TOKEN: ${{ github.token }}
-          APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
           MODE: ${{ inputs.mode }}
+          APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
+          WINDOWS_X64_SHA256: ${{ needs.windows.outputs.zip_sha256 }}
+          DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
         run: bash server/deploy/publish.sh

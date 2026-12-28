@@ -1,26 +1,54 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# Sign only the completed universal build. No credentials are needed at compile time.
+# Package the verified universal ZIP. Only a build without a certificate can use its ad hoc signature.
 set -euo pipefail
 umask 077
-: "${MACOS_DEVELOPER_ID_P12:?}" "${MACOS_DEVELOPER_ID_PASSWORD:?}"
-: "${ASC_KEY_ID:?}" "${ASC_ISSUER_ID:?}" "${ASC_KEY_P8:?}"
-[[ $(uname -s) == Darwin ]] || { echo "Signing requires macOS." >&2; exit 1; }
+[[ $(uname -s) == Darwin ]] || { echo "Packaging requires macOS." >&2; exit 1; }
+development=false
+if [[ ${MODE:-} == build && -z ${MACOS_DEVELOPER_ID_P12:-} ]]; then
+    development=true
+else
+    : "${MACOS_DEVELOPER_ID_P12:?}" "${MACOS_DEVELOPER_ID_PASSWORD:?}"
+    : "${ASC_KEY_ID:?}" "${ASC_ISSUER_ID:?}" "${ASC_KEY_P8:?}"
+fi
 
 out="$PWD/build/macos"
 name=rmde-client-macos-universal
 test -s "$out/$name.zip"
 temp=$(mktemp -d "${RUNNER_TEMP:?}/rmde-sign.XXXXXXXX")
-keychain="$temp/release.keychain-db"
+keychain=
 previous=()
 cleanup() {
     if (( ${#previous[@]} )); then
         security list-keychains -d user -s "${previous[@]}" || true
     fi
-    security delete-keychain "$keychain" >/dev/null 2>&1 || true
+    if [[ -n "$keychain" ]]; then security delete-keychain "$keychain" >/dev/null 2>&1 || true; fi
     rm -rf "$temp"
 }
 trap cleanup EXIT
+
+stage="$temp/volume"
+app="$stage/RMDE.app"
+dmg="$temp/$name.dmg"
+mkdir -m 755 "$stage"
+(umask 022 && ditto -x -k "$out/$name.zip" "$stage")
+lipo "$app/Contents/MacOS/rmde-client" -verify_arch arm64 x86_64
+create_dmg() {
+    umask 022
+    codesign --verify --strict --verbose=2 "$app"
+    "$app/Contents/MacOS/rmde-client" --version
+    ln -s /Applications "$stage/Applications"
+    hdiutil create -quiet -volname RMDE -srcfolder "$stage" -format UDZO "$dmg"
+}
+if [[ $development == true ]]; then
+    echo "Development DMG only. The app is ad hoc signed and has no notarization ticket."
+    create_dmg
+    hdiutil verify "$dmg"
+    mv "$dmg" "$out/$name.dmg"
+    exit 0
+fi
+
+keychain="$temp/release.keychain-db"
 printf '%s' "$MACOS_DEVELOPER_ID_P12" | base64 --decode > "$temp/identity.p12"
 printf '%s\n' "$ASC_KEY_P8" > "$temp/key.p8"
 unset MACOS_DEVELOPER_ID_P12 ASC_KEY_P8
@@ -44,19 +72,10 @@ if [[ ! $identity =~ ^[[:xdigit:]]{40}$ ]]; then
     exit 1
 fi
 
-# Keep credentials private and the contents of the mounted volume readable.
+# Keep the signature resources readable when the app is copied from the DMG.
 umask 022
-stage="$temp/volume"
-mkdir -m 755 "$stage"
-app="$stage/RMDE.app"
-dmg="$temp/$name.dmg"
-ditto -x -k "$out/$name.zip" "$stage"
-lipo "$app/Contents/MacOS/rmde-client" -verify_arch arm64 x86_64
 codesign --force --timestamp --options runtime --sign "$identity" "$app"
-codesign --verify --strict --verbose=2 "$app"
-"$app/Contents/MacOS/rmde-client" --version
-ln -s /Applications "$stage/Applications"
-hdiutil create -quiet -volname RMDE -srcfolder "$stage" -format UDZO "$dmg"
+create_dmg
 codesign --timestamp --identifier org.rmde.client.dmg --sign "$identity" "$dmg"
 codesign --verify --strict "$dmg"
 

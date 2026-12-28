@@ -326,22 +326,11 @@ again. **Command+Q** disconnects every session and quits RMDE. The
 remote desktops keep running until you log off.
 
 The app uses the desktop Rust core, native AppKit controls and an
-event-driven Metal view. The [release workflow](release.md) signs the app
-and DMG with Developer ID and submits the DMG to Apple for notarization.
-A development ZIP uses an ad hoc signature. Verify launch, Metal, text
-input and SSH on real Macs before distribution.
-
-The universal build requires a macOS SDK, a linker for both Apple targets,
-`lipo` and a signing tool. Prepare the embedded Linux server on Linux.
-After copying the [Linux build inputs](release.md#shared-linux-build-inputs), run
-
-```sh
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
-make RMDE_PREBUILT=1 client-macos
-```
-
-The ZIP is in `build/macos/`. `make client-macos-check` type-checks both
-architectures without linking an app.
+event-driven Metal view. The [Release workflow](release.md) builds the
+universal app on macOS using the same Linux servers and font as the other
+clients. Every published DMG is signed with Developer ID and notarized
+by Apple. Verify launch, Metal, text input and SSH on real Macs before
+distribution.
 
 ## SSH sessions
 

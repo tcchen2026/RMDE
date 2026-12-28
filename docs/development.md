@@ -114,7 +114,7 @@ used by the tests.
 | `xvfb-run -a python3 -B clients/desktop/tests/appimage_smoke.py` | Run after `make appimage`. Uses Xvfb, xauth and xdotool to check startup, askpass and missing SSH without FUSE. |
 | `make client-wine-test windows-gui-test` | MinGW, Wine, Xvfb, X utilities and ImageMagick. Runs the Windows client on a private Wine desktop. |
 | `make client-ime-test` | Real Fcitx5 Pinyin and IBus Hangul with the GTK input modules, a private Xvfb and D-Bus session, and fake SSH. |
-| `make client-macos-check` | Both Apple Rust targets. Type checking only. |
+| [Release workflow](../.github/workflows/release.yml) | Select `build` to check the universal macOS client on the macOS runner. Local Linux verification skips Apple targets. |
 | `make test` | Full host, client, kit and reference suites. Requires the test account below. |
 | `make host-static-test` | With the test account and qemu-user, run the static x64, ARMv6 and ARM64 host tests. Compare an ARMv6 Wayland window with the reference compositor before and after a key press. |
 | `make gui-test`, `make e2e` | Live SSH acceptance on the test account. May start, take over and stop that account's desktop. |

@@ -25,6 +25,7 @@
 
 ## Verification
 
+- Keep one manual [Release workflow](.github/workflows/release.yml) for all three clients. Its macOS runner builds and verifies the universal Mac app. Skip local macOS cross-builds, Apple target checks and packaging on Linux.
 - Run `make build`, then the applicable checks in [Development](docs/development.md#tests). Full host tests require an isolated account and its lock. Never run a test desktop as the developer or attach to a live user's session.
 - Use `tmp/` for scratch. Keep build output, test state, fonts and secrets out of Git. Preserve licenses and notices.
 - Record behavior changes and the checks actually run. Distinguish cross-builds and Wine tests from native testing. Publish only on explicit instruction.
