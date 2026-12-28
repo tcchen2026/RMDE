@@ -1449,12 +1449,12 @@ fn too_much(canvas: &mut rdui::Canvas) {
 }
 
 /// A canvas laid out anew, with more commands than a slow link admits at once.
-fn full_canvas(canvas: &mut rdui::Canvas, seed: u32) {
+fn full_canvas(canvas: &mut rdui::Canvas, seed: u32, lines: i32) {
     let (w, h) = canvas.size();
     canvas.restart(w, h, scene::Glass::None);
     canvas.fill(rdui::Rect::new(0, 0, w, h), 0xFFFF);
     let mut seed = seed;
-    for i in 0..300 {
+    for i in 0..lines {
         let line: String = (0..40).map(|_| {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             char::from(b'!' + (seed >> 24) as u8 % 90)
@@ -1482,7 +1482,7 @@ fn built_in_windows_open_by_draw_in_parts_that_a_slow_link_admits() {
             .map(|p| Draw::decode(&p.payload, PixelFormat::Rgb565).unwrap().more).collect()
     };
     // A new window, with its first commands before its first SCENE.
-    full_canvas(&mut canvas, 1);
+    full_canvas(&mut canvas, 1, 300);
     commands(&mut h, &mut canvas);
     h.advance(1);
     assert_eq!(parts(&h), [true], "one part per pass at this rate");
@@ -1496,7 +1496,7 @@ fn built_in_windows_open_by_draw_in_parts_that_a_slow_link_admits() {
 
     // New commands go after those still waiting.
     h.trace.clear();
-    full_canvas(&mut canvas, 2);
+    full_canvas(&mut canvas, 2, 300);
     commands(&mut h, &mut canvas);
     h.advance(1);
     canvas.text(100, 100, 0, "later");
@@ -1507,7 +1507,7 @@ fn built_in_windows_open_by_draw_in_parts_that_a_slow_link_admits() {
 
     // Too many commands end the change halfway: tiles that need no base.
     h.trace.clear();
-    full_canvas(&mut canvas, 3);
+    full_canvas(&mut canvas, 3, 300);
     commands(&mut h, &mut canvas);
     h.advance(1);
     too_much(&mut canvas);
@@ -1524,6 +1524,44 @@ fn built_in_windows_open_by_draw_in_parts_that_a_slow_link_admits() {
     h.advance(1);
     assert_eq!(parts(&h), [false]);
     assert!(h.canvas.windows[&1].raw == canvas.raw());
+}
+
+#[test]
+fn draw_parts_fit_the_flight_limit_even_when_the_burst_is_larger() {
+    use rdehost::delivery::SCREEN;
+    for screen in [false, true] {
+        let mut link = history::Link::new();
+        link.h.flow = if screen {
+            Flow::adaptive(1_250_000, 4 << 20, Instant::now())
+        } else {
+            Flow::new(1_250_000, 8192, Instant::now())
+        };
+        link.h.flow.screen = screen;
+        // Short round trips let the rate grow well beyond the flight limit.
+        link.h.red(1);
+        for x in 0..3 {
+            link.h.windows[0].x = x;
+            link.pass();
+            link.arrive(CONTROL, usize::MAX, true);
+            link.arrive(SCREEN, usize::MAX, true);
+        }
+        let mut canvas = rdui::Canvas::new(640, 640);
+        full_canvas(&mut canvas, 4, 600);
+        let mut w = Window::new(2, 640, 640, false);
+        w.deep = true;
+        w.put(canvas.raw().to_vec());
+        let ops = canvas.take();
+        let draw = rdproto::draw::Draw { window: 2, epoch: 1, more: false, ops };
+        let bytes = 16 + draw.encode(PixelFormat::Rgb565).unwrap().len();
+        assert!(link.h.flow.flight_limit() < bytes && bytes < link.h.flow.burst_bytes());
+        link.h.stream.drawn(&w, draw.ops);
+        link.h.windows.push(w);
+        link.settle();
+        assert!(link.h.stream.stats.draws >= 2, "screen={screen}, {}", link.h.stream.summary());
+        assert!(link.h.stream.records[&2].dirty.is_empty());
+        assert!(link.h.canvas.windows[&2].raw == canvas.raw());
+        link.check();
+    }
 }
 
 #[test]
@@ -1562,7 +1600,7 @@ fn a_lane_lost_between_the_parts_of_a_change_is_repaired_by_tiles() {
     let mut stream = WindowStream::new(protocol::CACHE_BYTES);
     stream.draw = true;
     let mut canvas = rdui::Canvas::new(320, 240);
-    full_canvas(&mut canvas, 5);
+    full_canvas(&mut canvas, 5, 300);
     let mut w = Window::new(1, 320, 240, false);
     w.deep = true;
     w.put(canvas.raw().to_vec());

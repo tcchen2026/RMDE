@@ -68,6 +68,8 @@ pub struct Terminal {
     bar: TitleBar,
     strip: Strip,
     search: Option<Search>,
+    /// Clipboard replies still owed to the current tab or its search field.
+    pending_pastes: usize,
     dialog: Option<(Dialog, Ask)>,
     menu: Vec<Option<Choice>>,
     /// The window's title, as the host has it.
@@ -118,6 +120,7 @@ impl Terminal {
             bar: TitleBar::new("").with_icon(Icon::Terminal).with_look(DARK),
             strip: Strip::default(),
             search: None,
+            pending_pastes: 0,
             dialog: None,
             menu: Vec::new(),
             title: "Terminal".into(),
@@ -174,6 +177,7 @@ impl Terminal {
 
     fn select_tab(&mut self, index: usize) {
         if index != self.active && index < self.tabs.len() {
+            self.cancel_paste();
             let focused = self.focused;
             self.tab_mut().focus(false);
             self.tab_mut().pack(true);
@@ -209,6 +213,11 @@ impl Terminal {
         }
         if index >= self.tabs.len() {
             return;
+        }
+        if index == self.active {
+            self.cancel_paste();
+            // Flushing the PTY can end the tab during the requesting event.
+            cx.paste = false;
         }
         self.tabs.remove(index);
         if index < self.active || self.active == self.tabs.len() {
@@ -261,6 +270,7 @@ impl Terminal {
     }
 
     fn cancel_paste(&mut self) {
+        self.pending_pastes = 0;
         if matches!(self.dialog, Some((_, Ask::Paste(_)))) {
             self.dialog = None;
             self.relayout = true;
@@ -553,6 +563,15 @@ impl App for Terminal {
     }
 
     fn event(&mut self, event: &Event, cx: &mut Context) {
+        if let Event::Paste(_) = event {
+            // A reply can already be queued when its tab goes away.
+            if self.pending_pastes == 0 {
+                return;
+            }
+            self.pending_pastes -= 1;
+        }
+        let waiting = self.pending_pastes != 0;
+        let searching = self.search.as_ref().is_some_and(|s| s.field.focused);
         match event {
             Event::Close => self.ask_close(None, cx),
             Event::Readable => self.read(cx),
@@ -623,7 +642,16 @@ impl App for Terminal {
             }
             _ => self.pointer(event, cx),
         }
+        if searching != self.search.as_ref().is_some_and(|s| s.field.focused) {
+            self.cancel_paste();
+        }
         self.settle(cx);
+        // One click can leave the search field and request a new paste.
+        // Withdraw the field's reads before queuing the tab's request.
+        cx.cancel_paste = waiting && self.pending_pastes == 0;
+        if cx.paste {
+            self.pending_pastes = self.pending_pastes.saturating_add(1);
+        }
     }
 
     fn paint(&mut self, canvas: &mut Canvas) {

@@ -306,11 +306,19 @@ impl Window {
 
     /// Takes these pixels, now that `signature` is that of the window.
     pub fn show(&mut self, raster: Raster) {
-        let old = std::mem::replace(&mut self.raster, raster);
-        if std::mem::take(&mut self.released) {
-            self.viewer.after(self);
-        } else if !old.is(&self.raster) {
+        let mut old = std::mem::replace(&mut self.raster, raster);
+        let released = std::mem::take(&mut self.released);
+        if released {
+            // The surface gave back its buffer, possibly with another crop.
+            // Damaged cells were saved before the write. For every other
+            // cell the old mapping still reads the viewer's pixels.
+            old.pixels = self.raster.pixels.clone();
+        }
+        if !old.is(&self.raster) {
             self.viewer.replaced(self, &old);
+        }
+        if released {
+            self.viewer.after(self);
         }
     }
 
@@ -320,7 +328,8 @@ impl Window {
         let Raster { stride, offset, .. } = self.raster;
         let (x, y) = ((offset % stride / self.raster.step()) as i32, (offset / stride) as i32);
         self.viewer.before(self, parts.iter().flat_map(|part| self.cells(part.offset(-x, -y))));
-        (self.raster, self.released) = (Raster::default(), true);
+        self.raster.pixels = Arc::default();
+        self.released = true;
     }
 
     /// Lends out its own pixels, of which these parts may change.

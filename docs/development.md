@@ -116,6 +116,7 @@ used by the tests.
 | `make client-ime-test` | Real Fcitx5 Pinyin and IBus Hangul with the GTK input modules, a private Xvfb and D-Bus session, and fake SSH. |
 | `make client-macos-check` | Both Apple Rust targets. Type checking only. |
 | `make test` | Full host, client, kit and reference suites. Requires the test account below. |
+| `make host-static-test` | With the test account and qemu-user, run the static x64, ARMv6 and ARM64 host tests. Compare an ARMv6 Wayland window with the reference compositor before and after a key press. |
 | `make gui-test`, `make e2e` | Live SSH acceptance on the test account. May start, take over and stop that account's desktop. |
 
 One of the stream tests sends windows, pages and lost lanes in random
@@ -230,6 +231,14 @@ The redesign of the built-in apps and the client's look on 26 December
 `make e2e` over SSH and the GTK window tests under Xvfb. The Windows
 client was cross-built and tested under Wine. The macOS client was only
 type-checked. The ARM servers were built and not run.
+
+On 28 December 2026 the follow-up checks covered large initial draws,
+changes of crop, delayed history writes, concurrent saves, terminal paste
+and file operations. The Linux suites, 400 randomized delivery runs, SSH
+and GTK checks passed. The static host tests passed on x64 and under QEMU
+on ARMv6 and ARM64, including the ARMv6 Wayland session. File transfers
+ran on GTK and on Win32 under Wine using Linux OpenSSH. The macOS bundle
+was cross-linked and checked for both architectures.
 
 ## Behavioral checks
 

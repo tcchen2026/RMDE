@@ -211,7 +211,9 @@ names it doesn't know. Defined so far:
     - Flag bit 1, MORE: the change goes on in the window's next DRAW. The
       client applies this part at once, but shows its area only with the
       next DRAW without MORE, or with the next tile of that window. The host
-      splits a large change so that each part fits what a slow link admits.
+      splits at command boundaries. Each part including both headers must
+      fit the burst, negotiated credit and current in-flight limit on an
+      empty link. If a single command cannot fit, the host sends tiles.
     - Any other flag is a protocol error.
 
   | Op | Command | Body |
@@ -398,8 +400,12 @@ active generation. Its sequence selects the operation.
 
 On a local clipboard change the client sends COMMAND `clipboard_offer`
 with an increasing `version` and boolean `available`. This describes
-availability only. Version zero precedes the first offer. A file list
-never offers text. A false offer withdraws the previous viewer selection.
+availability only. Version zero precedes the first offer. Each non-text
+copy, including a file list, sends a new version with `available=false`
+even if the last offer was false. This withdraws the previous viewer
+selection. Every offer also clears an earlier copy or cut in RMDE Files.
+Those operations stay within Files. The separate Copy path action copies
+a single path as plain text.
 
 When an application requests that selection, the host sends sequence 2
 with the offered version. The viewer reads the matching local clipboard
@@ -872,6 +878,9 @@ viewer refuses an empty slot as an error, so the host must be sure of what
 each one has:
 
 - A slot counts as filled once the packet that fills it is acknowledged.
+- A pending Keep reserves its slots until acknowledgement or cancellation.
+  On wraparound the host stops at the oldest outstanding write, even when
+  the other lane has acknowledged every later write.
 - A SCENE can overtake the screen lane, and the viewer then drops what that
   has for windows and epochs that are gone. Their unacknowledged packets
   fill nothing.

@@ -18,7 +18,9 @@ from test_support import scratch
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'clients/desktop/tests'))
+sys.path.insert(0, str(ROOT / 'server/tests'))
 from control_client import Control
+from reference import look
 
 
 def memory(pid):
@@ -77,13 +79,19 @@ def main():
         (runtime / name).write_bytes(png)
         image = Image.open(io.BytesIO(png)).convert('RGB')
         state = status()
+        assert image.size == (state['width'], state['height'])
         dock = next(w['rect'] for w in state['scene']['windows'] if w['app_id'] == 'shell:taskbar')
         assert dock[0] == 0 and dock[2] == state['width'] and dock[1] + dock[3] == state['height']
         window = next(w for w in state['scene']['windows'] if w['pid'] == app.pid)
         x, y, width, height = window['rect']
         assert (width, height) == (64, 32)
-        assert image.crop((x, y, x + width, y + height)).tobytes() == b''.join(
-            bytes(colors[column >= 32]) for row in range(32) for column in range(64))
+        # Snapshots include the floating window's rounded corners over the wallpaper.
+        bounds = (x, y, x + width, y + height)
+        row = b''.join(bytes((*color[::-1], 255)) * 32 for color in colors)
+        layer = dict(x=x, y=y, w=width, h=height, bgra=row * height, glass=None, alpha=False)
+        desktop = look.compose(*image.size, [(layer, (bounds, window['focused'], True))])
+        expected = Image.frombytes('RGB', image.size, bytes(desktop), 'raw', 'BGRX')
+        assert image.crop(bounds).tobytes() == expected.crop(bounds).tobytes()
         return snapshot['media_frames']
 
     with (runtime / 'host.log').open('wb') as host_log, (runtime / 'app.log').open('wb') as app_log, \

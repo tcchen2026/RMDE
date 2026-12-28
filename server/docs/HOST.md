@@ -424,6 +424,8 @@ straight from the app's buffer into the window's canonical pixels, and the
   negotiated format. They stay until new ones are sent or a new epoch
   replaces them, however long the window is hidden. A window's pixels change
   only through `Window::change`, `release` and `show`, which see to that.
+  If a crop moves within a shared buffer, the host uses the old offset to
+  check the remaining marked cells, even when the window size stays the same.
 - The commands of a built-in app draw straight into its window's pixels.
 - Pixels never cross the socket. The app's buffer lives in memory shared
   through `wl_shm` (a memfd passed once), and each frame costs about 100
@@ -523,8 +525,9 @@ selection and rejects embedded NULs. For
 installs a lazy selection. A built-in paste or a Wayland or X11 request
 starts a single asynchronous read. The compositor holds up to four
 reader descriptors and four built-in or control waiters for up to three
-seconds. Remote copies notify the active viewer as soon as capture
-finishes. Viewer replies never generate another copy notification.
+seconds. A built-in window can withdraw its own waiters when the paste
+destination changes. Remote text copies notify the active viewer as soon
+as capture finishes. Viewer replies never generate another copy notification.
 
 **Files.** The host relays a remote path and request number for the
 active viewer under [files-v1](WINDOW_PROTOCOL.md#file-transfers).

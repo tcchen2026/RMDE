@@ -290,6 +290,81 @@ fn no_slot_is_filled_again_while_a_late_recall_may_read_it() {
 }
 
 #[test]
+fn a_late_control_keep_cannot_overwrite_a_screen_slot_after_wraparound() {
+    // Give every cell its own pattern so each page offers 1,024 new cells.
+    fn numbered(w: &mut Window, page: usize) {
+        let width = usize::from(w.signature.width);
+        let count = w.tile_count();
+        let mut pixels = w.paint();
+        pixels.fill(0);
+        for t in 0..count {
+            let at = (t / (width / 64) * 32 * width + t % (width / 64) * 64) * 2;
+            let number = page * 1024 + t + 1;
+            for bit in 0..16 {
+                if number & (1 << bit) != 0 {
+                    pixels[at + bit * 2..][..2].fill(255);
+                }
+            }
+        }
+    }
+    let mut l = Link::new();
+    l.h.flow.screen = false;
+    l.h.viewport = Rect::new(0, 0, 2400, 1080);
+    l.h.add(1, 2100, 0, 256, 128, [0; 4], false);
+    numbered(&mut l.h.windows[0], 0);
+    l.h.add(2, 0, 0, 2048, 1024, [0; 4], false);
+    let drain = |l: &mut Link, lane| {
+        for _ in 0..100 {
+            l.pass();
+            l.arrive(lane, usize::MAX, true);
+            if l.h.stream.records.values().all(|rec| rec.dirty.is_empty()) {
+                return;
+            }
+        }
+        panic!("the pixels never arrived");
+    };
+    drain(&mut l, CONTROL);
+    l.now += Duration::from_millis(550);
+    l.pass();
+    assert_eq!(l.wire[CONTROL].len(), 1);
+    assert_eq!(l.wire[CONTROL][0].payload[16], KEEP);
+    // A screen lane joins while control still has the KEEP for slots 0..16.
+    l.h.flow.screen = true;
+    for page in 1..=9 {
+        l.change(1, |w| numbered(w, page));
+        drain(&mut l, SCREEN);
+        l.now += Duration::from_millis(550);
+        for _ in 0..100 {
+            l.pass();
+            if l.wire[SCREEN].is_empty() { break; }
+            for p in &l.wire[SCREEN] {
+                if p.kind == protocol::WINDOW_TILE && p.payload[16] == KEEP {
+                    let pairs = history::decode(&p.payload[17..], 0..1024).unwrap();
+                    assert!(pairs.iter().all(|&(_, slot)| slot >= 16), "reused a pending slot");
+                }
+            }
+            l.arrive(SCREEN, usize::MAX, true);
+        }
+    }
+    // A time-limited pass can leave less than one packet at the end.
+    assert!((SLOTS - 15..=SLOTS).contains(&(l.h.stream.stats.kept_cells as usize)));
+    l.change(1, |w| fill(w, [0; 4]));
+    drain(&mut l, SCREEN);
+    l.change(1, |w| numbered(w, 8));
+    l.sent.clear();
+    l.pass();
+    assert!(l.sent.iter().any(|s| s.0 == RECALL));
+    // The old KEEP arrives just before the screen RECALL.
+    l.arrive(CONTROL, 1, true);
+    l.settle();
+    l.check();
+    l.change(1, |w| numbered(w, 10));
+    l.settle();
+    l.check();
+    assert!(l.h.stream.stats.kept_cells as usize > SLOTS, "the ACK frees the slots");
+}
+
+#[test]
 fn lanes_scenes_and_pages_in_any_order_end_with_the_right_pixels() {
     let mut recalled = 0;
     let seeds = std::env::var("SEEDS").map_or(10, |n| n.parse().unwrap());

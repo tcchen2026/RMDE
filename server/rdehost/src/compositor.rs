@@ -1403,21 +1403,23 @@ impl Compositor {
     }
 
     pub fn clipboard_set(&mut self, text: String) {
+        rdapps::files::clipboard_changed();
         self.install_selection(text, None);
     }
 
     pub fn clipboard_offer(&mut self, version: u64, available: bool) {
+        // A new local copy also supersedes a remote cut when it has no text.
+        rdapps::files::clipboard_changed();
         if available {
             self.install_selection(String::new(), Some(version));
         } else if data_device::current_data_device_selection_userdata(&self.seat)
             .is_some_and(|s| matches!(*s, Selection::Viewer(_))) {
-            self.clipboard_set(String::new());
+            self.install_selection(String::new(), None);
         }
     }
 
     fn install_selection(&mut self, text: String, version: Option<u64>) {
         self.retire_viewer_selection();
-        rdapps::files::clipboard_changed(version.is_none().then_some(text.as_str()));
         self.copied = false;
         self.clipboard_x11 = false;
         self.clipboard = text.clone();
@@ -1564,7 +1566,7 @@ impl Compositor {
         });
         if self.clipboard_owner.as_ref().is_some_and(|s| !s.is_alive()) && self.reads.is_empty() {
             let text = replies.last().map_or(&self.clipboard, |(_, text)| text);
-            self.clipboard_set(text.clone());
+            self.install_selection(text.clone(), None);
         }
         for (_, text) in replies.drain(..) {
             self.clipboard = text;
@@ -1598,6 +1600,7 @@ impl Compositor {
             .min()
     }
     pub fn cancel_clipboard(&mut self) {
+        rdapps::files::clipboard_changed();
         self.retire_viewer_selection();
         self.copied = false;
         self.clipboard_waiters.clear();
@@ -1858,6 +1861,7 @@ impl Compositor {
         let menus: Vec<u64> = self.menus(key);
         let shell = self.desktop_shell.windows.remove(&key).is_some();
         self.builtins.remove(&key);
+        self.clipboard_waiters.retain(|&tag| tag != (PASTE | key));
         self.builtin_restore.remove(&key);
         self.snapped.remove(&key);
         if self.builtin_grab == Some(key) {
@@ -1934,6 +1938,9 @@ impl Compositor {
         }
         if let Some(action) = cx.files {
             self.file_actions.push((key, action));
+        }
+        if cx.cancel_paste {
+            self.clipboard_waiters.retain(|&tag| tag != (PASTE | key));
         }
         if cx.paste {
             match self.clipboard_get(PASTE | key) {
@@ -2655,7 +2662,7 @@ impl SelectionHandler for Compositor {
     ) {
         self.forward_selection(ty, source.as_ref().map(SelectionSource::mime_types));
         if ty == SelectionTarget::Clipboard {
-            rdapps::files::clipboard_changed(None);
+            rdapps::files::clipboard_changed();
             self.clipboard_x11 = false;
             self.retire_viewer_selection();
             self.copied = false;

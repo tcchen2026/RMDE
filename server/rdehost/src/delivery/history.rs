@@ -231,8 +231,12 @@ impl History {
         // The viewer must have those pixels, and no packet may still have to
         // read or fill the slots that go.
         let idle = |last: [u32; 2]| (0..2).all(|lane| last[lane] <= flow.lanes[lane].ack);
-        let filling: usize = self.sent.iter().map(|sent| sent.cells.len()).sum();
-        if !idle(rec.last) || !idle(self.read) || filling + MAX_CELLS > SLOTS {
+        // Slots are allocated in order, but the two lanes can ACK out of
+        // order. Stop at the first outstanding write, even if every write
+        // since then has arrived. A zero distance means a full turn.
+        let space = self.sent.first().map_or(SLOTS, |s| (s.first + SLOTS - self.next) % SLOTS);
+        let minimum = ENOUGH.min(w.tile_count().div_ceil(2));
+        if !idle(rec.last) || !idle(self.read) || space < minimum {
             rec.watch.due = Some(now + LATER);
             return Ok(());
         }
@@ -244,7 +248,7 @@ impl History {
                 due = Some(due.map_or(at + STILL, |due: Instant| due.min(at + STILL)));
                 continue;
             }
-            if fresh.len() == MAX_CELLS || cpu_time() >= deadline {
+            if fresh.len() == space.min(MAX_CELLS) || cpu_time() >= deadline {
                 due = Some(now);
                 break;
             }
@@ -264,7 +268,7 @@ impl History {
             rec.watch.changed.remove(&cell);
         }
         rec.watch.due = due;
-        if fresh.len() < ENOUGH.min(w.tile_count().div_ceil(2)) {
+        if fresh.len() < minimum {
             return Ok(());
         }
         let first = self.next;

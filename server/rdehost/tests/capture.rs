@@ -188,6 +188,19 @@ fn capture_releases_shm_preserves_partial_damage_and_flattens_subsurfaces() {
         "partial damage must reuse the capture allocation"
     );
 
+    next(&mut app);
+    stage(&mut event_loop, &mut native, &runtime, "same-size-crop");
+    let shifted = window(&native);
+    assert_eq!(shifted.signature, viewer.shape);
+    assert_ne!(pixels(shifted, cropped), expected);
+    assert_eq!(shifted.raster().pixels.as_ptr() as usize, address);
+    assert!(!viewer.base.current(shifted, 0), "same size, different crop");
+    viewer.check(shifted, "same-size-crop");
+    next(&mut app);
+    stage(&mut event_loop, &mut native, &runtime, "restore-crop");
+    assert_eq!(pixels(window(&native), cropped), expected);
+    viewer.check(window(&native), "restore-crop");
+
     native.compositor.set_pixel_budget(64);
     for name in ["budget-skipped", "budget-bufferless"] {
         next(&mut app);

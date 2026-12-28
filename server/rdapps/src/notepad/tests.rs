@@ -81,15 +81,20 @@ fn concurrent_saves_ask_and_do_not_touch_other_files() {
     first.save(After::Stay, &mut cx);
     assert!(!first.modified());
     second.save(After::Close, &mut cx);
-    assert_eq!(asks(&second), Some(&Ask::Overwrite(After::Close)));
+    assert!(matches!(asks(&second), Some(Ask::Overwrite { after: After::Close, .. })));
     assert!(second.modified() && !cx.close);
     assert_eq!(second.editor.text(), "Bsource");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "Asource");
     assert_eq!(std::fs::read_to_string(&other).unwrap(), "unrelated");
-    // Escape keeps both; answering replaces it and closes.
+    // Escape keeps both. An answer is only good for the revision it asked about.
     second.event(&key(Key::Escape, false), &mut cx);
     assert!(!cx.close && second.modified());
     second.save(After::Close, &mut cx);
+    std::fs::write(&path, "another writer").unwrap();
+    second.event(&key(Key::Enter, false), &mut cx);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "another writer");
+    assert!(second.modified() && !cx.close);
+    assert!(matches!(asks(&second), Some(Ask::Overwrite { after: After::Close, .. })));
     second.event(&key(Key::Enter, false), &mut cx);
     assert!(cx.close && !second.modified());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "Bsource");
@@ -104,7 +109,7 @@ fn save_as_rechecks_the_confirmed_file_and_new_documents_cannot_clobber() {
     n.event(&typed("A"), &mut cx);
     std::fs::write(&path, "another").unwrap();
     n.save(After::Close, &mut cx);
-    assert_eq!(asks(&n), Some(&Ask::Overwrite(After::Close)));
+    assert!(matches!(asks(&n), Some(Ask::Overwrite { after: After::Close, .. })));
     let (mut n, _) = notepad(None);
     n.event(&typed("B"), &mut cx);
     n.chosen(Chosen::SaveAs(After::Close), path.clone(), &mut cx);
@@ -227,7 +232,7 @@ fn a_file_changed_by_others_loads_again_or_asks() {
     n.event(&Event::Focus(true), &mut cx);
     assert_eq!((n.editor.text().as_str(), n.editor.position()), ("one\ntwo\nthree\nfour", (2, 1)));
     assert!(n.modal.is_none() && !n.modified());
-    // With changes here, it asks; keeping them lets the next save win.
+    // Dismissing the reload prompt keeps our edits without approving a replacement.
     n.event(&typed("x"), &mut cx);
     std::fs::write(&path, "theirs").unwrap();
     n.event(&Event::Focus(true), &mut cx);
@@ -236,6 +241,9 @@ fn a_file_changed_by_others_loads_again_or_asks() {
     n.event(&Event::Focus(true), &mut cx);
     assert!(n.modal.is_none(), "asked once");
     n.event(&key(Key::Char('s'), true), &mut cx);
+    assert!(matches!(asks(&n), Some(Ask::Overwrite { .. })));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
+    n.event(&key(Key::Enter, false), &mut cx);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\nxtwo\nthree\nfour");
     // One that's gone is made again.
     std::fs::remove_file(&path).unwrap();

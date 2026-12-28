@@ -54,7 +54,7 @@ fn names(f: &Files) -> Vec<&str> {
 }
 
 fn chosen(f: &Files) -> Vec<String> {
-    f.selected_names().into_iter().collect()
+    f.selected().into_iter().map(|e| e.name.clone()).collect()
 }
 
 /// Chooses a menu's item by its label, as the host's menu window does.
@@ -185,6 +185,87 @@ fn search_finds_names_below_the_folder() {
 }
 
 #[test]
+fn search_and_trash_keep_only_the_selected_path_when_names_match() {
+    let _one = empty_trash();
+    let (d, mut f) = matching_names("same-name");
+    f.list.set_selected(0);
+    let selected = f.paths();
+    assert_eq!(selected.len(), 1);
+    let other = f.entries[f.shown[1]].path.clone();
+    f.event(&Event::Focus(false), &mut Context::default());
+    f.event(&Event::Focus(true), &mut Context::default());
+    assert_eq!(f.paths(), selected);
+    f.settings.order = Order::Size;
+    f.rearrange();
+    assert_eq!(f.paths(), selected);
+    f.visit(Place::Folder(d));
+    finish(&mut f);
+    f.step(true);
+    finish(&mut f);
+    assert_eq!(f.paths(), selected);
+    key(&mut f, Key::Delete);
+    finish(&mut f);
+    assert!(!selected[0].exists() && other.exists());
+
+    super::trash::put(&other).unwrap();
+    f.visit(Place::Trash);
+    finish(&mut f);
+    assert_eq!(names(&f), ["report.txt", "report.txt"]);
+    f.list.set_selected(1);
+    let stored = f.paths();
+    f.reload();
+    finish(&mut f);
+    assert_eq!(f.paths(), stored);
+}
+
+fn matching_names(name: &str) -> (PathBuf, Files) {
+    let d = dir(name);
+    for sub in ["first", "second"] {
+        std::fs::create_dir(d.join(sub)).unwrap();
+        std::fs::write(d.join(sub).join("report.txt"), sub).unwrap();
+    }
+    let (mut f, _) = window(&d, 900, 500);
+    ctrl(&mut f, 'f');
+    write(&mut f, "report");
+    key(&mut f, Key::Enter);
+    finish(&mut f);
+    assert_eq!(names(&f), ["report.txt", "report.txt"]);
+    (d, f)
+}
+
+#[test]
+fn archives_keep_both_search_results_with_the_same_name() {
+    for (choice, suffix) in [(Choice::Tar, "tar.gz"), (Choice::Zip, "zip")] {
+        let (d, mut f) = matching_names(&format!("archive-{suffix}"));
+        if choice == Choice::Zip && !["zip", "unzip"].iter().all(|name| {
+            std::process::Command::new(name).arg("-v").output().is_ok()
+        }) {
+            continue;
+        }
+        ctrl(&mut f, 'a');
+        let selected = f.paths();
+        let parent = selected[0].parent().unwrap();
+        f.choose(choice, &mut Context::default());
+        finish(&mut f);
+        assert!(f.dialog.is_none());
+        let archive = parent.join(format!("Archive.{suffix}"));
+        f.start(Task::Extract { archive, to: d.clone() });
+        finish(&mut f);
+        for sub in ["first", "second"] {
+            let file = d.join("Archive").join(sub).join("report.txt");
+            assert_eq!(std::fs::read_to_string(file).unwrap(), sub);
+        }
+        // An entry can disappear between selecting it and running the worker.
+        std::fs::rename(&selected[1], d.join("moved.txt")).unwrap();
+        let partial = d.join(format!("Partial.{suffix}"));
+        f.start(Task::Compress { from: selected, to: partial.clone() });
+        finish(&mut f);
+        assert!(matches!(f.dialog, Some((_, Ask::Message))));
+        assert!(!partial.exists());
+    }
+}
+
+#[test]
 fn copy_cut_and_paste_work_between_windows_until_something_else_is_copied() {
     let _one = empty_trash();
     let d = sample("clipboard");
@@ -192,8 +273,11 @@ fn copy_cut_and_paste_work_between_windows_until_something_else_is_copied() {
     let (mut g, _) = window(&d.join("sub"), 900, 500);
     ctrl(&mut f, 'a');
     let cx = ctrl(&mut f, 'c');
-    assert_eq!(cx.copy.as_deref().map(|t| t.lines().count()), Some(3));
-    clipboard_changed(cx.copy.as_deref());
+    assert!(cx.copy.is_none());
+    assert_eq!(Clip::get().unwrap().paths, f.paths());
+    let mut cx = Context::default();
+    f.open_menu(0, 0, &mut cx);
+    assert!(!cx.menu.unwrap().items.iter().any(|i| i.label == "Copy path"));
     // The folder itself can't go in; the others do.
     ctrl(&mut g, 'v');
     finish(&mut g);
@@ -204,7 +288,7 @@ fn copy_cut_and_paste_work_between_windows_until_something_else_is_copied() {
     // Again: the names are taken, so it asks.
     ctrl(&mut f, 'a');
     f.list.select([1, 2].into());
-    ctrl(&mut f, 'x');
+    assert!(ctrl(&mut f, 'x').copy.is_none());
     ctrl(&mut g, 'v');
     assert!(matches!(&g.dialog, Some((_, Ask::Clash(Task::Move { .. })))));
     key(&mut g, Key::Enter);
@@ -217,8 +301,11 @@ fn copy_cut_and_paste_work_between_windows_until_something_else_is_copied() {
     assert!(matches!(cx.files, Some(rdui::FileAction::Paste(to)) if to == d.join("sub")));
     g.event(&Event::FileFinished(Ok(())), &mut Context::default());
     g.list.set_selected(0);
-    ctrl(&mut g, 'c');
-    clipboard_changed(Some("another app's text"));
+    assert!(ctrl(&mut g, 'c').copy.is_none());
+    let cx = context_menu(&mut g, Some(0));
+    let copy = pick(&mut g, cx, "Copy path");
+    assert_eq!(copy.copy.as_deref(), g.paths()[0].to_str());
+    clipboard_changed();
     assert_eq!(Clip::get(), None);
 }
 

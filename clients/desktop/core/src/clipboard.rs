@@ -117,10 +117,8 @@ pub(crate) struct Sharing {
 }
 
 impl Sharing {
-    pub fn changed(&mut self, available: bool) -> Result<Option<u64>> {
-        if !available && self.offer == Offer::None {
-            return Ok(None);
-        }
+    pub fn changed(&mut self, available: bool) -> Result<u64> {
+        // Even consecutive file copies must retire any intervening remote cut.
         self.version = self
             .version
             .checked_add(1)
@@ -131,7 +129,7 @@ impl Sharing {
             Offer::None
         };
         self.incoming = Clipboard::default();
-        Ok(Some(self.version))
+        Ok(self.version)
     }
 
     pub fn apply(&mut self, seq: u32, value: &Value, generation: u64) -> Result<()> {
@@ -192,7 +190,7 @@ mod tests {
         let pull = |version| json!({"generation":3,"version":version});
         s.apply(CLIPBOARD_PASTE, &pull(0), 3).unwrap();
         assert_eq!(s.action(), None);
-        assert_eq!(s.changed(true).unwrap(), Some(1));
+        assert_eq!(s.changed(true).unwrap(), 1);
         assert_eq!(s.action(), None);
         s.apply(CLIPBOARD_PASTE, &pull(1), 3).unwrap();
         assert_eq!(s.action(), Some(ClipboardAction::Paste(1)));
@@ -208,6 +206,19 @@ mod tests {
         assert!(!s.answer(2));
         s.apply(CLIPBOARD_PASTE, &pull(2), 3).unwrap();
         assert_eq!(s.action(), None);
+    }
+
+    #[test]
+    fn each_nontext_copy_withdraws_older_offers_without_allowing_a_read() {
+        let mut s = Sharing::default();
+        assert_eq!(s.changed(false).unwrap(), 1);
+        let copy = json!({"generation":1,"version":1,"text":"earlier"});
+        s.apply(CLIPBOARD_COPY, &copy, 1).unwrap();
+        assert_eq!(s.changed(false).unwrap(), 2);
+        s.apply(CLIPBOARD_COPY, &copy, 1).unwrap();
+        s.apply(CLIPBOARD_PASTE, &json!({"generation":1,"version":2}), 1).unwrap();
+        assert_eq!(s.action(), None);
+        assert!(!s.answer(2));
     }
 
     #[test]

@@ -153,10 +153,20 @@ to jump to a name, or press **Ctrl+F** to search below the folder. **Ctrl+L**
 takes a typed path. **F2** renames, **Delete** moves to the trash and
 **Shift+Delete** deletes for good. The menu can compress and extract
 archives, and **Open with…** offers the installed apps for a file.
+When search results have the same name, an archive keeps their folder
+paths relative to their nearest shared parent.
+
+**Ctrl+C** and **Ctrl+X** in the file list work across RMDE Files windows.
+To copy a path as text, select one item and choose **Copy path**. With
+sharing enabled, copying files on your computer cancels any earlier cut
+or copy in RMDE Files. **Ctrl+V** then opens the upload preview.
 
 **Notepad** finds and replaces with **Ctrl+F** and **Ctrl+H**, goes to a line
 with **Ctrl+G**, and keeps the file's encoding and line endings. **View** has
-line wrap and line numbers.
+line wrap and line numbers. If the file changes on disk while you edit it,
+choose **Keep mine** to continue editing. Saving still asks before replacing
+the other changes. Each confirmation covers only the version on disk when
+the question appeared.
 
 **Terminal** opens tabs with **Ctrl+Shift+T**. **Ctrl+Shift+F** searches the
 scrollback. Hold **Ctrl** and click a web address to open it. Hold **Alt**
@@ -172,7 +182,8 @@ events, it receives right-clicks directly.
 Line breaks, including a trailing newline, and pastes over 4 KiB bring up a
 read-only preview. Use the wheel, arrow keys or Page Up and Page Down to
 review it. Choose **Paste** to send the displayed text. Enter defaults to
-**Cancel**. Escape also cancels.
+**Cancel**. Escape also cancels. Switching tabs, closing the receiving
+tab or leaving the terminal window cancels a pending paste.
 
 ## Transferring files
 
@@ -181,9 +192,9 @@ the client. The SSH server must provide SFTP.
 
 - **Send to the remote desktop.** Copy up to 64 regular files in your
   local file manager. Open the destination in RMDE Files and press
-  **Ctrl+V** or right-click and choose **Paste**. Review the local paths
-  and remote folder on your computer and choose **Send**. Name conflicts
-  get a number, such as `Report (2).pdf`.
+  **Ctrl+V** or right-click and choose **Paste from your computer**. Review
+  the local paths and remote folder on your computer and choose **Send**.
+  Name conflicts get a number, such as `Report (2).pdf`.
 - **Save to your computer.** Right-click a file in RMDE Files and choose
   **Transfer to Client…**. Choose a new name and location in your
   computer's **Save As** dialog. An existing file is never overwritten.

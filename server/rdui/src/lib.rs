@@ -527,6 +527,8 @@ pub struct Context {
     pub menu: Option<MenuRequest>,
     pub copy: Option<String>,
     pub paste: bool,
+    /// Withdraw outstanding clipboard reads when their destination goes away.
+    pub cancel_paste: bool,
     pub files: Option<FileAction>,
     pub wake_after: Option<std::time::Duration>,
     /// Open another built-in app window, for example `("notepad", path)`;

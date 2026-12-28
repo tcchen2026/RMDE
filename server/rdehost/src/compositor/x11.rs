@@ -419,7 +419,7 @@ impl XwmHandler for Compositor {
             SelectionTarget::Clipboard => {
                 self.retire_viewer_selection();
                 self.copied = false;
-                rdapps::files::clipboard_changed(None);
+                rdapps::files::clipboard_changed();
                 self.clipboard_mime = super::text_mime(&types);
                 self.clipboard_x11 = true;
                 self.clipboard_owner = None;
@@ -439,7 +439,7 @@ impl XwmHandler for Compositor {
     fn cleared_selection(&mut self, _: XwmId, target: SelectionTarget) {
         match target {
             SelectionTarget::Clipboard if self.clipboard_x11 => {
-                self.clipboard_set(self.clipboard.clone())
+                self.install_selection(self.clipboard.clone(), None)
             }
             SelectionTarget::Primary
                 if primary_selection::current_primary_selection_userdata(&self.seat)
@@ -474,7 +474,7 @@ impl XwmHandler for Compositor {
             self.close_x11_client(client);
         }
         if self.clipboard_x11 {
-            self.clipboard_set(self.clipboard.clone());
+            self.install_selection(self.clipboard.clone(), None);
         }
     }
 }

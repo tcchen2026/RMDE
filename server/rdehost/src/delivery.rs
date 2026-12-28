@@ -1824,7 +1824,7 @@ fn drawn_cells(w: &Window, ops: &[draw::Op]) -> BTreeSet<usize> {
 }
 
 /// Sends a window's batch. Some(false): not all of it was admitted now.
-/// None: tiles instead, because they are smaller.
+/// None: use tiles if they are smaller or a command cannot fit.
 fn send_draw(
     rec: &mut Record,
     w: &Window,
@@ -1864,14 +1864,20 @@ fn send_draw(
     }
     let lane = wanted;
     rec.lane = lane;
+    // Size parts for an empty lane. A short RTT can make the flight limit
+    // smaller than the burst even with no outstanding frames. Temporary
+    // shortages of tokens or credit still wait for refill or APPLIED.
+    let limit = flow.burst_bytes().min(flow.flight_limit()).saturating_sub(16 + draw::HEADER);
     loop {
-        // One frame must fit what a slow link takes at once.
-        let limit = flow.burst_bytes().min(MAX_BATCH) - 16 - draw::HEADER;
         let mut size = 0;
         let end = ops.iter().position(|op| {
             size += draw::size(op, format);
             size > limit
         });
+        if end == Some(0) {
+            rec.drop_batch();
+            return Ok(None);
+        }
         let rest = ops.split_off(end.unwrap_or(ops.len()));
         let more = !rest.is_empty();
         let payload = encode(rec, more, ops.clone(), format)?;

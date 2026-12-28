@@ -33,7 +33,7 @@ enum Ask {
     /// Replace another file with this text?
     Replace { path: PathBuf, expected: Version, after: After },
     /// The file isn't as it was: replace it all the same?
-    Overwrite(After),
+    Overwrite { path: PathBuf, expected: Option<Version>, after: After },
     /// The file changed while its text was edited: load it again?
     Changed(Version),
     /// The encoding lacks some characters: save as UTF-8?
@@ -239,6 +239,9 @@ pub struct Notepad {
     path: Option<PathBuf>,
     /// The file as it was read or written; none for one that isn't there.
     version: Option<Version>,
+    /// A reload question already seen for this revision. Saving still checks
+    /// against the version the editor actually loaded.
+    dismissed: Option<Version>,
     format: Format,
     /// The format the file has.
     stored: Format,
@@ -266,6 +269,7 @@ impl Notepad {
         let mut n = Self {
             path: None,
             version: None,
+            dismissed: None,
             format: Format::default(),
             stored: Format::default(),
             titlebar: TitleBar::new("").with_icon(Icon::Notepad),
@@ -304,6 +308,7 @@ impl Notepad {
         match load(path, encoding) {
             Ok((text, format, version)) => {
                 self.version = Some(version);
+                self.dismissed = None;
                 self.path = Some(path.to_path_buf());
                 (self.format, self.stored) = (format, format);
                 self.editor = Editor::new(&text);
@@ -444,6 +449,7 @@ impl Notepad {
         match store(&path, &self.editor.text(), self.format, expected) {
             Ok(version) => {
                 self.version = Some(version);
+                self.dismissed = None;
                 self.stored = self.format;
                 self.editor.set_saved();
                 if self.path.as_ref() != Some(&path) {
@@ -454,8 +460,12 @@ impl Notepad {
                 self.proceed(after, cx);
             }
             Err(Refused::Changed) if self.path.as_ref() == Some(&path) => {
+                let expected = match version(&path) {
+                    Ok(now) => now,
+                    Err(message) => return self.message(&message),
+                };
                 let text = format!("{} changed on disk after it was opened. Replace it with this text?", self.name());
-                self.ask(&text, &["Replace it", "Save as…", "Cancel"], Ask::Overwrite(after));
+                self.ask(&text, &["Replace it", "Save as…", "Cancel"], Ask::Overwrite { path, expected, after });
             }
             Err(Refused::Changed) => self.message(&format!("{} changed meanwhile. Nothing was saved.", path.display())),
             Err(Refused::Unmappable) => {
@@ -475,18 +485,10 @@ impl Notepad {
             (Ask::Unsaved(after), 0) => self.save(after, cx),
             (Ask::Unsaved(after), 1) => self.proceed(after, cx),
             (Ask::Replace { path, expected, after }, 0) => self.write(path, Some(expected), after, cx),
-            (Ask::Overwrite(after), 0) => {
-                if let Some(path) = self.path.clone() {
-                    match version(&path) {
-                        Ok(now) => self.write(path, now, after, cx),
-                        Err(message) => self.message(&message),
-                    }
-                }
-            }
-            (Ask::Overwrite(after), 1) => self.ask_save_as(after),
+            (Ask::Overwrite { path, expected, after }, 0) => self.write(path, expected, after, cx),
+            (Ask::Overwrite { after, .. }, 1) => self.ask_save_as(after),
             (Ask::Changed(_), 0) => self.reload(),
-            // Saving now replaces what the question was about.
-            (Ask::Changed(seen), _) => self.version = Some(seen),
+            (Ask::Changed(seen), _) => self.dismissed = Some(seen),
             (Ask::Unmappable { path, expected, after }, 0) => {
                 self.format.encoding = UTF_8;
                 self.write(path, expected, after, cx);
@@ -520,13 +522,14 @@ impl Notepad {
         let (Some(path), Some(old), None) = (&self.path, self.version, &self.modal) else { return };
         match version(path) {
             Ok(Some(now)) if now != old && !self.modified() => self.reload(),
-            Ok(Some(now)) if now != old => {
+            Ok(Some(now)) if now != old && self.dismissed != Some(now) => {
                 let text = format!("{} changed on disk, and here too. Load it again and lose your changes?", self.name());
                 self.ask(&text, &["Load it again", "Keep mine"], Ask::Changed(now));
             }
             Ok(None) => {
                 // Saving makes it again.
                 self.version = None;
+                self.dismissed = None;
                 self.note = format!("{} is gone from the disk.", self.name());
             }
             _ => {}

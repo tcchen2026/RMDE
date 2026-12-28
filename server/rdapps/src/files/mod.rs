@@ -50,24 +50,14 @@ thread_local! {
 }
 
 impl Clip {
-    /// Their paths, which other apps paste.
-    fn text(&self) -> String {
-        self.paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\n")
-    }
-
     fn get() -> Option<Self> {
         CLIP.with_borrow(Clone::clone)
     }
 }
 
-/// The host's clipboard holds something new: `text`, or a copy made on the
-/// viewer's computer. Files copied here before no longer paste.
-pub fn clipboard_changed(text: Option<&str>) {
-    CLIP.with_borrow_mut(|clip| {
-        if clip.as_ref().is_some_and(|c| text != Some(c.text().as_str())) {
-            *clip = None;
-        }
-    });
+/// A copy in another app or on the viewer supersedes the Files clipboard.
+pub fn clipboard_changed() {
+    CLIP.set(None);
 }
 
 /// What the user chose for every window.
@@ -146,7 +136,7 @@ impl Place {
 #[derive(Clone, Debug)]
 struct Stop {
     place: Place,
-    selected: BTreeSet<String>,
+    selected: BTreeSet<PathBuf>,
     top: usize,
 }
 
@@ -369,6 +359,10 @@ impl Files {
 
     /// Goes to a new place, dropping what was ahead in the history.
     fn visit(&mut self, place: Place) {
+        self.visit_selecting(place, BTreeSet::new());
+    }
+
+    fn visit_selecting(&mut self, place: Place, selected: BTreeSet<PathBuf>) {
         let place = match place {
             Place::Folder(dir) => match std::fs::canonicalize(&dir) {
                 Ok(dir) if dir.to_str().is_some() => Place::Folder(dir),
@@ -378,7 +372,7 @@ impl Files {
             other => other,
         };
         self.leave();
-        let stop = Stop { place, selected: BTreeSet::new(), top: 0 };
+        let stop = Stop { place, selected, top: 0 };
         self.history.truncate(self.at + 1);
         self.history.push(stop.clone());
         self.at = self.history.len() - 1;
@@ -387,7 +381,7 @@ impl Files {
 
     /// Notes how the current place looks, to come back to it.
     fn leave(&mut self) {
-        let (selected, top) = (self.selected_names(), self.list.top());
+        let (selected, top) = (self.selection(), self.list.top());
         if let Some(stop) = self.history.get_mut(self.at) {
             (stop.selected, stop.top) = (selected, top);
         }
@@ -404,10 +398,9 @@ impl Files {
     }
 
     fn up(&mut self) {
-        let Some(parent) = self.place.folder().and_then(Path::parent).map(Path::to_path_buf) else { return };
-        let child = self.place.folder().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
-        self.visit(Place::Folder(parent));
-        self.select_names(&child.into_iter().collect());
+        let Some(child) = self.place.folder() else { return };
+        let Some(parent) = child.parent() else { return };
+        self.visit_selecting(Place::Folder(parent.to_owned()), [child.to_owned()].into());
     }
 
     /// Reads a place on a thread. A quick answer shows at once.
@@ -490,8 +483,9 @@ impl Files {
         self.mark_side();
     }
 
-    /// Sorts and filters the entries into rows, selecting `names`.
-    fn arrange(&mut self, names: &BTreeSet<String>, top: usize) {
+    /// A search or the trash may show the same name in several rows. Keep
+    /// the path of the actual entry, including its stored name in the trash.
+    fn arrange(&mut self, selected: &BTreeSet<PathBuf>, top: usize) {
         let words = self.search.text().to_lowercase();
         let filter = matches!(self.place, Place::Folder(_)) && !words.is_empty();
         if !matches!(self.place, Place::Trash) {
@@ -528,11 +522,8 @@ impl Files {
             Place::Search(..) => "Nothing found",
         });
         self.list.set_top(top);
-        self.select_names(names);
-    }
-
-    fn select_names(&mut self, names: &BTreeSet<String>) {
-        let rows: BTreeSet<usize> = (0..self.shown.len()).filter(|&row| names.contains(&self.entries[self.shown[row]].name)).collect();
+        let rows: BTreeSet<usize> = self.shown.iter().enumerate()
+            .filter_map(|(row, &i)| selected.contains(&self.entries[i].path).then_some(row)).collect();
         if rows.is_empty() {
             self.list.clear_selection();
         } else {
@@ -540,23 +531,22 @@ impl Files {
         }
     }
 
-    fn selected_names(&self) -> BTreeSet<String> {
-        self.selected().iter().map(|e| e.name.clone()).collect()
+    fn selection(&self) -> BTreeSet<PathBuf> {
+        self.selected().into_iter().map(|e| e.path.clone()).collect()
     }
 
     fn reload(&mut self) {
         self.reload_at = None;
         self.reloaded = Instant::now();
         if self.reading.is_none() {
-            let stop = Stop { place: self.place.clone(), selected: self.selected_names(), top: self.list.top() };
+            let stop = Stop { place: self.place.clone(), selected: self.selection(), top: self.list.top() };
             self.read(stop);
         }
     }
 
     /// Sorts and filters again, without reading.
     fn rearrange(&mut self) {
-        let (names, top) = (self.selected_names(), self.list.top());
-        self.arrange(&names, top);
+        self.arrange(&self.selection(), self.list.top());
     }
 
     fn selected(&self) -> Vec<&Entry> {
@@ -713,9 +703,8 @@ impl Files {
         let Some(outcome) = self.job.as_mut().and_then(Job::poll) else { return };
         self.job = None;
         self.next_task();
-        let here: BTreeSet<String> = outcome.made.iter().filter(|p| p.parent() == self.place.folder())
-            .filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
-        let selected = if here.is_empty() { self.selected_names() } else { here };
+        let here: BTreeSet<_> = outcome.made.into_iter().filter(|p| p.parent() == self.place.folder()).collect();
+        let selected = if here.is_empty() { self.selection() } else { here };
         let stop = Stop { place: self.place.clone(), selected, top: self.list.top() };
         self.reading = None;
         self.read(stop);
@@ -838,7 +827,10 @@ impl Files {
             if one && ops::extractor(&first.path).is_some() {
                 items.push(with(item("Extract here", "", Choice::Extract), Icon::Archive));
             }
-            items.extend([with(item("Compress to .zip", "", Choice::Zip), Icon::Archive), item("Compress to .tar.gz", "", Choice::Tar), item("Copy path", "", Choice::CopyPath)]);
+            items.extend([with(item("Compress to .zip", "", Choice::Zip), Icon::Archive), item("Compress to .tar.gz", "", Choice::Tar)]);
+            if one {
+                items.push(item("Copy path", "", Choice::CopyPath));
+            }
             if one && first.dir {
                 let on = self.settings.bookmarks.contains(&first.path);
                 items.push((MenuItem::new("Bookmark").icon(Icon::Star).on(on), Some(Choice::Bookmark)));
@@ -952,9 +944,7 @@ impl Files {
                 cx.open.push(("files".into(), e.path.to_string_lossy().into_owned()));
             },
             Choice::Cut | Choice::Copy => if !paths.is_empty() && self.place != Place::Trash {
-                let clip = Clip { paths, cut: choice == Choice::Cut };
-                cx.copy = Some(clip.text());
-                CLIP.set(Some(clip));
+                CLIP.set(Some(Clip { paths, cut: choice == Choice::Cut }));
                 self.rearrange();
             },
             Choice::Paste => self.paste(cx),
@@ -1003,7 +993,7 @@ impl Files {
                 let to = parent.join(format!("{stem}{}", if choice == Choice::Zip { ".zip" } else { ".tar.gz" }));
                 self.start(Task::Compress { from: paths, to });
             },
-            Choice::CopyPath => cx.copy = Some(Clip { paths, cut: false }.text()),
+            Choice::CopyPath => if let Some(entry) = one { cx.copy = Some(entry.path.to_string_lossy().into_owned()) },
             Choice::Bookmark => if let Some(entry) = one {
                 match self.settings.bookmarks.iter().position(|b| *b == entry.path) {
                     Some(i) => { self.settings.bookmarks.remove(i); }
@@ -1106,8 +1096,7 @@ impl Files {
         };
         match made {
             Ok(made) => {
-                let selected = made.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .map_or_else(|| self.selected_names(), |n| [n].into());
+                let selected = made.map_or_else(|| self.selection(), |path| [path].into());
                 let stop = Stop { place: self.place.clone(), selected, top: self.list.top() };
                 self.read(stop);
             }

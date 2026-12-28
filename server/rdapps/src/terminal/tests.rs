@@ -296,6 +296,70 @@ fn confirm_paste(app: &mut Terminal) {
     assert!(app.dialog.is_none());
 }
 
+fn request_paste(app: &mut Terminal) {
+    let mods = Mods { ctrl: true, shift: true, alt: false };
+    assert!(event(app, Event::Key { key: Key::Char('v'), mods, text: None }).paste);
+}
+
+fn paste(app: &mut Terminal, text: impl Into<String>) {
+    request_paste(app);
+    event(app, Event::Paste(text.into()));
+}
+
+#[test]
+fn a_paste_is_cancelled_on_tab_switch_or_exit() {
+    let (mut app, _) = empty(80, 24);
+    app.tabs.push(Tab::empty(grid_size(app.size.0, app.size.1)));
+    request_paste(&mut app);
+    let switch = Event::Key { key: Key::Tab, mods: Mods { ctrl: true, ..Mods::default() }, text: None };
+    assert!(event(&mut app, switch).cancel_paste);
+    assert_eq!(app.active, 1);
+    event(&mut app, Event::Paste("for the first tab".into()));
+    assert!(app.tabs.iter().all(|tab| tab.pending.is_empty()));
+
+    paste(&mut app, "first line\nsecond line");
+    assert!(app.dialog.is_some());
+    app.tabs[1].ended = true;
+    event(&mut app, Event::Readable);
+    assert_eq!(app.tabs.len(), 1);
+    assert!(app.dialog.is_none() && pending(&mut app).is_empty());
+    paste(&mut app, "for the surviving tab");
+    assert_eq!(pending(&mut app), b"for the surviving tab");
+}
+
+#[test]
+fn a_paste_does_not_follow_focus_from_search_to_the_shell() {
+    let (mut app, _) = empty(80, 24);
+    app.open_search();
+    let mods = Mods { ctrl: true, ..Mods::default() };
+    assert!(event(&mut app, Event::Key { key: Key::Char('v'), mods, text: None }).paste);
+    assert!(event(&mut app, Event::Key { key: Key::Escape, mods: Mods::default(), text: None }).cancel_paste);
+    event(&mut app, Event::Paste("search terms".into()));
+    assert!(pending(&mut app).is_empty());
+
+    app.open_search();
+    assert!(event(&mut app, Event::Key { key: Key::Char('v'), mods, text: None }).paste);
+    let click = Event::Down { x: ox() + 1, y: oy() + 4 * cell().1, button: Button::Middle, clicks: 1, mods: Mods::default() };
+    let cx = event(&mut app, click);
+    assert!(cx.cancel_paste && cx.paste);
+    event(&mut app, Event::Paste("new request".into()));
+    assert_eq!(pending(&mut app), b"new request");
+}
+
+#[test]
+fn a_paste_follows_the_same_tab_when_a_background_tab_exits() {
+    let (mut app, _) = empty(80, 24);
+    app.tabs.push(Tab::empty(grid_size(app.size.0, app.size.1)));
+    app.select_tab(1);
+    request_paste(&mut app);
+    request_paste(&mut app);
+    app.tabs[0].ended = true;
+    assert!(!event(&mut app, Event::Readable).cancel_paste);
+    assert_eq!(app.active, 0);
+    for _ in 0..2 { event(&mut app, Event::Paste("x".into())); }
+    assert_eq!(pending(&mut app), b"xx");
+}
+
 #[test]
 fn paste_input_titles_queries_and_ime() {
     let (mut app, _) = empty(80, 24);
@@ -313,11 +377,11 @@ fn paste_input_titles_queries_and_ime() {
     feed(&mut app, b"\x1b[?2004h");
     event(&mut app, Event::Input("中文".into()));
     assert_eq!(pending(&mut app), "中文".as_bytes());
-    event(&mut app, Event::Paste("a\x1b[201~b\nc".into()));
+    paste(&mut app, "a\x1b[201~b\nc");
     confirm_paste(&mut app);
     assert_eq!(pending(&mut app), b"\x1b[200~a[201~b\nc\x1b[201~");
     feed(&mut app, b"\x1b[?2004l");
-    event(&mut app, Event::Paste("a\r\nb\nc".into()));
+    paste(&mut app, "a\r\nb\nc");
     confirm_paste(&mut app);
     assert_eq!(pending(&mut app), b"a\rb\rc");
     let cx = event(
@@ -342,21 +406,21 @@ fn paste_input_titles_queries_and_ime() {
 fn paste_confirmation_checks_line_breaks_and_utf8_bytes_and_defaults_to_cancel() {
     let (mut app, _) = empty(80, 24);
     for text in ["\n", "a\nb", "a\rb", "a\r\n", "a\u{85}b", "a\u{2028}b", "a\u{2029}b"] {
-        event(&mut app, Event::Paste(text.into()));
+        paste(&mut app, text);
         assert!(app.dialog.is_some(), "{text:?}");
         press(&mut app, Key::Enter);
         assert!(app.dialog.is_none() && app.tabs[0].pending.is_empty());
     }
     let limit = "界".repeat(1365) + "x";
     assert_eq!(limit.len(), 4096);
-    event(&mut app, Event::Paste(limit.clone()));
+    paste(&mut app, limit.clone());
     assert_eq!(pending(&mut app), limit.as_bytes());
     let big = limit + "y";
-    event(&mut app, Event::Paste(big.clone()));
+    paste(&mut app, big.clone());
     assert!(app.dialog.is_some());
     press(&mut app, Key::Escape);
     assert!(app.dialog.is_none() && app.tabs[0].pending.is_empty());
-    event(&mut app, Event::Paste(big.clone()));
+    paste(&mut app, big.clone());
     event(&mut app, Event::Paste("different clipboard".into()));
     event(&mut app, Event::Input("unrelated input".into()));
     confirm_paste(&mut app);
@@ -367,7 +431,7 @@ fn paste_confirmation_checks_line_breaks_and_utf8_bytes_and_defaults_to_cancel()
 fn pending_paste_survives_output_and_resize_but_not_focus_loss_or_detach() {
     let (mut app, mut canvas) = empty(80, 24);
     app.paint(&mut canvas);
-    event(&mut app, Event::Paste("a\nb".into()));
+    paste(&mut app, "a\nb");
     app.paint(&mut canvas);
     let visible = canvas.raw().to_owned();
     feed(&mut app, &b"output\r\n".repeat(40));
@@ -388,12 +452,12 @@ fn pending_paste_survives_output_and_resize_but_not_focus_loss_or_detach() {
     app.paint(&mut canvas);
     fresh_matches(&mut app, &canvas);
 
-    event(&mut app, Event::Paste("a\nb".into()));
+    paste(&mut app, "a\nb");
     event(&mut app, Event::Focus(false));
     event(&mut app, Event::Paste("late reply".into()));
     assert!(app.dialog.is_none() && app.tabs[0].pending.is_empty());
     event(&mut app, Event::Focus(true));
-    event(&mut app, Event::Paste("a\nb".into()));
+    paste(&mut app, "a\nb");
     event(&mut app, Event::Down { x, y, button, clicks: 1, mods: Mods::default() });
     assert!(app.tabs[0].pending.is_empty());
     event(&mut app, Event::Up { x, y, button });

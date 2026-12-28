@@ -724,7 +724,7 @@ impl Session {
     pub fn clipboard_changed(&self, has_text: bool) -> Result<()> {
         self.input(|s| {
             let Some(sharing) = s.model.sharing.as_mut() else { return Ok(()) };
-            let Some(version) = sharing.changed(has_text)? else { return Ok(()) };
+            let version = sharing.changed(has_text)?;
             s.command(json!({"op":"clipboard_offer","version":version,"available":has_text}), false)
         })
     }

@@ -139,6 +139,23 @@ int main(void) {
     memset(memory, 0, size);
     stage("partial");
 
+    // Redraw one pixel outside both crops, and change the crop by a pixel.
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+            ((uint32_t *)(memory + offset + y * stride))[x] = color(x, y);
+    *(uint32_t *)(memory + offset + stride + 2 * 4) = 0xff6020e0;
+    *(uint32_t *)(memory + offset) = 0xffabcd12;
+    old = released;
+    xdg_surface_set_window_geometry(xdg, 2, 1, 4, 2);
+    wl_surface_attach(root, buffer, 0, 0);
+    wl_surface_damage_buffer(root, 0, 0, 1, 1);
+    wl_surface_commit(root);
+    wait_release(old);
+    stage("same-size-crop");
+    xdg_surface_set_window_geometry(xdg, 1, 1, 4, 2);
+    wl_surface_commit(root);
+    stage("restore-crop");
+
     struct wl_buffer *large = wl_shm_pool_create_buffer(pool, 0, 16, 16, 64,
                                                        WL_SHM_FORMAT_ARGB8888);
     wl_buffer_add_listener(large, &releases, NULL);

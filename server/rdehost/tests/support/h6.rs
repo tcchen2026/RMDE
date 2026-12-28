@@ -28,6 +28,65 @@ fn has(status: &Value, app: &str) -> bool {
     status["scene"]["windows"].as_array().unwrap().iter().any(|w| w["app_id"] == app)
 }
 
+#[test]
+fn h6_files_keeps_paths_private_and_a_local_file_copy_supersedes_a_cut() {
+    // These commands need their own replies, which a normal barrier would eat.
+    fn ctrl(bridge: &mut Bridge, code: u16) {
+        for (key, state) in [(29, 1), (code, 1), (code, 0), (29, 0)] {
+            bridge.command(json!({"op":"key","key":key,"state":state}));
+        }
+    }
+    fn next(bridge: &mut Bridge) -> Packet {
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            let p = bridge.recv().unwrap();
+            match p.kind {
+                wire::SCENE | wire::WINDOW_TILE => bridge.applied(p.seq),
+                wire::CLIPBOARD | wire::FILE => return p,
+                _ => {}
+            }
+            assert!(Instant::now() < until, "no clipboard or file reply");
+        }
+    }
+    let root = support::scratch().join("files-clipboard");
+    let from = root.join("source");
+    let to = root.join("destination");
+    fs::create_dir_all(&from).unwrap();
+    fs::create_dir_all(&to).unwrap();
+    for name in ["first.txt", "second.txt"] {
+        fs::write(from.join(name), name).unwrap();
+    }
+    let desktop = Desktop::new(Some(vec!["builtin:files".into(), from.to_string_lossy().into_owned()]));
+    let mut bridge = desktop.bridge();
+    let mut request = hello();
+    request["extensions"] = json!(["keymap-v1", "ime-v1", wire::CLIPBOARD_EXTENSION, rdproto::files::EXTENSION]);
+    attach_with(&mut bridge, request);
+    let at = |s: &Value, name: &str| s["scene"]["windows"].as_array().unwrap().iter()
+        .any(|w| w["app_id"] == "builtin:files" && w["title"] == name && w["focused"] == true);
+    wait(&mut bridge, &desktop, |s| at(s, "source"));
+    bridge.command(json!({"op":"clipboard_set","text":"hi"}));
+    ctrl(&mut bridge, 30); // Select all.
+    for code in [46, 45] { // Copy, then cut. Only the explicit text query should get a reply.
+        ctrl(&mut bridge, code);
+        bridge.command(json!({"op":"clipboard_get"}));
+        let p = next(&mut bridge);
+        assert_eq!((p.kind, p.seq), (wire::CLIPBOARD, 0));
+        assert_eq!(wire::object(&p.payload).unwrap()["b64"], "aGk=");
+    }
+    bridge.command(json!({"op":"clipboard_offer","version":1,"available":false}));
+    chord(&mut bridge, 29, 38); // Location.
+    bridge.command(json!({"op":"text","text":to}));
+    press(&mut bridge, 28);
+    wait(&mut bridge, &desktop, |s| at(s, "destination"));
+    ctrl(&mut bridge, 47); // Paste must ask the viewer for an upload.
+    let p = next(&mut bridge);
+    assert_eq!(p.kind, wire::FILE);
+    let offer = rdproto::files::Offer::parse(p.seq, &wire::object(&p.payload).unwrap(), bridge.generation).unwrap();
+    assert_eq!(offer.request, rdproto::files::Request::Upload { folder: to.to_string_lossy().into_owned() });
+    assert_eq!(fs::read_dir(from).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(to).unwrap().count(), 0);
+}
+
 fn open_start(bridge: &mut Bridge, desktop: &Desktop) {
     let y = desktop.status()["height"].as_i64().unwrap() as i32 - 10;
     click(bridge, 20, y, true);

@@ -455,16 +455,25 @@ fn extract(archive: &Path, to: &Path, p: &Progress) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// Makes a .zip or a .tar.gz of items that share a folder.
+/// A search can select identically named entries in different folders.
+/// Store their paths relative to their nearest shared parent.
 fn compress(from: &[PathBuf], to: &Path, p: &Progress) -> Result<PathBuf, String> {
-    let folder = from.first().and_then(|f| f.parent()).ok_or("There is nothing to compress.")?;
-    let target = to.parent().zip(to.file_name()).map(|(f, n)| free_name(f, &n.to_string_lossy(), false)).ok_or("Missing archive name.")?;
-    let staging = staging(target.parent().unwrap_or(folder))?;
+    let first = from.first().and_then(|f| f.parent()).ok_or("There is nothing to compress.")?;
+    let folder = first.ancestors().find(|root| from.iter().all(|f| f != root && f.starts_with(root)))
+        .ok_or("The selected items have no shared folder.")?;
+    let (dir, name) = to.parent().zip(to.file_name()).ok_or("Missing archive name.")?;
+    // Keep the output and its staging directory outside any selected tree.
+    let dir = if from.iter().any(|f| dir.starts_with(f)) { folder } else { dir };
+    let target = free_name(dir, &name.to_string_lossy(), false);
+    let staging = staging(dir)?;
     let zip = target.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
     let made = staging.path().join(if zip { "archive.zip" } else { "archive.tar.gz" });
-    // "./" keeps a name that starts with a dash from being an option.
-    let names: Vec<_> = from.iter().filter_map(|f| f.file_name()).map(|n| Path::new(".").join(n)).collect();
-    let program: &[&str] = if zip { &["zip", "-q", "-r", "-y"] } else { &["tar", "-czf"] };
+    // A selected folder already includes its descendants. Prefix each
+    // argument with "./" so a leading dash stays part of the name.
+    let mut names: Vec<_> = from.iter().map(|f| Path::new(".").join(f.strip_prefix(folder).unwrap())).collect();
+    names.sort_unstable();
+    names.dedup_by(|path, previous| path.starts_with(&*previous));
+    let program: &[&str] = if zip { &["zip", "-q", "-r", "-y", "-nw", "-MM"] } else { &["tar", "-czf"] };
     let argv: Vec<&std::ffi::OsStr> = program.iter().map(|s| (*s).as_ref())
         .chain([made.as_os_str()]).chain(names.iter().map(|n| n.as_os_str())).collect();
     tool(&argv, folder, p)?;

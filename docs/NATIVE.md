@@ -157,8 +157,10 @@ their XOR bases.
     receives the click itself. For multiple lines or more than 4096 UTF-8
     bytes, the terminal holds one clipboard snapshot until the user approves
     a scrollable preview. Numbers distinguish actual lines from soft wraps.
-    The PTY keeps draining while grid painting waits. Focus loss and viewer
-    detachment discard the pending text.
+    The PTY keeps draining while grid painting waits. Changing tabs or input
+    fields, losing focus, ending the receiving tab or detaching the viewer
+    cancels pending reads and discards the preview. Closing an unrelated
+    tab leaves the destination intact.
 - **Notepad** (`rdapps::notepad`). Plain text, up to 16 MB.
   - Menus and a tool bar; undo and redo; find and replace with match case,
     whole words and a count; go to line; date and time; line wrap and line
@@ -169,10 +171,12 @@ their XOR bases.
   - It saves through a private temporary file and a rename, and asks before
     closing unsaved changes. A file that changed on disk is loaded again if
     there is nothing to lose; otherwise Notepad asks. It checks the file's
-    identity, length and timestamps again before replacement, and a conflict
-    keeps the editor dirty so Save as can preserve the edits. The check
-    cannot lock out an external writer racing the final rename. New files
-    use exclusive creation.
+    identity, length and timestamps again before replacement. Approval covers
+    only the revision seen when the question opened. Dismissing a reload
+    question suppresses repeated prompts for that revision and leaves the
+    save check intact. A conflict leaves edits available for Save as.
+    The check cannot lock out an external writer racing the final rename.
+    New files use exclusive creation.
 - **Files** (`rdapps::files`). A list with name, size, date and type, folders
   first, sorted by any column.
   - Back, forward and up; a path bar whose parts are buttons, and which
@@ -181,6 +185,9 @@ their XOR bases.
   - Several files at once: cut, copy, paste, duplicate, compress, extract,
     move to the trash and restore. Rename, properties with permissions, and
     hidden files. A name that is taken asks to replace, keep both or skip.
+    The selection follows entry paths through refresh, sorting and history,
+    including the unique stored paths in the trash. Archives preserve paths
+    relative to the nearest common parent of the selected entries.
   - A file opens in Notepad if it is text, else in the desktop's default app.
     Open with offers the installed apps for its type.
   - A folder follows changes that others make to it. Reading and copying run
@@ -190,8 +197,10 @@ their XOR bases.
     omission. Copies stage in a private folder on the destination
     filesystem. Copy, move and rename publish with `RENAME_NOREPLACE`,
     including when the existing name is a dangling symbolic link.
-  - In the file list, Ctrl+V and Paste put down files copied here or in
-    another Files window, or else ask the viewer to send its copied files.
+  - Cut and Copy in the file list stay within Files. Only Copy path on a
+    single item supplies text. A new copy in another app or on the viewer
+    clears the Files clipboard. Ctrl+V pastes from that clipboard if it
+    holds files, or asks the viewer to preview an upload.
     Transfer to Client asks the viewer to save one regular file. The app
     passes the remote path through `Context::files` and refreshes on
     `Event::FileFinished`. The path bar keeps ordinary text paste.
