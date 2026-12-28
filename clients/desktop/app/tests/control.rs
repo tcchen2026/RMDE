@@ -2,7 +2,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -82,15 +82,27 @@ impl App {
         app
     }
 
-    fn connect(&self, token: Option<&str>) -> tungstenite::Result<Socket> {
+    fn url(&self, token: Option<&str>) -> String {
         let mut url = self.info["url"].as_str().unwrap().to_owned();
         if let Some(token) = token {
             url.push_str(&format!("?token={token}"));
         }
-        self.connect_url(&url)
+        url
+    }
+
+    fn connect(&self, token: Option<&str>) -> tungstenite::Result<Socket> {
+        self.connect_url(&self.url(token))
     }
 
     fn connect_url(&self, url: &str) -> tungstenite::Result<Socket> {
+        self.connect_with(url, |stream| stream)
+    }
+
+    fn connect_with<S: Read + Write>(
+        &self,
+        url: &str,
+        wrap: impl FnOnce(TcpStream) -> S,
+    ) -> tungstenite::Result<WebSocket<S>> {
         let mut request = url.into_client_request().unwrap();
         request
             .headers_mut()
@@ -108,7 +120,7 @@ impl App {
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         stream.set_nodelay(true).unwrap();
-        tungstenite::client(request, stream)
+        tungstenite::client(request, wrap(stream))
             .map(|(socket, _)| socket)
             .map_err(|e| match e {
                 tungstenite::HandshakeError::Failure(e) => e,
@@ -156,17 +168,17 @@ impl Drop for App {
     }
 }
 
-fn send(socket: &mut Socket, value: Value) {
+fn send(socket: &mut WebSocket<impl Read + Write>, value: Value) {
     socket.send(Message::text(value.to_string())).unwrap();
 }
-fn receive(socket: &mut Socket) -> Value {
+fn receive(socket: &mut WebSocket<impl Read + Write>) -> Value {
     loop {
         if let Message::Text(text) = socket.read().unwrap() {
             return serde_json::from_str(&text).unwrap();
         }
     }
 }
-fn response(socket: &mut Socket, id: i64) -> Value {
+fn response(socket: &mut WebSocket<impl Read + Write>, id: i64) -> Value {
     loop {
         let v = receive(socket);
         if v["id"] == id {
@@ -175,12 +187,12 @@ fn response(socket: &mut Socket, id: i64) -> Value {
         assert_eq!(v["event"], "state");
     }
 }
-fn request(socket: &mut Socket, mut v: Value) -> Value {
+fn request(socket: &mut WebSocket<impl Read + Write>, mut v: Value) -> Value {
     v["id"] = 1.into();
     send(socket, v);
     response(socket, 1)
 }
-fn ok(socket: &mut Socket, v: Value) -> Value {
+fn ok(socket: &mut WebSocket<impl Read + Write>, v: Value) -> Value {
     let reply = request(socket, v);
     assert_eq!(reply["ok"], true, "{reply}");
     reply
@@ -761,41 +773,54 @@ fn desktop_size_control_requires_resize_v1_and_valid_sizes() {
     }
 }
 
-fn address(app: &App) -> String {
-    let url = app.info["url"].as_str().unwrap();
-    url.trim_start_matches("ws://")
-        .trim_end_matches('/')
-        .to_owned()
-}
-
 #[test]
 fn connect_flood_does_not_evict_the_controller() {
-    let mut app = App::start("fixture");
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flooders: Vec<_> = (0..16)
-        .map(|_| {
-            let (stop, address) = (stop.clone(), address(&app));
-            thread::spawn(move || {
-                let mut held = std::collections::VecDeque::new();
-                while !stop.load(Ordering::Relaxed) {
-                    if let Ok(stream) = TcpStream::connect(&address) {
-                        held.push_back(stream);
-                        if held.len() > 32 {
-                            held.pop_front();
-                        }
-                    }
-                }
-            })
-        })
-        .collect();
-    thread::sleep(Duration::from_millis(100));
-    for _ in 0..30 {
-        let mut socket = app.socket();
-        assert_eq!(ok(&mut socket, json!({"op":"status"}))["state"], "attached");
+    struct Controller {
+        stream: TcpStream,
+        idle: Vec<TcpStream>,
     }
-    stop.store(true, Ordering::Relaxed);
-    for flooder in flooders {
-        flooder.join().unwrap();
+
+    impl Read for Controller {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.stream.read(buf)
+        }
+    }
+
+    impl Write for Controller {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.idle.is_empty() || buf.is_empty() {
+                return self.stream.write(buf);
+            }
+            // Until the first byte arrives the controller is itself idle.
+            // Hold its upgrade open while filling all 16 pending slots.
+            self.stream.write_all(&buf[..1])?;
+            let address = self.stream.peer_addr()?;
+            for _ in 0..16 {
+                self.idle.push(TcpStream::connect(address)?);
+            }
+            // The listener must evict the first silent peer before we
+            // let tungstenite finish the controller's handshake.
+            self.idle[0].set_read_timeout(Some(Duration::from_secs(2)))?;
+            assert_eq!(self.idle[0].read(&mut [0])?, 0);
+            Ok(1)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.stream.flush()
+        }
+    }
+
+    let mut app = App::start("fixture");
+    ready(&mut app.socket());
+    let url = app.url(app.info["token"].as_str());
+    for _ in 0..30 {
+        let mut socket = app
+            .connect_with(&url, |stream| Controller {
+                stream,
+                idle: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(ok(&mut socket, json!({"op":"status"}))["state"], "attached");
     }
     ok(&mut app.socket(), json!({"op":"close"}));
     app.exited();
