@@ -28,6 +28,15 @@ impl App {
 
     /// `command` runs rdeclient, possibly through a wrapper such as `nohup`.
     fn launch(mode: &str, mut command: Command) -> Self {
+        // Cargo builds the workspace binaries side by side, but the test
+        // executable can live in a separate build directory.
+        let fake = PathBuf::from(env!("CARGO_BIN_EXE_rdeclient"))
+            .with_file_name(format!("rdcore-fake-ssh{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            fake.is_file(),
+            "missing {} (run cargo test --workspace to build the core's fake transport)",
+            fake.display()
+        );
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -39,17 +48,6 @@ impl App {
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&dir).unwrap();
-        let fake = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join(format!("rdcore-fake-ssh{}", std::env::consts::EXE_SUFFIX));
-        assert!(
-            fake.exists(),
-            "run cargo test --workspace to build the core's fake transport"
-        );
         let child = command
             .args(["--headless", "--control-file"])
             .arg(dir.join("control.json"))
