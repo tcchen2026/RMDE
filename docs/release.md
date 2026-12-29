@@ -10,7 +10,7 @@ and both require all three jobs to succeed.
 | --- | --- | --- |
 | Linux | Ubuntu x86-64 | `rmde-client-linux-x86_64.AppImage` and the shared Linux build inputs |
 | Windows | Ubuntu x86-64 with MinGW | `rmde-client-windows-x64.zip` |
-| macOS | Apple silicon with Xcode | `rmde-client-macos-universal.dmg` for Intel and Apple silicon |
+| macOS | Intel with Xcode (`macos-26-intel`) | `rmde-client-macos-universal.dmg` for Intel and Apple silicon |
 | Publish | Ubuntu x86-64 | GitHub prerelease or release, only when selected |
 
 All three packages embed the same set of Linux x64, ARMv6 and ARM64
